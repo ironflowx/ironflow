@@ -126,6 +126,8 @@ Feature: CLI: generated commands, one envelope, and describe
       | executions begin-step    | execute | true          |
       | executions complete-step | execute | true          |
       | executions complete      | execute | true          |
+      | executions heartbeat     | execute | true          |
+      | executions release       | execute | true          |
 
   @CLI-009 @release-0.3 @door:cli
   Scenario: describe gives an operation's schemas and an example that works

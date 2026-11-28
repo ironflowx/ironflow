@@ -533,7 +533,7 @@ fn requires(output: &jsonschema::Validator, answer: &Value, parent: &str, fields
 }
 
 /// Calls `path` on what a fresh engine lacks for its example: an event, a function, a run, or a
-/// claimed run and its open step. The answer is `w`'s last run.
+/// claimed run and its open step, or its lease. The answer is `w`'s last run.
 fn real(w: &mut Cli, path: &str) {
     let ok = |w: &mut Cli, line: &str| {
         w.run(line, "");
@@ -583,11 +583,13 @@ fn real(w: &mut Cli, path: &str) {
         w.run(&format!("{complete} --output 1"), "");
         return;
     }
-    assert_eq!(path, "executions complete");
-    w.run(
-        &format!("ironflowx executions complete --lease {lease} --steps 0"),
-        "",
-    );
+    let line = match path {
+        "executions complete" => format!("ironflowx executions complete --lease {lease} --steps 0"),
+        "executions heartbeat" => format!("ironflowx executions heartbeat --leases {lease}"),
+        "executions release" => format!("ironflowx executions release --lease {lease}"),
+        other => panic!("no real call for {other}"),
+    };
+    w.run(&line, "");
 }
 
 /// SRV-12: what is advertised is what a real engine accepts and the CLI prints.
@@ -625,6 +627,7 @@ fn every_example(_: &mut Cli) {
             "executions begin-step",
             "executions complete-step",
             "executions complete",
+            "executions release",
         ];
         if absent.contains(&path) {
             assert_eq!(w.ran().status.code(), Some(5), "{path}");
@@ -666,6 +669,17 @@ fn every_example(_: &mut Cli) {
             }
             // A fresh engine has no function: an empty page, with no next.
             "functions list" => assert_eq!(answer, json!({"functions": []}), "{path}"),
+            "executions release" => requires(&output, &answer, "", &["due_at"]),
+            // A heartbeat of a lease no fresh engine has: a result that says so. Then one of a
+            // claimed run's lease, renewed.
+            "executions heartbeat" => {
+                let error = &answer["results"][0]["error"];
+                assert_eq!(error["kind"], "not_found", "{path}: {answer}");
+                real(&mut w, path);
+                let renewed = w.succeeded();
+                assert!(output.is_valid(&renewed), "{path}: {renewed}");
+                requires(&output, &renewed, "/results/0/renewed", &["lease_until"]);
+            }
             // A fresh engine has no run due: the claim is empty, and waits for none.
             "executions claim" => assert_eq!(answer, json!({}), "{path}"),
             "events emit-batch" => {
