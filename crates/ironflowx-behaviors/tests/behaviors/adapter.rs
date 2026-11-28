@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use cucumber::gherkin::Scenario;
+use ironflowx_core::Timestamp;
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
-    Operations, PutFunctionRequest, PutFunctionResponse, RevokeKeyRequest, Run, RunEnd,
-    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
+    HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
+    ListKeysRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami,
+    WhoamiRequest,
 };
 
 use super::output::Audit;
@@ -163,4 +165,6 @@ either! {
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;
     complete_run(CompleteRunRequest) -> RunEnd;
+    heartbeat(HeartbeatRequest) -> HeartbeatResponse;
+    release_run(ReleaseRunRequest) -> Timestamp;
 }
