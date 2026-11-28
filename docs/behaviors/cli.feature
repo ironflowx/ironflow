@@ -119,6 +119,7 @@ Feature: CLI: generated commands, one envelope, and describe
       | whoami                   | any     | false         |
       | functions put            | write   | true          |
       | functions get            | read    | false         |
+      | functions list           | read    | false         |
       | runs start               | write   | true          |
       | runs get                 | read    | false         |
       | executions claim         | execute | true          |

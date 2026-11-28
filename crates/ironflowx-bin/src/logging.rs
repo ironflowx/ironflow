@@ -9,10 +9,10 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    GetEventRequest, GetFunctionRequest, GetRunRequest, KeyPage, ListEnvironmentsRequest,
-    ListEventsRequest, ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest,
-    PutFunctionResponse, RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest,
+    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
+    Operation, Operations, PutFunctionRequest, PutFunctionResponse, RevokeKeyRequest, Run, RunEnd,
+    StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// Diagnostic text may contain a path, and an operator can paste a credential into one.
@@ -111,6 +111,12 @@ impl Operations for Logged {
         PutFunctionResponse
     );
     logged!(get_function, GetFunction, GetFunctionRequest, Function);
+    logged!(
+        list_functions,
+        ListFunctions,
+        ListFunctionsRequest,
+        FunctionPage
+    );
     logged!(start_run, StartRun, StartRunRequest, StartRunResponse);
     logged!(get_run, GetRun, GetRunRequest, Run);
     logged!(claim_run, ClaimRun, ClaimRunRequest, Option<Claim>);
