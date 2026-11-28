@@ -665,7 +665,7 @@ fn every_example(_: &mut Cli) {
                 requires(&output, &answer, "/ended", &["run"]);
             }
             // A fresh engine has no function: an empty page, with no next.
-            "functions list" => assert_eq!(answer, json!({}), "{path}"),
+            "functions list" => assert_eq!(answer, json!({"functions": []}), "{path}"),
             // A fresh engine has no run due: the claim is empty, and waits for none.
             "executions claim" => assert_eq!(answer, json!({}), "{path}"),
             "events emit-batch" => {
