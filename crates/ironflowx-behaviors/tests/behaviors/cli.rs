@@ -664,6 +664,8 @@ fn every_example(_: &mut Cli) {
                 requires(&output, &answer, "", &["ended"]);
                 requires(&output, &answer, "/ended", &["run"]);
             }
+            // A fresh engine has no function: an empty page, with no next.
+            "functions list" => assert_eq!(answer, json!({}), "{path}"),
             // A fresh engine has no run due: the claim is empty, and waits for none.
             "executions claim" => assert_eq!(answer, json!({}), "{path}"),
             "events emit-batch" => {
@@ -690,7 +692,8 @@ fn input_edges(_: &mut Cli) {
     let mut w = Cli::new();
     for (path, accepted, refused) in [
         ("events list", pages.clone(), bad_pages.clone()),
-        ("keys list", pages, bad_pages),
+        ("keys list", pages.clone(), bad_pages.clone()),
+        ("functions list", pages, bad_pages),
         (
             "keys create",
             [
