@@ -607,6 +607,13 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
     Some(run_id)
 }
 
+/// `runs list`'s published output schema, as `describe` gives it.
+fn runs_output() -> jsonschema::Validator {
+    let mut d = Cli::new();
+    d.run("ironflowx describe runs list", "");
+    schema(&d.succeeded()["output"])
+}
+
 /// Runs `line`, which must succeed.
 fn ok_run(w: &mut Cli, line: &str) {
     w.run(line, "");
@@ -700,6 +707,7 @@ fn every_example(_: &mut Cli) {
                 // code and no message.
                 w.run("ironflowx runs list --function refund", "");
                 let listed = w.succeeded();
+                assert!(runs_output().is_valid(&listed), "{listed}");
                 assert_eq!(
                     listed["runs"][0]["error"],
                     json!({"step": {"position": 1, "name": "pay"}}),
@@ -721,6 +729,7 @@ fn every_example(_: &mut Cli) {
                 ok_run(&mut w, "ironflowx runs start --function refund");
                 w.run("ironflowx runs list --function refund", "");
                 let listed = w.succeeded();
+                assert!(runs_output().is_valid(&listed), "{listed}");
                 let runs = listed["runs"].as_array().unwrap();
                 assert_eq!(runs.len(), 2, "{listed}");
                 assert!(runs[0].get("error").is_none(), "{listed}");
