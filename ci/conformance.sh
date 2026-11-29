@@ -26,19 +26,24 @@ restore() {
   local status=$? file
   # A second interrupt must not cut the restore short; the copies inherit the ignore.
   trap '' INT TERM
-  rm -f .cargo/config.toml
+  rm -f .cargo/config.toml || status=1
   rmdir .cargo 2>/dev/null || true
   mv "$lock" Cargo.lock || {
     echo "conformance: could not restore Cargo.lock; the pinned copy is $lock"
     status=1
   }
-  # Only the helpers are overlaid, so only they are written back.
+  # Only the helpers are overlaid, so only they are written back; one failure stops none.
+  local kept=
   while IFS= read -r file; do
-    cp "$vendored/$file" "vendor/foundation/$file" || {
-      echo "conformance: could not restore vendor/foundation/$file; the pinned copies are in $vendored"
-      exit 1
+    cp "$vendored/${file#vendor/foundation/}" "$file" || {
+      echo "conformance: could not restore $file"
+      kept=1
     }
-  done < <(cd "$vendored" && find . -type f -name '*.rs' | sed 's|^\./||')
+  done < <(find vendor/foundation -type f -name '*.rs')
+  if [ -n "$kept" ]; then
+    echo "conformance: the pinned copies are in $vendored"
+    exit 1
+  fi
   rm -rf "$vendored"
   exit "$status"
 }
