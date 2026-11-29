@@ -583,7 +583,18 @@ fn real(w: &mut Cli, path: &str) {
         w.run(&format!("{complete} --output 1"), "");
         return;
     }
+    if path == "executions fail-step" {
+        ok(w, &begin);
+        w.run(
+            &format!("ironflowx executions fail-step --lease {lease} --position 1 --message refused --final"),
+            "",
+        );
+        return;
+    }
     let line = match path {
+        "executions fail" => format!(
+            "ironflowx executions fail --lease {lease} --message refused --retry-after-seconds 2"
+        ),
         "executions complete" => format!("ironflowx executions complete --lease {lease} --steps 0"),
         "executions heartbeat" => format!("ironflowx executions heartbeat --leases {lease}"),
         "executions release" => format!("ironflowx executions release --lease {lease}"),
@@ -626,7 +637,9 @@ fn every_example(_: &mut Cli) {
             "runs get",
             "executions begin-step",
             "executions complete-step",
+            "executions fail-step",
             "executions complete",
+            "executions fail",
             "executions release",
         ];
         if absent.contains(&path) {
@@ -662,6 +675,20 @@ fn every_example(_: &mut Cli) {
             "executions complete-step" => {
                 requires(&output, &answer, "/completed", &["output"]);
                 assert_eq!(answer, json!({"completed": {"output": 1}}));
+            }
+            "executions fail-step" => {
+                requires(&output, &answer, "/failed", &["error"]);
+                assert_eq!(
+                    answer,
+                    json!({"failed": {"error": {
+                        "message": "refused",
+                        "step": {"position": 1, "name": "pay"}
+                    }}})
+                );
+            }
+            "executions fail" => {
+                requires(&output, &answer, "/retry", &["due_at"]);
+                assert!(answer["retry"]["due_at"].is_string(), "{answer}");
             }
             "executions complete" => {
                 requires(&output, &answer, "", &["ended"]);
