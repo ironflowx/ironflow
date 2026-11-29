@@ -12,7 +12,7 @@
 | `maintainer-only` | No outside contributions: a PR must come from a branch of this repository, which only those with write access, and Dependabot, can push. A push to `main` passes it | None: it reads the pull request | Close the PR; a maintainer opens the change from a branch here |
 | `lint-ci` | actionlint and shellcheck over the workflows and `ci/*.sh` | `actionlint && shellcheck -x ci/*.sh` | Fix the script |
 
-`ci/conformance.sh <path-to-foundation>` runs the `test` job's steps against a foundation checkout, through a `[patch]` in a temporary `.cargo/config.toml`, with the vendored test helpers (`vendor/foundation/**/*.rs`) copied from the checkout and the vendored feature files left at the pin, and restores the helpers and `Cargo.lock` after. Foundation's CI calls it for each foundation PR. Keep it and the `test` job alike.
+`ci/conformance.sh <path-to-foundation>` runs the `test` job's steps against a foundation checkout, through a `[patch]` in a temporary `.cargo/config.toml`, with the vendored test helpers (`vendor/foundation/**/*.rs`) copied from the checkout and the vendored feature files left at the pin, and restores the helpers and `Cargo.lock` after. Foundation's CI calls it for each foundation PR. Keep it and the `test` job alike. After a killed run (SIGKILL), it refuses to start until you run `rm -r .cargo; git checkout Cargo.lock vendor/foundation`.
 
 ## Host dependencies
 

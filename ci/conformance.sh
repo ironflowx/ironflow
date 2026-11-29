@@ -28,7 +28,10 @@ restore() {
   trap '' INT TERM
   rm -f .cargo/config.toml
   rmdir .cargo 2>/dev/null || true
-  mv "$lock" Cargo.lock || status=1
+  mv "$lock" Cargo.lock || {
+    echo "conformance: could not restore Cargo.lock; the pinned copy is $lock"
+    status=1
+  }
   # Only the helpers are overlaid, so only they are written back.
   while IFS= read -r file; do
     cp "$vendored/$file" "vendor/foundation/$file" || {
