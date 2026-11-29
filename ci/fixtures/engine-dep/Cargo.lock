@@ -353,8 +353,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "ironflowx-cell",
  "ironflowx-core",
@@ -364,8 +364,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-authz"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "base64 0.23.1",
  "ironflowx-core",
@@ -375,8 +375,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cell"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-core",
@@ -390,8 +390,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-codegen"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "jsonschema",
  "prost-reflect",
@@ -400,8 +400,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-core"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "uuid",
  "zeroize",
@@ -409,8 +409,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-events"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "ironflowx-core",
  "serde_core",
@@ -419,8 +419,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-execution"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",
@@ -428,8 +428,8 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-operations"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-authz",
@@ -445,16 +445,16 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-proto"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "ironflowx-core",
 ]
 
 [[package]]
 name = "ironflowx-store"
-version = "0.3.0"
-source = "git+https://github.com/ironflowx/foundation?rev=6dfb362208dae3db6ae84f86e7760b3e2035b6e7#6dfb362208dae3db6ae84f86e7760b3e2035b6e7"
+version = "0.4.0"
+source = "git+https://github.com/ironflowx/foundation?rev=477f54a0a52272b763654a892dbcb8dc26991cfb#477f54a0a52272b763654a892dbcb8dc26991cfb"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-core",
