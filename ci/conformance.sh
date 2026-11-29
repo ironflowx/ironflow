@@ -2,10 +2,10 @@
 # Usage: ci/conformance.sh <path-to-foundation>
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
 # checkout at <path>, in place of the commit Cargo.toml pins, through a [patch] in a temporary
-# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The suite still runs the
-# vendored feature files and test helpers (vendor/foundation/), which follow the pin, not <path>.
-# Cargo.lock is restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is
-# set.
+# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored test helpers
+# (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so they build
+# against <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the vendored
+# files are restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
@@ -19,8 +19,21 @@ if [ -e .cargo/config.toml ]; then
 fi
 lock=$(mktemp)
 cp Cargo.lock "$lock"
+vendored=$(mktemp -d)
+cp -R vendor/foundation/. "$vendored"
 mkdir -p .cargo
-trap 'rm -f .cargo/config.toml; rmdir .cargo 2>/dev/null || true; mv "$lock" Cargo.lock' EXIT
+trap 'rm -f .cargo/config.toml; rmdir .cargo 2>/dev/null || true; mv "$lock" Cargo.lock
+  cp -R "$vendored/." vendor/foundation/; rm -rf "$vendored"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+while IFS= read -r file; do
+  path=${file#vendor/foundation/}
+  [ -f "$foundation/$path" ] || {
+    echo "conformance: $path is not in $foundation"
+    exit 2
+  }
+  cp "$foundation/$path" "$file"
+done < <(find vendor/foundation -type f -name '*.rs' | sort)
 {
   echo '[patch."https://github.com/ironflowx/foundation"]'
   # Every foundation crate Cargo.lock names, so none is left at the pin.
