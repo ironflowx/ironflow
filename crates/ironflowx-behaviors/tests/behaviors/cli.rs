@@ -578,13 +578,13 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
     let begin = format!("ironflowx executions begin-step --lease {lease} --position 1 --name pay");
     if path == "executions begin-step" {
         w.run(&begin, "");
-        return None;
+        return Some(run_id);
     }
     if path == "executions complete-step" {
         ok(w, &begin);
         let complete = format!("ironflowx executions complete-step --lease {lease} --position 1");
         w.run(&format!("{complete} --output 1"), "");
-        return None;
+        return Some(run_id);
     }
     if path == "executions fail-step" {
         ok(w, &begin);
@@ -592,7 +592,7 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
             &format!("ironflowx executions fail-step --lease {lease} --position 1 --message refused --final"),
             "",
         );
-        return None;
+        return Some(run_id);
     }
     let line = match path {
         "executions fail" => format!(
