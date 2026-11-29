@@ -22,8 +22,24 @@ cp Cargo.lock "$lock"
 vendored=$(mktemp -d)
 cp -R vendor/foundation/. "$vendored"
 mkdir -p .cargo
-trap 'rm -f .cargo/config.toml; rmdir .cargo 2>/dev/null || true; mv "$lock" Cargo.lock
-  cp -R "$vendored/." vendor/foundation/; rm -rf "$vendored"' EXIT
+restore() {
+  local status=$? file
+  # A second interrupt must not cut the restore short; the copies inherit the ignore.
+  trap '' INT TERM
+  rm -f .cargo/config.toml
+  rmdir .cargo 2>/dev/null || true
+  mv "$lock" Cargo.lock || status=1
+  # Only the helpers are overlaid, so only they are written back.
+  while IFS= read -r file; do
+    cp "$vendored/$file" "vendor/foundation/$file" || {
+      echo "conformance: could not restore vendor/foundation/$file; the pinned copies are in $vendored"
+      exit 1
+    }
+  done < <(cd "$vendored" && find . -type f -name '*.rs' | sed 's|^\./||')
+  rm -rf "$vendored"
+  exit "$status"
+}
+trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 while IFS= read -r file; do
