@@ -122,6 +122,7 @@ Feature: CLI: generated commands, one envelope, and describe
       | functions list           | read    | false         |
       | runs start               | write   | true          |
       | runs get                 | read    | false         |
+      | runs list                | read    | false         |
       | executions claim         | execute | true          |
       | executions begin-step    | execute | true          |
       | executions complete-step | execute | true          |
