@@ -157,10 +157,21 @@ fn each_command_prints_its_operations_answer() {
         r#""key_id":"0190b5f0-0000-7000-8000-000000000001","#,
         r#""origin":"minted","scopes":["admin"],"status":"revoked"}"#,
     );
-    let environment = concat!(
-        r#"{"address":"default/main","created_at":"2023-11-14T22:13:20Z","#,
-        r#""env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","#,
-        r#""name":"main","project_id":"0190b5f0-0000-7000-8000-000000000004"}"#,
+    // Foundation's helper moved this fixture from 20.000 to 20.009 (foundation #283), and
+    // ci/conformance.sh builds that helper from the checkout, so accept the fixture's millisecond.
+    let millis = common::environments()[0].created_at.as_millis();
+    assert_eq!(millis / 1_000, 1_700_000_000, "the fixture's second moved");
+    let fraction = match millis % 1_000 {
+        0 => String::new(),
+        ms => format!(".{ms:03}"),
+    };
+    let environment = format!(
+        concat!(
+            r#"{{"address":"default/main","created_at":"2023-11-14T22:13:20{}Z","#,
+            r#""env":"0190b5f0-0000-7000-8000-000000000003.00112233445566778899aabbccddeeff","#,
+            r#""name":"main","project_id":"0190b5f0-0000-7000-8000-000000000004"}}"#,
+        ),
+        fraction
     );
     let event = concat!(
         r#"{"data":{"b":1.50,"a":[9007199254740993,"\u00e9é\\\"",1e2]},"#,

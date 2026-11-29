@@ -2,10 +2,10 @@
 # Usage: ci/conformance.sh <path-to-foundation>
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
 # checkout at <path>, in place of the commit Cargo.toml pins, through a [patch] in a temporary
-# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The suite still runs the
-# vendored feature files and test helpers (vendor/foundation/), which follow the pin, not <path>.
-# Cargo.lock is restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is
-# set.
+# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored test helpers
+# (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so they build
+# against <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the vendored
+# files are restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
@@ -19,8 +19,45 @@ if [ -e .cargo/config.toml ]; then
 fi
 lock=$(mktemp)
 cp Cargo.lock "$lock"
+vendored=$(mktemp -d)
+cp -R vendor/foundation/. "$vendored"
 mkdir -p .cargo
-trap 'rm -f .cargo/config.toml; rmdir .cargo 2>/dev/null || true; mv "$lock" Cargo.lock' EXIT
+restore() {
+  local status=$? file
+  # A second interrupt must not cut the restore short; the copies inherit the ignore.
+  trap '' INT TERM
+  rm -f .cargo/config.toml || status=1
+  rmdir .cargo 2>/dev/null || true
+  mv "$lock" Cargo.lock || {
+    echo "conformance: could not restore Cargo.lock; the pinned copy is $lock"
+    status=1
+  }
+  # Only the helpers are overlaid, so only they are written back; one failure stops none.
+  local kept=
+  while IFS= read -r file; do
+    cp "$vendored/${file#vendor/foundation/}" "$file" || {
+      echo "conformance: could not restore $file"
+      kept=1
+    }
+  done < <(find vendor/foundation -type f -name '*.rs')
+  if [ -n "$kept" ]; then
+    echo "conformance: the pinned copies are in $vendored"
+    exit 1
+  fi
+  rm -rf "$vendored"
+  exit "$status"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+while IFS= read -r file; do
+  path=${file#vendor/foundation/}
+  [ -f "$foundation/$path" ] || {
+    echo "conformance: $path is not in $foundation"
+    exit 2
+  }
+  cp "$foundation/$path" "$file"
+done < <(find vendor/foundation -type f -name '*.rs' | sort)
 {
   echo '[patch."https://github.com/ironflowx/foundation"]'
   # Every foundation crate Cargo.lock names, so none is left at the pin.
