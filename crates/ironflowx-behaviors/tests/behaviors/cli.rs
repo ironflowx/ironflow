@@ -533,8 +533,9 @@ fn requires(output: &jsonschema::Validator, answer: &Value, parent: &str, fields
 }
 
 /// Calls `path` on what a fresh engine lacks for its example: an event, a function, a run, or a
-/// claimed run and its open step, or its lease. The answer is `w`'s last run.
-fn real(w: &mut Cli, path: &str) {
+/// claimed run and its open step, or its lease. The answer is `w`'s last command output.
+/// Returns the run ID for a command that needed a claim.
+fn real(w: &mut Cli, path: &str) -> Option<String> {
     let ok = |w: &mut Cli, line: &str| {
         w.run(line, "");
         w.succeeded()
@@ -543,23 +544,25 @@ fn real(w: &mut Cli, path: &str) {
         let emitted = ok(w, "ironflowx events emit --name describe.probe");
         let id = emitted["event_id"].as_str().unwrap().to_owned();
         w.run(&format!("ironflowx events get --event-id {id}"), "");
-        return;
+        return None;
     }
     ok(w, "ironflowx functions put --name refund --code v1");
     if path == "functions get" {
         w.run("ironflowx functions get --name refund", "");
-        return;
+        return None;
     }
     if path == "runs start" {
         w.run("ironflowx runs start --function refund", "");
-        return;
+        return None;
     }
     let started = ok(w, "ironflowx runs start --function refund");
     let run_id = started["run_id"].as_str().unwrap().to_owned();
     if path == "runs get" {
         w.run(&format!("ironflowx runs get --run-id {run_id}"), "");
-        return;
+        return None;
     }
+    // A read waits until the start has folded. The no-wait claim reads the store as it is.
+    ok(w, &format!("ironflowx runs get --run-id {run_id}"));
     let claimed = ok(
         w,
         "ironflowx executions claim --functions refund@v1 --wait-seconds 0",
@@ -575,13 +578,13 @@ fn real(w: &mut Cli, path: &str) {
     let begin = format!("ironflowx executions begin-step --lease {lease} --position 1 --name pay");
     if path == "executions begin-step" {
         w.run(&begin, "");
-        return;
+        return None;
     }
     if path == "executions complete-step" {
         ok(w, &begin);
         let complete = format!("ironflowx executions complete-step --lease {lease} --position 1");
         w.run(&format!("{complete} --output 1"), "");
-        return;
+        return None;
     }
     if path == "executions fail-step" {
         ok(w, &begin);
@@ -589,7 +592,7 @@ fn real(w: &mut Cli, path: &str) {
             &format!("ironflowx executions fail-step --lease {lease} --position 1 --message refused --final"),
             "",
         );
-        return;
+        return None;
     }
     let line = match path {
         "executions fail" => format!(
@@ -601,6 +604,7 @@ fn real(w: &mut Cli, path: &str) {
         other => panic!("no real call for {other}"),
     };
     w.run(&line, "");
+    Some(run_id)
 }
 
 /// SRV-12: what is advertised is what a real engine accepts and the CLI prints.
@@ -642,6 +646,7 @@ fn every_example(_: &mut Cli) {
             "executions fail",
             "executions release",
         ];
+        let mut run_id = None;
         if absent.contains(&path) {
             assert_eq!(w.ran().status.code(), Some(5), "{path}");
             assert_eq!(w.envelope()["code"], "not_found", "{path}");
@@ -651,7 +656,7 @@ fn every_example(_: &mut Cli) {
             }
             // What the example names is absent. Make it, then call the command on it, to
             // exercise the answer schema.
-            real(&mut w, path);
+            run_id = real(&mut w, path);
         }
         let answer = w.succeeded();
         assert!(output.is_valid(&answer), "{path}: output fails its schema");
@@ -689,6 +694,13 @@ fn every_example(_: &mut Cli) {
             "executions fail" => {
                 requires(&output, &answer, "/retry", &["due_at"]);
                 assert!(answer["retry"]["due_at"].is_string(), "{answer}");
+                let run_id = run_id.expect("the claimed run's ID");
+                w.run(&format!("ironflowx runs get --run-id {run_id}"), "");
+                let run = w.succeeded();
+                assert_eq!(run["run_id"], run_id);
+                assert_eq!(run["status"], "queued");
+                assert_eq!(run["body_failures"], 1);
+                assert_eq!(run["due_at"], answer["retry"]["due_at"]);
             }
             "executions complete" => {
                 requires(&output, &answer, "", &["ended"]);
@@ -702,7 +714,7 @@ fn every_example(_: &mut Cli) {
             "executions heartbeat" => {
                 let error = &answer["results"][0]["error"];
                 assert_eq!(error["kind"], "not_found", "{path}: {answer}");
-                real(&mut w, path);
+                assert!(real(&mut w, path).is_some());
                 let renewed = w.succeeded();
                 assert!(output.is_valid(&renewed), "{path}: {renewed}");
                 requires(&output, &renewed, "/results/0/renewed", &["lease_until"]);
