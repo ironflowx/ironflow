@@ -9,12 +9,12 @@ use ironflowx_operations::{Engine, key_id};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunRequest, HeartbeatRequest,
-    HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
-    ListKeysRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami,
-    WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
+    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, OpError,
+    Operation, Operations, PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest,
+    RevokeKeyRequest, Run, RunEnd, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// Diagnostic text may contain a path, and an operator can paste a credential into one.
@@ -129,7 +129,9 @@ impl Operations for Logged {
         CompleteStepRequest,
         CompleteStepResponse
     );
+    logged!(fail_step, FailStep, FailStepRequest, FailStepResponse);
     logged!(complete_run, CompleteRun, CompleteRunRequest, RunEnd);
+    logged!(fail_run, FailRun, FailRunRequest, FailRunResponse);
     logged!(heartbeat, Heartbeat, HeartbeatRequest, HeartbeatResponse);
     logged!(release_run, ReleaseRun, ReleaseRunRequest, Timestamp);
 }

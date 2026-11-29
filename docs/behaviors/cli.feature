@@ -125,7 +125,9 @@ Feature: CLI: generated commands, one envelope, and describe
       | executions claim         | execute | true          |
       | executions begin-step    | execute | true          |
       | executions complete-step | execute | true          |
+      | executions fail-step     | execute | true          |
       | executions complete      | execute | true          |
+      | executions fail          | execute | true          |
       | executions heartbeat     | execute | true          |
       | executions release       | execute | true          |
 
