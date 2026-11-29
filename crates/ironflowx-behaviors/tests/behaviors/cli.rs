@@ -607,6 +607,19 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
     Some(run_id)
 }
 
+/// `runs list`'s published output schema, as `describe` gives it.
+fn runs_output() -> jsonschema::Validator {
+    let mut d = Cli::new();
+    d.run("ironflowx describe runs list", "");
+    schema(&d.succeeded()["output"])
+}
+
+/// Runs `line`, which must succeed.
+fn ok_run(w: &mut Cli, line: &str) {
+    w.run(line, "");
+    w.succeeded();
+}
+
 /// SRV-12: what is advertised is what a real engine accepts and the CLI prints.
 #[then("every described example works against a fresh engine with the bootstrap key")]
 fn every_example(_: &mut Cli) {
@@ -690,6 +703,16 @@ fn every_example(_: &mut Cli) {
                         "step": {"position": 1, "name": "pay"}
                     }}})
                 );
+                // foundation#222: the run lists that codeless step failure as its step, with no
+                // code and no message.
+                w.run("ironflowx runs list --function refund", "");
+                let listed = w.succeeded();
+                assert!(runs_output().is_valid(&listed), "{listed}");
+                assert_eq!(
+                    listed["runs"][0]["error"],
+                    json!({"step": {"position": 1, "name": "pay"}}),
+                    "{listed}"
+                );
             }
             "executions fail" => {
                 requires(&output, &answer, "/retry", &["due_at"]);
@@ -701,6 +724,18 @@ fn every_example(_: &mut Cli) {
                 assert_eq!(run["status"], "queued");
                 assert_eq!(run["body_failures"], 1);
                 assert_eq!(run["due_at"], answer["retry"]["due_at"]);
+                // foundation#222: the run lists its codeless body failure as an error of neither
+                // code nor step, `{}`; a run with no error lists none.
+                ok_run(&mut w, "ironflowx runs start --function refund");
+                w.run("ironflowx runs list --function refund", "");
+                let listed = w.succeeded();
+                assert!(runs_output().is_valid(&listed), "{listed}");
+                let runs = listed["runs"].as_array().unwrap();
+                assert_eq!(runs.len(), 2, "{listed}");
+                assert!(runs[0].get("error").is_none(), "{listed}");
+                assert_eq!(runs[1]["run_id"], run_id);
+                assert_eq!(runs[1]["error"], json!({}), "{listed}");
+                assert_eq!(runs[1]["body_failures"], 1, "{listed}");
             }
             "executions complete" => {
                 requires(&output, &answer, "", &["ended"]);
@@ -708,6 +743,8 @@ fn every_example(_: &mut Cli) {
             }
             // A fresh engine has no function: an empty page, with no next.
             "functions list" => assert_eq!(answer, json!({"functions": []}), "{path}"),
+            // A fresh engine has no run: an empty page, with no next.
+            "runs list" => assert_eq!(answer, json!({"runs": []}), "{path}"),
             "executions release" => requires(&output, &answer, "", &["due_at"]),
             // A heartbeat of a lease no fresh engine has: a result that says so. Then one of a
             // claimed run's lease, renewed.
@@ -746,7 +783,14 @@ fn input_edges(_: &mut Cli) {
     for (path, accepted, refused) in [
         ("events list", pages.clone(), bad_pages.clone()),
         ("keys list", pages.clone(), bad_pages.clone()),
-        ("functions list", pages, bad_pages),
+        ("functions list", pages.clone(), bad_pages.clone()),
+        ("runs list", pages, bad_pages),
+        // A run's status is one of the four, as it prints.
+        (
+            "runs list",
+            [json!({"status": "queued"}), json!({"status": "failed"})],
+            [json!({"status": "done"}), json!({"status": "Queued"})],
+        ),
         (
             "keys create",
             [

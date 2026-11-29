@@ -4,4 +4,4 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-engine = { package = "ironflowx-cell", git = "https://github.com/ironflowx/foundation", rev = "cc982b298afd210e23a39c76a7262d1e84c9cc21" }
+engine = { package = "ironflowx-cell", git = "https://github.com/ironflowx/foundation", rev = "6dfb362208dae3db6ae84f86e7760b3e2035b6e7" }
