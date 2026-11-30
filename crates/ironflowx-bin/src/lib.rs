@@ -307,14 +307,14 @@ async fn open(data_dir: &Path, seed: Option<Secret>) -> Result<Engine, ServeErro
     let dir = data_dir.to_owned();
     let has_seed = seed.is_some();
     blocking(move || prepare(&dir, has_seed, is_bootstrapped)).await?;
+    let opened = Engine::open(data_dir, HostClock, seed.as_ref()).await;
+    drop(seed);
     let Opened {
         engine,
         minted,
         lost_secret,
         seed,
-    } = Engine::open(data_dir, HostClock, seed)
-        .await
-        .map_err(ServeError::Engine)?;
+    } = opened.map_err(ServeError::Engine)?;
     if lost_secret {
         tracing::warn!("an earlier start minted a key nobody received; this open revoked it");
     }
