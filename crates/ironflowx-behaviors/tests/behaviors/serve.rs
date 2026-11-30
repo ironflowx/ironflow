@@ -726,8 +726,8 @@ async fn emits_data(w: &mut Serve, cell: String, codec: String) {
 async fn read(w: &Serve, codec: &str) -> Event {
     let emitted = w.emitted.as_ref().expect("an emit");
     let request = GetEventRequest {
-        event_id: emitted.as_ref().expect("an event").event_id.to_string(),
-        ..GetEventRequest::default()
+        event_id: Some(emitted.as_ref().expect("an event").event_id.to_string()),
+        ..Default::default()
     };
     let client = w.events(codec);
     let answer = client
@@ -798,6 +798,7 @@ async fn observer_lists_none(w: &mut Serve) {
     let request = ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     };
     let page = client
         .list_events(&Call::with_key(Secret::new(key)), request)
@@ -1422,6 +1423,7 @@ async fn still_there(w: &mut Serve) {
             ListEventsRequest {
                 limit: std::num::NonZeroU32::new(200),
                 cursor: None,
+                name: None,
             },
         )
         .await

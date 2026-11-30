@@ -154,6 +154,7 @@ impl Change {
                 let all = ListEventsRequest {
                     limit: None,
                     cursor: None,
+                    name: None,
                 };
                 let page = served.engine.list_events(cx, all).await.unwrap();
                 page.events.iter().filter(|e| e.name == name).count()

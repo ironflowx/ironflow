@@ -101,12 +101,7 @@ impl Write {
             if let Reply::Acknowledged(answers) = reply {
                 let id = answers[i].event_id;
                 let got = client
-                    .get_event(
-                        auth,
-                        GetEventRequest {
-                            event_id: id.to_string(),
-                        },
-                    )
+                    .get_event(auth, GetEventRequest::EventId(id.to_string()))
                     .await;
                 let got = expect_answer(got, "acknowledged ID reads back");
                 assert!(event.as_ref() == Some(&got), "get matches the listed event");
@@ -186,6 +181,7 @@ async fn list(client: &Client, auth: &Call) -> BTreeMap<String, Event> {
                 ListEventsRequest {
                     limit: NonZeroU32::new(7),
                     cursor,
+                    name: None,
                 },
             )
             .await;
@@ -392,12 +388,7 @@ async fn acknowledged_read_waits_for_fold() {
     let id = answers[0].event_id;
     let read = tokio::spawn(async move {
         observer
-            .get_event(
-                &auth,
-                GetEventRequest {
-                    event_id: id.to_string(),
-                },
-            )
+            .get_event(&auth, GetEventRequest::EventId(id.to_string()))
             .await
     });
     // Only the observer's read can cross this point, and only with the correct committed head.
