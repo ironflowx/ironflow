@@ -312,6 +312,7 @@ fn key_request() -> CreateKeyRequest {
         scopes: [Scope::Read].into(),
         expires_at: None,
         label: Some("held transaction".into()),
+        if_label_absent: false,
     }
 }
 

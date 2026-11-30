@@ -222,12 +222,12 @@ fn each_command_prints_its_operations_answer() {
         ),
         (
             &["keys", "create"],
-            "CreateKeyRequest { scopes: {}, expires_at: None, label: None }",
+            "CreateKeyRequest { scopes: {}, expires_at: None, label: None, if_label_absent: false }",
             format!(r#"{{"info":{info},"key":"{CREATED}"}}"#),
         ),
         (
             &["keys", "list"],
-            "ListKeysRequest { limit: None, cursor: None }",
+            "ListKeysRequest { limit: None, cursor: None, label: None }",
             format!(r#"{{"keys":[{info},{bootstrap}],"next":"0123.7"}}"#),
         ),
         (
@@ -288,8 +288,9 @@ fn a_request_is_what_its_flags_or_its_json_give() {
         scopes: [Scope::Read, Scope::Write].into(),
         expires_at: Some(Timestamp::from_millis(4_070_908_800_120)),
         label: Some("agent é".into()),
+        if_label_absent: true,
     };
-    let created_json = r#"{"scopes":["write","read"],"expires_at":"2099-01-01T01:00:00.120+01:00","label":"agent é"}"#;
+    let created_json = r#"{"scopes":["write","read"],"expires_at":"2099-01-01T01:00:00.120+01:00","label":"agent é","if_label_absent":true}"#;
     let listed = ListEventsRequest {
         limit: NonZeroU32::new(4_294_967_295),
         cursor: Some("0123.7".into()),
@@ -298,6 +299,7 @@ fn a_request_is_what_its_flags_or_its_json_give() {
     let keys = ListKeysRequest {
         limit: NonZeroU32::new(7),
         cursor: Some(String::new()),
+        label: Some("agent é".into()),
     };
     let id = "0190b5f0-0000-7000-8000-000000000005";
     let got = GetEventRequest::EventId(id.into());
@@ -439,6 +441,7 @@ fn a_request_is_what_its_flags_or_its_json_give() {
                 "write",
                 "--label",
                 "agent é",
+                "--if-label-absent",
                 "--expires-at",
                 "2099-01-01T00:00:00.12Z",
                 "--scopes",
@@ -453,7 +456,9 @@ fn a_request_is_what_its_flags_or_its_json_give() {
             format!("{created:?}"),
         ),
         (
-            &["keys", "list", "--limit", "7", "--cursor", ""],
+            &[
+                "keys", "list", "--limit", "7", "--cursor", "", "--label", "agent é",
+            ],
             "",
             format!("{keys:?}"),
         ),
