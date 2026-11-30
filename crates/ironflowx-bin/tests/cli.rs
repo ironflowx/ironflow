@@ -1161,6 +1161,7 @@ fn every_kind_is_one_envelope_and_one_exit_code() {
     ] {
         for hint in [None, Some("do\nthis")] {
             served.answers(Err(OpError {
+                reason: None,
                 kind,
                 message: "two\n\"lines\"".into(),
                 hint: hint.map(str::to_owned),
@@ -1220,6 +1221,7 @@ fn a_key_an_answer_repeats_is_not_printed() {
                 false => text(repeats),
             };
             served.answers(Err(OpError {
+                reason: None,
                 kind: ErrorKind::Unauthenticated,
                 message: text(in_message),
                 hint: Some(text(in_hint)),

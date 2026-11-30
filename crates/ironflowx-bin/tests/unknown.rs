@@ -182,6 +182,7 @@ fn labelled(name: &str) -> CreateKeyRequest {
 
 fn unknown(message: &str, hint: &str) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Unknown,
         message: message.into(),
         hint: Some(hint.into()),

@@ -47,6 +47,7 @@ pub(super) fn answer(path: Option<&str>) -> Value {
     let mut exit_codes = vec![json!({"code": 0, "kind": "success", "retryable": false})];
     exit_codes.extend(EXIT_KINDS.iter().map(|&kind| {
         let error = OpError {
+            reason: None,
             kind,
             message: String::new(),
             hint: None,

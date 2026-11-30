@@ -458,6 +458,7 @@ fn answer(command: &str, matches: &ArgMatches) -> Result<String, OpError> {
     let mut answer = runtime
         .block_on(generated::call(command, &client, &cx, &request))
         .map_err(|e| without_secret(e, &cx))?;
+    omit_item_reasons(command, &mut answer);
     complete(&mut answer, known.answer);
     let text = render(&answer, &Kind::Message(known.answer), indent)?;
     if repeats_secret(&text, &cx) {
@@ -520,6 +521,22 @@ fn without_secret(mut e: OpError, cx: &Call) -> OpError {
         }
     }
     e
+}
+
+/// Keep the CLI's item error format when a server supplies an API refusal reason.
+fn omit_item_reasons(command: &str, answer: &mut Value) {
+    let field = match command {
+        "events emit-batch" => "items",
+        "executions heartbeat" => "results",
+        _ => return,
+    };
+    if let Some(items) = answer.get_mut(field).and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(error) = item.get_mut("error").and_then(Value::as_object_mut) {
+                error.remove("reason");
+            }
+        }
+    }
 }
 
 /// Adds the fields that hold their defaults, which wire JSON leaves out, so an absent one is always
@@ -619,6 +636,7 @@ pub fn end(result: Result<(), OpError>) -> ExitCode {
 
 fn invalid(message: impl Into<String>) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: message.into(),
         hint: None,
@@ -627,6 +645,7 @@ fn invalid(message: impl Into<String>) -> OpError {
 
 fn internal(message: String) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Internal,
         message,
         hint: None,
@@ -645,6 +664,36 @@ fn unprinted(e: &io::Error) -> OpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_keeps_its_item_error_format() {
+        for (command, field, success) in [
+            (
+                "events emit-batch",
+                "items",
+                json!({"ok": {"duplicate": false}}),
+            ),
+            (
+                "executions heartbeat",
+                "results",
+                json!({"renewed": {"lease_until": "2023-11-14T22:13:20Z"}}),
+            ),
+        ] {
+            let older = json!({"kind": "invalid", "message": "refused"});
+            let mut newer = older.clone();
+            newer["reason"] = json!("future_code");
+            let mut answer = json!({(field): [
+                success, {"error": newer}, {"error": older},
+            ]});
+            omit_item_reasons(command, &mut answer);
+            assert_eq!(
+                answer,
+                json!({(field): [
+                    success, {"error": older}, {"error": older},
+                ]})
+            );
+        }
+    }
 
     #[test]
     fn a_command_is_found_under_its_words() {
