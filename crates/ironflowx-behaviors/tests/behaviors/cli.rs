@@ -801,7 +801,10 @@ fn input_edges(_: &mut Cli) {
         ),
         (
             "events get",
-            [json!({}), json!({"event_id": ID})],
+            [
+                json!({"idempotency_key": "order-1:request"}),
+                json!({"event_id": ID}),
+            ],
             [
                 json!({"event_id": "bad"}),
                 json!({"event_id": ID.to_uppercase()}),
@@ -823,6 +826,14 @@ fn input_edges(_: &mut Cli) {
         }
         for value in refused {
             assert!(!input.is_valid(&value), "{path} input accepted {value}");
+        }
+        if path == "events get" {
+            for value in [
+                json!({}),
+                json!({"event_id": ID, "idempotency_key": "order-1:request"}),
+            ] {
+                assert!(!input.is_valid(&value), "{path} input accepted {value}");
+            }
         }
     }
 }

@@ -109,6 +109,14 @@ impl Served {
     }
 }
 
+const GET_EVENT: &[&str] = &[
+    "events",
+    "get",
+    "--event-id",
+    "0190b5f0-0000-7000-8000-000000000005",
+];
+const LIST_EVENTS: &[&str] = &["events", "list"];
+
 /// D65: no field an agent must guess at, and one line.
 #[test]
 fn every_field_that_is_not_optional_is_printed() {
@@ -188,47 +196,47 @@ fn each_command_prints_its_operations_answer() {
     );
     for (args, request, answer) in [
         (
-            ["events", "emit"],
+            &["events", "emit"][..],
             r#"EmitRequest { name: "", data: None, metadata: None, version: None, idempotency_key: None }"#,
             r#"{"duplicate":false,"event_id":"0190b5f0-0000-7000-8000-000000000005"}"#.to_owned(),
         ),
         (
-            ["events", "emit-batch"],
+            &["events", "emit-batch"],
             "EmitBatchRequest { items: [] }",
             r#"{"items":[]}"#.to_owned(),
         ),
         (
-            ["events", "get"],
-            r#"GetEventRequest { event_id: "" }"#,
+            GET_EVENT,
+            r#"EventId("0190b5f0-0000-7000-8000-000000000005")"#,
             event.to_owned(),
         ),
         (
-            ["events", "list"],
-            "ListEventsRequest { limit: None, cursor: None }",
+            LIST_EVENTS,
+            "ListEventsRequest { limit: None, cursor: None, name: None }",
             format!(r#"{{"events":[{event},{plain}],"next":"0123.7"}}"#),
         ),
         (
-            ["environments", "list"],
+            &["environments", "list"],
             "ListEnvironmentsRequest",
             format!(r#"{{"environments":[{environment}]}}"#),
         ),
         (
-            ["keys", "create"],
+            &["keys", "create"],
             "CreateKeyRequest { scopes: {}, expires_at: None, label: None }",
             format!(r#"{{"info":{info},"key":"{CREATED}"}}"#),
         ),
         (
-            ["keys", "list"],
+            &["keys", "list"],
             "ListKeysRequest { limit: None, cursor: None }",
             format!(r#"{{"keys":[{info},{bootstrap}],"next":"0123.7"}}"#),
         ),
         (
-            ["keys", "revoke"],
+            &["keys", "revoke"],
             r#"RevokeKeyRequest { key_id: "" }"#,
             "{}".to_owned(),
         ),
     ] {
-        let mut command = command(&args);
+        let mut command = command(args);
         command.env("IRONFLOWX_URL", &served.url);
         let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
         assert_eq!(stdout(&out), format!("{answer}\n"));
@@ -285,15 +293,14 @@ fn a_request_is_what_its_flags_or_its_json_give() {
     let listed = ListEventsRequest {
         limit: NonZeroU32::new(4_294_967_295),
         cursor: Some("0123.7".into()),
+        name: Some("order.placed".into()),
     };
     let keys = ListKeysRequest {
         limit: NonZeroU32::new(7),
         cursor: Some(String::new()),
     };
     let id = "0190b5f0-0000-7000-8000-000000000005";
-    let got = GetEventRequest {
-        event_id: id.into(),
-    };
+    let got = GetEventRequest::EventId(id.into());
     let revoked = RevokeKeyRequest { key_id: id.into() };
     for (args, stdin, request) in [
         (
@@ -393,6 +400,14 @@ fn a_request_is_what_its_flags_or_its_json_give() {
         ),
         (&["events", "get", "--event-id", id], "", format!("{got:?}")),
         (
+            &["events", "get", "--idempotency-key", "order-1:request"],
+            "",
+            format!(
+                "{:?}",
+                GetEventRequest::IdempotencyKey("order-1:request".into())
+            ),
+        ),
+        (
             &[
                 "events",
                 "list",
@@ -400,6 +415,8 @@ fn a_request_is_what_its_flags_or_its_json_give() {
                 "4294967295",
                 "--cursor",
                 "0123.7",
+                "--name",
+                "order.placed",
             ],
             "",
             format!("{listed:?}"),
@@ -409,7 +426,7 @@ fn a_request_is_what_its_flags_or_its_json_give() {
                 "events",
                 "list",
                 "--json",
-                r#"{"limit":4294967295,"cursor":"0123.7"}"#,
+                r#"{"limit":4294967295,"cursor":"0123.7","name":"order.placed"}"#,
             ],
             "",
             format!("{listed:?}"),
@@ -814,16 +831,16 @@ fn stored_data_that_repeats_the_callers_key_is_not_printed() {
             let printed = printed(data, &rest);
             served.holds(event, Some("0123.7"));
             for (args, printed) in [
-                (["events", "get"], format!("{printed}\n")),
+                (GET_EVENT, format!("{printed}\n")),
                 (
-                    ["events", "list"],
+                    LIST_EVENTS,
                     format!("{{\"events\":[{printed}],\"next\":\"0123.7\"}}\n"),
                 ),
             ] {
-                let out = call(&args, KEY);
+                let out = call(args, KEY);
                 assert_eq!(envelope(&out), (refused.clone(), 1), "{args:?} {held}");
                 // Another key's holder reads it.
-                let out = call(&args, &other);
+                let out = call(args, &other);
                 assert_eq!(out.status.code(), Some(0), "{args:?} {held}");
                 assert_eq!(stdout(&out), printed, "{args:?} {held}");
             }
@@ -836,7 +853,7 @@ fn stored_data_that_repeats_the_callers_key_is_not_printed() {
         ..plain()
     };
     served.holds(event, None);
-    let out = call(&["events", "get"], KEY);
+    let out = call(GET_EVENT, KEY);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), format!("{}\n", printed(&data, "")));
 }
@@ -858,8 +875,8 @@ fn json_text_that_is_no_json_is_not_printed() {
             ..event()
         };
         served.holds(event, None);
-        for args in [["events", "get"], ["events", "list"]] {
-            let mut command = command(&args);
+        for args in [GET_EVENT, LIST_EVENTS] {
+            let mut command = command(args);
             let out = command.env("IRONFLOWX_URL", &served.url).output().unwrap();
             let message = "the answer holds JSON text that is no JSON";
             let refused = json!({"code": "internal", "message": message, "retryable": false});
@@ -917,35 +934,35 @@ fn a_state_change_no_engine_answers_is_unknown() {
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     for (args, hint) in [
-        (["events", "get"], None),
-        (["events", "list"], None),
+        (GET_EVENT, None),
+        (LIST_EVENTS, None),
         (
-            ["events", "emit"],
+            &["events", "emit"],
             Some("check first what landed: a retry may store a second event"),
         ),
         (
-            ["events", "emit-batch"],
+            &["events", "emit-batch"],
             Some(
                 "retry unchanged only if every item had an idempotency key and keeps it; \
                  else check first what landed",
             ),
         ),
-        (["environments", "list"], None),
-        (["keys", "list"], None),
+        (&["environments", "list"], None),
+        (&["keys", "list"], None),
         (
-            ["keys", "create"],
+            &["keys", "create"],
             Some(
                 "the key may be stored: list the keys before the retry, and again after the \
                  engine reopens; revoke the one no holder has",
             ),
         ),
         (
-            ["keys", "revoke"],
+            &["keys", "revoke"],
             Some("retry: revoking a revoked key succeeds, and one that revoked itself is refused"),
         ),
     ] {
         let call = |url: &str| {
-            let mut command = command(&args);
+            let mut command = command(args);
             command.env("IRONFLOWX_URL", url);
             let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
             let (envelope, exit) = envelope(&out);
@@ -1110,7 +1127,7 @@ fn a_terminal_gets_indented_output() {
 "#;
     assert_eq!(on_a_terminal(served.whoami()), expected);
     // What an event holds stays on its line.
-    let mut get = command(&["events", "get"]);
+    let mut get = command(GET_EVENT);
     get.env("IRONFLOWX_URL", &served.url);
     let expected = r#"{
   "data": {"b":1.50,"a":[9007199254740993,"\u00e9é\\\"",1e2]},

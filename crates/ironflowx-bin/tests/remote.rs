@@ -280,6 +280,7 @@ async fn event_data_crosses_every_protocol_byte_for_byte() {
         let newest = ListEventsRequest {
             limit: NonZeroU32::new(100),
             cursor: None,
+            name: None,
         };
         expected(engine.list_events(&cx, newest.clone()).await.unwrap());
         let remote = Client::new(&format!("http://{addr}")).unwrap();
@@ -293,7 +294,7 @@ async fn event_data_crosses_every_protocol_byte_for_byte() {
             let page = reader.list_events_with_options(request, bearer()).await;
             expected(page.unwrap().into_owned().try_into().unwrap());
             let request = wire::GetEventRequest {
-                event_id: first.event_id.clone(),
+                event_id: Some(first.event_id.clone()),
                 ..Default::default()
             };
             let one = reader.get_event_with_options(request, bearer()).await;
@@ -310,6 +311,7 @@ async fn event_data_crosses_every_protocol_byte_for_byte() {
         let request = ListEventsRequest {
             limit: NonZeroU32::new(200),
             cursor,
+            name: None,
         };
         let page = engine.list_events(&key(admin.expose()), request).await;
         let page = page.unwrap();
@@ -385,6 +387,7 @@ async fn the_cli_prints_event_data_as_it_was_sent() {
     let request = ListEventsRequest {
         limit: NonZeroU32::new(200),
         cursor: None,
+        name: None,
     };
     let page = engine.list_events(&key(admin.expose()), request).await;
     let mut stored = page.unwrap().events;
@@ -448,6 +451,7 @@ async fn the_largest_page_of_events_fits() {
     let request = || ListEventsRequest {
         limit: NonZeroU32::new(200),
         cursor: None,
+        name: None,
     };
     let page = engine.list_events(&cx, request()).await.unwrap();
     let held = |e: &Event| e.data.len() + e.metadata.as_ref().unwrap().len();
@@ -474,7 +478,7 @@ async fn the_largest_page_of_events_fits() {
     // The newest event is a byte longer than the oldest, which leaves, so the next oldest does not
     // fit: those two are the next page.
     let newest = emit(vec![item(200, size(0) + 1)]).await[0].to_string();
-    let newest = GetEventRequest { event_id: newest };
+    let newest = GetEventRequest::EventId(newest);
     let newest = engine.get_event(&cx, newest).await.unwrap();
     let longer = engine.list_events(&cx, request()).await.unwrap();
     assert_eq!(longer.events.len(), 199);

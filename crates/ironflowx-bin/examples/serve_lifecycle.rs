@@ -293,6 +293,7 @@ const fn latest() -> ListEventsRequest {
     ListEventsRequest {
         limit: None,
         cursor: None,
+        name: None,
     }
 }
 
