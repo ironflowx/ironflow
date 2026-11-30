@@ -98,6 +98,7 @@ fn run_serve(args: &ArgMatches) -> Result<(), OpError> {
 
 fn internal(message: String) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Internal,
         message,
         hint: None,

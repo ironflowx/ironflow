@@ -74,6 +74,7 @@ async fn the_slot_answers_until_the_engine_is_open_and_the_key_is_written() {
     let client = Client::new(&format!("http://{addr}")).unwrap();
     let call = Call::with_key(Secret::new("not a key".into()));
     let starting = OpError {
+        reason: None,
         kind: ErrorKind::Unavailable,
         message: "the engine is unavailable".into(),
         hint: Some("the engine is starting".into()),

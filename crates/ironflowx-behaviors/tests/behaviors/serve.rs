@@ -858,6 +858,7 @@ fn first_is_event(w: &mut Serve) {
 #[then(regex = r#"^the second result is an error of kind invalid with message "([^"]+)"$"#)]
 fn second_is_error(w: &mut Serve, message: String) {
     let refused = OpError {
+        reason: Some("name_required".into()),
         kind: ErrorKind::Invalid,
         message,
         hint: None,

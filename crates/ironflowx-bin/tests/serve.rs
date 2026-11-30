@@ -358,6 +358,7 @@ async fn one_client_gets_each_keys_own_answer_and_no_key_is_kept() {
     client.revoke_key(&call(&admin), request).await.unwrap();
 
     let refused = |kind, message: &str, hint: Option<&str>| OpError {
+        reason: None,
         kind,
         message: message.into(),
         hint: hint.map(str::to_owned),

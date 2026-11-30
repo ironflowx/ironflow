@@ -108,6 +108,7 @@ fn recovery_error(e: RecoverError) -> OpError {
 
 fn error(kind: ErrorKind, message: impl AsRef<str>) -> OpError {
     OpError {
+        reason: None,
         kind,
         message: public_text(message.as_ref()),
         hint: None,

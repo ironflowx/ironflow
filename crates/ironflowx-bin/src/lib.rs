@@ -67,6 +67,7 @@ impl ServeError {
     /// The refusal the binary writes after its log.
     pub fn envelope(&self) -> OpError {
         OpError {
+            reason: None,
             kind: self.kind(),
             message: self.to_string(),
             hint: match self {

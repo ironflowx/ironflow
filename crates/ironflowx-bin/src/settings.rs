@@ -214,6 +214,7 @@ pub fn warn_unread_variables() {
 
 fn invalid(message: impl Into<String>) -> OpError {
     OpError {
+        reason: None,
         kind: ErrorKind::Invalid,
         message: message.into(),
         hint: None,
