@@ -427,6 +427,7 @@ async fn the_largest_page_of_events_fits() {
     let client_of_ours = Client::new(&format!("http://{addr}")).unwrap();
     let cx = key(admin.expose());
     let item = |i: usize, size: usize| EmitRequest {
+        content_type: None,
         name: "\"".repeat(256),
         // A JSON string of backslashes, where escaping doubles every byte.
         data: Some({

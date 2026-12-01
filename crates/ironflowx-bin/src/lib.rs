@@ -562,6 +562,7 @@ mod tests {
             metadata: None,
             version: None,
             idempotency_key: None,
+            content_type: None,
         };
         engine.emit(&cx, event).await.unwrap();
         let late = Duration::from_secs(10);

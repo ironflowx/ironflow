@@ -852,6 +852,7 @@ async fn a_call_logs_only_its_operation_outcome_duration_and_presented_key_id() 
         .emit(
             &Call::with_key(Secret::new(key.to_owned())),
             EmitRequest {
+                content_type: None,
                 name: "log.test".into(),
                 data: Some(br#""accepted_event_data_marker""#.to_vec()),
                 metadata: Some(br#"{"meta":"accepted_event_metadata_marker"}"#.to_vec()),

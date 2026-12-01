@@ -36,6 +36,7 @@ impl Write {
                 let keyed = (caller + item).is_multiple_of(2);
                 let idempotency_key = keyed.then(|| name.clone());
                 EmitRequest {
+                    content_type: None,
                     name,
                     data: Some(DATA.to_vec()),
                     metadata: Some(META.to_vec()),

@@ -1379,6 +1379,7 @@ async fn acknowledged_events(w: &mut Serve) {
                     metadata: None,
                     version: None,
                     idempotency_key: None,
+                    content_type: None,
                 },
             )
             .await

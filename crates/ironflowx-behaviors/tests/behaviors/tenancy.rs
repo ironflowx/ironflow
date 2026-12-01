@@ -554,6 +554,7 @@ fn named(name: &str) -> EmitRequest {
         metadata: None,
         version: None,
         idempotency_key: None,
+        content_type: None,
     }
 }
 
