@@ -80,6 +80,7 @@ fn client(addr: SocketAddr) -> Client {
 
 fn event(name: &str, key: Option<&str>) -> EmitRequest {
     EmitRequest {
+        content_type: None,
         name: name.into(),
         data: None,
         metadata: None,

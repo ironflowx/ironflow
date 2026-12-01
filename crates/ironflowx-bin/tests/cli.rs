@@ -197,7 +197,7 @@ fn each_command_prints_its_operations_answer() {
     for (args, request, answer) in [
         (
             &["events", "emit"][..],
-            r#"EmitRequest { name: "", data: None, metadata: None, version: None, idempotency_key: None }"#,
+            r#"EmitRequest { name: "", data: None, content_type: None, metadata: None, version: None, idempotency_key: None }"#,
             r#"{"duplicate":false,"event_id":"0190b5f0-0000-7000-8000-000000000005"}"#.to_owned(),
         ),
         (
@@ -258,6 +258,7 @@ fn a_request_is_what_its_flags_or_its_json_give() {
     let (data, metadata) = ("\n{ \"id\" : 9007199254740993 }\r\n", "{ }\n");
     let (data_file, metadata_file) = (file("data", data), file("meta data", metadata));
     let emit = |name: &str, data: Option<&str>| EmitRequest {
+        content_type: None,
         name: name.into(),
         data: data.map(Into::into),
         metadata: None,
