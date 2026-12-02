@@ -123,6 +123,7 @@ Feature: CLI: generated commands, one envelope, and describe
       | runs start               | write   | true          |
       | runs get                 | read    | false         |
       | runs list                | read    | false         |
+      | runs journal             | read    | false         |
       | executions claim         | execute | true          |
       | executions begin-step    | execute | true          |
       | executions complete-step | execute | true          |

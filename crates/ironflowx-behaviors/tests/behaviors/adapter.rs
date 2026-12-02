@@ -12,9 +12,9 @@ use ironflowx_proto::{
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
     FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
-    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
+    JournalPage, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest,
+    ListKeysRequest, ListRunsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
     ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunPage, StartRunRequest, StartRunResponse,
     Whoami, WhoamiRequest,
 };
@@ -163,6 +163,7 @@ either! {
     start_run(StartRunRequest) -> StartRunResponse;
     get_run(GetRunRequest) -> Run;
     list_runs(ListRunsRequest) -> RunPage;
+    get_run_journal(GetRunJournalRequest) -> JournalPage;
     claim_run(ClaimRunRequest) -> Option<Claim>;
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;
