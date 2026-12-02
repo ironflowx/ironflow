@@ -199,6 +199,13 @@ pub fn started() -> StartRunResponse {
     }
 }
 
+/// `run_page` with its second run on `v2`, between two on `v1`.
+pub fn mixed_run_page() -> RunPage {
+    let mut page = run_page();
+    page.runs[1].code = "v2".into();
+    page
+}
+
 /// A started run's summary with each field at or near its edge and no two alike, one an event
 /// created whose error is a codeless body failure, `{}` on the wire, and one with no error.
 pub fn run_page() -> RunPage {
@@ -252,6 +259,111 @@ pub fn run_page() -> RunPage {
     RunPage {
         runs: vec![started, triggered, clean],
         next: Some("0123456789abcdef0123456789abcdef.7".into()),
+    }
+}
+
+/// A journal with every kind of entry, each field at or near its edge.
+pub fn journal() -> RunJournal {
+    let t = |ms| Timestamp::from_millis(1_700_000_000_000 + ms);
+    let kinds = [
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v1".into(),
+            input: Some(DATA.into()),
+            event_id: None,
+        },
+        JournalKind::Created {
+            function: "charge".into(),
+            code: "v2".into(),
+            input: None,
+            event_id: Some(EVENT_ID.parse().unwrap()),
+        },
+        JournalKind::Claimed {
+            execution: u32::MAX,
+            lease_until: t(3),
+            lost_leases: None,
+        },
+        JournalKind::Claimed {
+            execution: 2,
+            lease_until: t(4),
+            lost_leases: Some(u32::MAX - 1),
+        },
+        JournalKind::Released {
+            execution: 3,
+            due_at: t(5),
+        },
+        JournalKind::StepBegan {
+            execution: 4,
+            position: u32::MAX - 3,
+            name: "réserve\u{1}".into(),
+            once: true,
+            input: Some(METADATA.into()),
+        },
+        JournalKind::StepBegan {
+            execution: 5,
+            position: 1,
+            name: "pay".into(),
+            once: false,
+            input: None,
+        },
+        JournalKind::StepCompleted {
+            execution: 6,
+            position: 2,
+            output: DATA.into(),
+        },
+        JournalKind::StepFailed {
+            execution: 7,
+            position: 3,
+            error: error(),
+            attempt: u32::MAX - 2,
+            due_at: Some(t(6)),
+        },
+        JournalKind::StepFailed {
+            execution: 8,
+            position: 4,
+            error: RunError {
+                code: None,
+                ..error()
+            },
+            attempt: 1,
+            due_at: None,
+        },
+        JournalKind::BodyFailed {
+            execution: 9,
+            error: RunError {
+                step: None,
+                ..error()
+            },
+            attempt: 2,
+            due_at: t(7),
+        },
+        JournalKind::Completed {
+            execution: 10,
+            output: METADATA.into(),
+        },
+        JournalKind::Failed {
+            execution: 11,
+            error: error(),
+            lost_leases: Some(10),
+        },
+        JournalKind::Failed {
+            execution: 12,
+            error: error(),
+            lost_leases: None,
+        },
+    ];
+    let entries = kinds.into_iter().zip(1..).map(|(kind, n)| JournalEntry {
+        number: if n == 14 { u32::MAX } else { n },
+        at: t(i64::from(n) * 10),
+        by: if n % 2 == 0 {
+            "embedder:app".parse().unwrap()
+        } else {
+            format!("key:{}", &KEY[4..40]).parse().unwrap()
+        },
+        kind,
+    });
+    RunJournal {
+        entries: entries.collect(),
     }
 }
 
@@ -533,8 +645,24 @@ mod answers {
         move |_| answer
     }
 
-    pub(super) fn list_runs(_: &Recording, _: &ListRunsRequest) -> fn(Whoami) -> RunPage {
-        |_| run_page()
+    /// `run_page`, or with a function of `TRIGGERED`, `mixed_run_page`.
+    pub(super) fn list_runs(
+        _: &Recording,
+        req: &ListRunsRequest,
+    ) -> impl FnOnce(Whoami) -> RunPage + use<> {
+        let answer = if req.function.as_deref() == Some(TRIGGERED) {
+            mixed_run_page()
+        } else {
+            run_page()
+        };
+        move |_| answer
+    }
+
+    pub(super) fn get_run_journal(
+        _: &Recording,
+        _: &GetRunJournalRequest,
+    ) -> fn(Whoami) -> RunJournal {
+        |_| journal()
     }
 
     pub(super) fn claim_run(

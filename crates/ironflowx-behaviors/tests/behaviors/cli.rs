@@ -557,8 +557,8 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
     }
     let started = ok(w, "ironflowx runs start --function refund");
     let run_id = started["run_id"].as_str().unwrap().to_owned();
-    if path == "runs get" {
-        w.run(&format!("ironflowx runs get --run-id {run_id}"), "");
+    if path == "runs get" || path == "runs journal" {
+        w.run(&format!("ironflowx {path} --run-id {run_id}"), "");
         return None;
     }
     // A read waits until the start has folded. The no-wait claim reads the store as it is.
@@ -652,6 +652,7 @@ fn every_example(_: &mut Cli) {
             "functions get",
             "runs start",
             "runs get",
+            "runs journal",
             "executions begin-step",
             "executions complete-step",
             "executions fail-step",
@@ -685,6 +686,12 @@ fn every_example(_: &mut Cli) {
             "functions put" => requires(&output, &answer, "", &["function"]),
             "functions get" => requires(&output, &answer, "", &["put_at"]),
             "runs get" => requires(&output, &answer, "", &["created_at"]),
+            // A run nobody claimed: one entry, its creation, with its time and maker.
+            "runs journal" => {
+                requires(&output, &answer, "/entries/0", &["at", "by"]);
+                assert_eq!(answer["entries"][0]["created"]["function"], "refund");
+                assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+            }
             "runs start" => requires(&output, &answer, "", &["run_id", "duplicate"]),
             "executions begin-step" => {
                 requires(&output, &answer, "/run", &["attempt"]);
