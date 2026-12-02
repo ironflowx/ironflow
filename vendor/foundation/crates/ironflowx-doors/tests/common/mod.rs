@@ -347,11 +347,13 @@ pub fn journal_page() -> JournalPage {
             execution: 11,
             error: error(),
             lost_leases: Some(10),
+            body_failures: 0,
         },
         JournalKind::Failed {
             execution: 12,
             error: error(),
             lost_leases: None,
+            body_failures: 3,
         },
     ];
     let entries = kinds
