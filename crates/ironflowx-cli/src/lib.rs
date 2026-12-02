@@ -576,10 +576,16 @@ fn render(value: &Value, kind: &Kind, indent: Option<usize>) -> Result<String, O
                 Kind::Message(fields) => fields,
                 _ => &[][..],
             };
+            // D138: `data` with a `content_type` set is not JSON, whatever it holds.
+            let text_data = object.get("content_type").is_some_and(|v| !v.is_null());
             let mut items = Vec::new();
             for (name, value) in object {
                 let field = fields.iter().find(|f| f.name == name);
-                let value = render(value, field.map_or(&Kind::Text, |f| &f.kind), inner)?;
+                let kind = match field {
+                    Some(f) if !(text_data && name == "data") => &f.kind,
+                    _ => &Kind::Text,
+                };
+                let value = render(value, kind, inner)?;
                 let colon = if indent.is_some() { ": " } else { ":" };
                 items.push(format!("{}{colon}{value}", Value::from(&**name)));
             }
@@ -864,6 +870,28 @@ mod tests {
         let refused = render(&json!({"data": "1 2"}), &ANSWER, None).unwrap_err();
         let expected = internal("the answer holds JSON text that is no JSON".to_owned());
         assert_eq!(refused, expected);
+    }
+
+    /// D138: data with a content type is printed as the text it is, even text that is JSON; its
+    /// metadata stays JSON.
+    #[test]
+    fn data_with_a_content_type_is_printed_as_text() {
+        const EVENT: &[Field] = &[
+            field("data", Kind::JsonText, None),
+            field("metadata", Kind::JsonText, None),
+            field("content_type", Kind::Text, None),
+        ];
+        const ANSWER: Kind = Kind::Message(&[list("events", Kind::Message(EVENT))]);
+        let answer = json!({"events": [
+            {"content_type": "text/event-stream", "data": "data: 1 2\n\n", "metadata": "{ }"},
+            {"content_type": "text/event-stream", "data": "{ \"a\": 1 }"},
+            {"data": "{ \"a\": 1 }"},
+        ]});
+        let line = concat!(
+            r#"{"events":[{"content_type":"text/event-stream","data":"data: 1 2\n\n","metadata":{}},"#,
+            r#"{"content_type":"text/event-stream","data":"{ \"a\": 1 }"},{"data":{"a":1}}]}"#,
+        );
+        assert_eq!(render(&answer, &ANSWER, None).unwrap(), line);
     }
 
     #[test]
