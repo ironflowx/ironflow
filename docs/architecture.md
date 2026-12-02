@@ -96,7 +96,9 @@ not check the ledger. SQLite can rebuild `control.db-shm` from a WAL left by a c
 `/ready` asks the engine on each request and has no deadline of its own, so it can answer as late as `Engine::health` does ([Commit and read](https://github.com/ironflowx/foundation/blob/1fc3d0e38f0442151ef5701ed08e37435c27fff3/docs/architecture.md#commit-and-read)): a prober sets its own.
 
 **Stop.** SIGINT, SIGTERM or `Engine::faulted()` starts a drain (D63, D72).
-The slot stops admitting and the listener closes. Existing connections can still receive
+First, `Engine::begin_drain` ends claims: a waiting claim answers `Unavailable` at once rather
+than holding the drain up to its limit, and a new claim is refused. The slot then stops
+admitting and the listener closes. Existing connections can still receive
 the stopping refusal while requests in flight drain. The host allows up to 10 seconds, including
 time to flush responses and close connections, then drops outstanding request futures, including
 HTTP/2 handlers. It marks the slot closed and awaits `Engine::close_with_state` before shutting

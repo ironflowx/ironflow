@@ -14,11 +14,13 @@ use ironflowx_cell::new_env_ref;
 use ironflowx_core::{ErrorKind, Scope, Secret};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, Client, CreateKeyRequest, EmitRequest, KeyStatus, ListEnvironmentsRequest,
-    ListKeysRequest, OpError, Operations as _, RevokeKeyRequest, WhoamiRequest,
+    Call, ClaimRunRequest, Client, CreateKeyRequest, EmitRequest, KeyStatus,
+    ListEnvironmentsRequest, ListKeysRequest, OpError, Operations as _, RevokeKeyRequest,
+    WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, ControlPlane};
 use leak::{files, leak, leak_in};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
 const ID: &str = "0190b5f0-0000-7000-8000-000000000001";
@@ -436,6 +438,52 @@ async fn one_client_gets_each_keys_own_answer_and_no_key_is_kept() {
     for key in all() {
         assert!(files.iter().any(|(_, bytes)| bytes.contains(&key[4..40])));
     }
+}
+
+/// A stop begins the engine's drain first, so a claim's 20 s wait ends at once and holds no drain
+/// up to its 10 s limit.
+#[tokio::test]
+async fn a_stop_ends_a_waiting_claim_at_once() {
+    let dir = private();
+    let mut served = Served::start(dir.path(), "127.0.0.1:0");
+    let client = Client::new(&format!("http://{}", served.addr)).unwrap();
+    let admin = std::fs::read_to_string(dir.path().join("admin.key")).unwrap();
+    let admin = Call::with_key(Secret::new(admin.trim().to_owned()));
+    let request = CreateKeyRequest {
+        scopes: [Scope::Execute].into(),
+        ..Default::default()
+    };
+    let executor = Call::with_key(client.create_key(&admin, request).await.unwrap().key);
+    let claim = tokio::spawn(async move {
+        let request = ClaimRunRequest {
+            functions: vec!["f@v1".into()],
+            lease_seconds: None,
+            wait_seconds: Some(20),
+        };
+        client.claim_run(&executor, request).await
+    });
+    // shortcut: no sign shows the claim is waiting; a second is ample for it to arrive.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stopped = Instant::now();
+    kill_process(Pid::from_child(&served.child), Signal::TERM).unwrap();
+
+    let refused = claim.await.unwrap().unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Unavailable, "{refused:?}");
+    let status = loop {
+        if let Some(status) = served.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(5),
+            "the claim held the stop"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "the claim held the stop"
+    );
+    assert_eq!(status.code(), Some(0));
 }
 
 /// The deadline of `accept.rs`'s tests, on a real connection.

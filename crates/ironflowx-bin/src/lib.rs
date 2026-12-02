@@ -270,6 +270,10 @@ async fn run_with_seed(
     }
 
     let deadline = drain_deadline(Instant::now());
+    // Stop, step 1: so that no claim's 20 s wait holds the drain up.
+    if let Some(engine) = &opened {
+        engine.begin_drain();
+    }
     slot.drain();
     drop(listener);
     tracing::info!("stopping");
