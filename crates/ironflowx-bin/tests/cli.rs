@@ -16,7 +16,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
-use ironflowx_core::{Address, ErrorKind, Scope, Timestamp};
+use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
     CreateKeyRequest, EmitBatchRequest, EmitRequest, Event, EventPage, GetEventRequest,
     ListEventsRequest, ListKeysRequest, OpError, RevokeKeyRequest, Whoami,
@@ -887,6 +887,40 @@ fn json_text_that_is_no_json_is_not_printed() {
             let message = "the answer holds JSON text that is no JSON";
             let refused = json!({"code": "internal", "message": message, "retryable": false});
             assert_eq!(envelope(&out), (refused, 1), "{data}");
+        }
+    }
+}
+
+/// D138: an event stream's data is printed as a string, even data that would parse as JSON.
+#[test]
+fn data_with_a_content_type_is_printed_as_text() {
+    let served = Served::answering(Ok(whoami()));
+    for (data, printed) in [
+        ("data: 1 2\n\n", r#""data: 1 2\n\n""#),
+        ("{ \"a\" : 1 }", r#""{ \"a\" : 1 }""#),
+    ] {
+        let event = Event {
+            content_type: Some(ContentType::EventStream),
+            data: data.into(),
+            ..event_page().events.remove(1)
+        };
+        served.holds(event, None);
+        let printed = format!(
+            concat!(
+                r#"{{"content_type":"text/event-stream","data":{},"emitted_by":"embedder:a b","#,
+                r#""event_id":"0190b5f0-0000-7000-8000-000000000005","#,
+                r#""name":"commande.passée","time":"2023-11-14T22:13:20.120Z","version":"1"}}"#,
+            ),
+            printed
+        );
+        for (args, printed) in [
+            (GET_EVENT, format!("{printed}\n")),
+            (LIST_EVENTS, format!("{{\"events\":[{printed}]}}\n")),
+        ] {
+            let mut command = command(args);
+            let out = command.env("IRONFLOWX_URL", &served.url).output().unwrap();
+            assert_eq!(stdout(&out), printed, "{args:?} {data:?}");
+            assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
         }
     }
 }
