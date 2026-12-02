@@ -10,11 +10,7 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
-    HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse, Function, FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
     RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
@@ -129,6 +125,12 @@ impl Operations for Logged {
         GetRunJournal,
         GetRunJournalRequest,
         RunJournal
+    );
+    logged!(
+        relabel_run,
+        RelabelRun,
+        RelabelRunRequest,
+        RelabelRunResponse
     );
     logged!(claim_run, ClaimRun, ClaimRunRequest, Option<Claim>);
     logged!(begin_step, BeginStep, BeginStepRequest, BeginStepResponse);

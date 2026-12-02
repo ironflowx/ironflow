@@ -602,6 +602,8 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
         return Some(run_id);
     }
     let line = match path {
+        // foundation#327: the claimed run moves to v2, its execution over.
+        "runs relabel" => format!("ironflowx runs relabel --run-id {run_id} --code v2"),
         "executions fail" => format!(
             "ironflowx executions fail --lease {lease} --message refused --retry-after-seconds 2"
         ),
@@ -661,6 +663,7 @@ fn every_example(_: &mut Cli) {
             "runs get",
             "runs journal",
             "runs fork",
+            "runs relabel",
             "executions begin-step",
             "executions complete-step",
             "executions fail-step",
@@ -701,6 +704,30 @@ fn every_example(_: &mut Cli) {
                 assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
             }
             "runs start" | "runs fork" => requires(&output, &answer, "", &["run_id", "duplicate"]),
+            // A claimed run relabelled: queued on the new label, due now, its lease gone. Then,
+            // with --if-unheld, a run a claim holds is a conflict, exit 9.
+            "runs relabel" => {
+                requires(&output, &answer, "/run", &["due_at"]);
+                assert_eq!(answer["changed"], true, "{answer}");
+                assert_eq!(answer["run"]["code"], "v2", "{answer}");
+                assert_eq!(answer["run"]["status"], "queued", "{answer}");
+                ok_run(
+                    &mut w,
+                    "ironflowx executions claim --functions refund@v2 --wait-seconds 0",
+                );
+                let run_id = run_id.as_deref().unwrap();
+                w.run(
+                    &format!("ironflowx runs relabel --run-id {run_id} --code v3 --if-unheld"),
+                    "",
+                );
+                assert_eq!(w.ran().status.code(), Some(9), "{path}");
+                assert_eq!(w.envelope()["code"], "conflict", "{path}");
+                assert_eq!(
+                    w.envelope()["hint"],
+                    "an execution holds this run",
+                    "{path}"
+                );
+            }
             "executions begin-step" => {
                 requires(&output, &answer, "/run", &["attempt"]);
                 assert_eq!(answer, json!({"run": {"attempt": 1}}));
