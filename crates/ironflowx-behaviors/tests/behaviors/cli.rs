@@ -743,6 +743,16 @@ fn every_example(_: &mut Cli) {
                 assert_eq!(runs[1]["run_id"], run_id);
                 assert_eq!(runs[1]["error"], json!({}), "{listed}");
                 assert_eq!(runs[1]["body_failures"], 1, "{listed}");
+                // foundation#326: `--code` lists the runs on that label: both on refund's `v1`,
+                // none on a label no run has, and one outside a label's rules is `invalid`.
+                w.run("ironflowx runs list --code v1 --status queued", "");
+                let on_v1 = w.succeeded();
+                assert_eq!(on_v1["runs"], listed["runs"], "{on_v1}");
+                w.run("ironflowx runs list --code v2", "");
+                assert_eq!(w.succeeded(), json!({"runs": []}));
+                w.run("ironflowx runs list --code 'v 1'", "");
+                assert_eq!(w.ran().status.code(), Some(2));
+                assert_eq!(w.envelope()["code"], "invalid");
             }
             "executions complete" => {
                 requires(&output, &answer, "", &["ended"]);
