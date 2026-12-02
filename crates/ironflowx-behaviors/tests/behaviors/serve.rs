@@ -1345,6 +1345,7 @@ async fn old_seed_refused(w: &mut Serve) {
 
 pub async fn run(parser: super::Unescaped) -> (bool, usize) {
     let writer = Serve::cucumber::<&str>()
+        .max_concurrent_scenarios(super::adapter::BINARIES)
         .with_parser(parser)
         .after(|_, _, _, _, world| {
             if let Some(world) = world
