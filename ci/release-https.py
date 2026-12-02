@@ -1,4 +1,4 @@
-"""Call a fresh engine over a loopback TLS proxy with the extracted release binary."""
+"""Call a fresh engine over a loopback TLS proxy with the given ironflowx binary."""
 
 import http.client
 import http.server

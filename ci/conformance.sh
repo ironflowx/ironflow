@@ -71,5 +71,10 @@ cargo metadata --format-version 1 >/dev/null
 cargo test --workspace --locked
 ci/serve-lifecycle.sh
 ci/server-crash.sh
+# In the target directory, so a failed run leaves nothing in TMPDIR; the next run starts it afresh.
+https_work=$CARGO_TARGET_DIR/release-https
+rm -rf "$https_work"
+mkdir -p "$https_work"
+python3 ci/release-https.py "$CARGO_TARGET_DIR/debug/ironflowx" "$https_work"
 cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 echo "conformance: the suite passes against $foundation"
