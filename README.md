@@ -6,12 +6,70 @@ The `ironflowx` binary: `ironflowx serve`, which opens an engine in a data direc
 
 The engine itself, with its ledger, credentials, control plane, wire, HTTP door and CLI generator, is a set of library crates in [ironflowx/foundation](https://github.com/ironflowx/foundation). Embed them from there; this repository is the app built on top of them, and it ships as release archives, not crates.
 
+## Why
+
+A durable event log and function runner in one binary, for agents first. Every write goes through one commit path and is acknowledged only after `fsync`; a function in any language runs step by step and survives a crash of either side, because the engine, not the executor, holds the history. Milestone goals and PRDs are GitHub issues: [0.4 Runs](https://github.com/ironflowx/foundation/issues/209) (shipped), [0.5 Operate](https://github.com/ironflowx/foundation/issues/323) (next).
+
+```mermaid
+flowchart LR
+    agent["Agent or script<br/>(ironflowx CLI)"]
+    client["Any Connect / gRPC client"]
+    exec["Executor<br/>(any language)"]
+    orch["Orchestrator"]
+    op["Operator"]
+
+    subgraph host["ironflowx serve"]
+        door["HTTP door<br/>Connect · gRPC · gRPC-Web"]
+        engine["Engine<br/>keys · events · functions · runs"]
+        door -->|"key checked"| engine
+    end
+
+    subgraph dir["data directory"]
+        ledger[("ledger<br/>events and runs")]
+        control[("control.db<br/>keys")]
+        adminkey["admin.key"]
+    end
+
+    agent -->|"key"| door
+    client -->|"key"| door
+    exec -->|"execute key: claim, steps"| door
+    orch -->|"/health, /ready"| host
+    engine --> ledger
+    engine --> control
+    host -->|"first start"| adminkey
+    op -->|"reads"| adminkey
+```
+
+A run, from trigger to result. The engine records each step, so a restarted executor asks again and gets the recorded outcome instead of redoing the work:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant E as ironflowx serve
+    participant X as Executor
+    C->>E: functions put (event trigger, retry policy)
+    C->>E: events emit (or runs start)
+    Note over E: a matching event creates a run
+    X->>E: executions claim
+    E-->>X: run and lease
+    loop each step
+        X->>E: executions begin-step
+        E-->>X: run it, or its recorded outcome
+        X->>E: executions complete-step / fail-step
+    end
+    X->>E: executions complete (or fail)
+    C->>E: runs get
+    E-->>C: status and result
+```
+
 ## What it does
 
 - The first `serve` bootstraps the engine and writes the admin key to `admin.key`, or takes the key you supply as a seed.
 - Create keys scoped `read`, `write`, `admin` or `execute`, read-only unless asked otherwise, with an optional expiry; list them, and revoke one.
 - Emit an event, or a batch of up to 100, with data, metadata, a version and an idempotency key; each records the key that emitted it.
-- Read an event by ID, or list events newest first, as soon as any emit returns.
+- Read an event by ID or by idempotency key, or list events newest first or by name, as soon as any emit returns.
+- Register a function with event triggers and a retry policy (`functions put`); a matching event or `runs start` creates a run, and `runs get` and `runs list` show its status and result.
+- Any program with an `execute` key runs it through the step protocol: `executions claim`, `begin-step`, `complete-step` or `fail-step`, then `complete` or `fail`, with `heartbeat` and `release` for its lease. Stopping the host ends waiting claims.
 - The CLI prints JSON and exit codes an agent branches on, and `describe` gives each operation's input and output schemas and a runnable example, offline.
 - `ironflowx recover-key` recovers an admin key from the data directory when the last one is lost; `ironflowx seed generate` makes a seed.
 
