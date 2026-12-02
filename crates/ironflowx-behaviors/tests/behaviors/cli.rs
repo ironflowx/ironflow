@@ -564,6 +564,12 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
         );
         return None;
     }
+    if path == "runs explain" {
+        // foundation#330: a run on an old label is offered a relabel.
+        ok(w, "ironflowx functions put --name refund --code v2");
+        w.run(&format!("ironflowx runs explain --run-id {run_id}"), "");
+        return Some(run_id);
+    }
     if path == "runs get" || path == "runs journal" {
         w.run(&format!("ironflowx {path} --run-id {run_id}"), "");
         return None;
@@ -664,6 +670,7 @@ fn every_example(_: &mut Cli) {
             "runs journal",
             "runs fork",
             "runs relabel",
+            "runs explain",
             "executions begin-step",
             "executions complete-step",
             "executions fail-step",
@@ -728,6 +735,33 @@ fn every_example(_: &mut Cli) {
                     "an execution holds this run",
                     "{path}"
                 );
+            }
+            // A run left on v1 after v2 was put: waiting, with its next a relabel to v2, which
+            // the CLI accepts as it stands.
+            "runs explain" => {
+                requires(&output, &answer, "", &["reason", "code", "next"]);
+                assert!(answer["since"].is_string(), "{answer}");
+                assert_eq!(answer["leased_on_label"], "0", "{answer}");
+                assert_eq!(answer["reason"], "waiting_for_claim", "{answer}");
+                assert_eq!(answer["code"], "v1", "{answer}");
+                assert_eq!(answer["function_code"], "v2", "{answer}");
+                let next = answer["next"].as_array().unwrap();
+                assert_eq!(next.len(), 1, "{answer}");
+                assert_eq!(next[0]["operation"], "RelabelRun", "{answer}");
+                assert_eq!(next[0]["scope"], "write", "{answer}");
+                let run_id = run_id.as_deref().unwrap();
+                assert_eq!(
+                    next[0]["request"],
+                    json!({"run_id": run_id, "code": "v2", "if_unheld": true}),
+                    "{answer}"
+                );
+                w.run(
+                    "ironflowx runs relabel --json -",
+                    &next[0]["request"].to_string(),
+                );
+                let relabelled = w.succeeded();
+                assert_eq!(relabelled["changed"], true, "{relabelled}");
+                assert_eq!(relabelled["run"]["code"], "v2", "{relabelled}");
             }
             "executions begin-step" => {
                 requires(&output, &answer, "/run", &["attempt"]);

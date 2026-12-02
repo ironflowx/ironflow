@@ -126,6 +126,7 @@ Feature: CLI: generated commands, one envelope, and describe
       | runs fork                | write   | true          |
       | runs journal             | read    | false         |
       | runs relabel             | write   | true          |
+      | runs explain             | read    | false         |
       | executions claim         | execute | true          |
       | executions begin-step    | execute | true          |
       | executions complete-step | execute | true          |

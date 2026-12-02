@@ -10,14 +10,14 @@ use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
-    HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, ExplainRunRequest,
+    Explanation, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
+    ForkRunRequest, ForkRunResponse, Function, FunctionPage, GetEventRequest, GetFunctionRequest,
+    GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
+    RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 use super::output::Audit;
@@ -167,6 +167,7 @@ either! {
     list_runs(ListRunsRequest) -> RunPage;
     get_run_journal(GetRunJournalRequest) -> RunJournal;
     relabel_run(RelabelRunRequest) -> RelabelRunResponse;
+    explain_run(ExplainRunRequest) -> Explanation;
     claim_run(ClaimRunRequest) -> Option<Claim>;
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;

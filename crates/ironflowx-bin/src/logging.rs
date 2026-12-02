@@ -9,14 +9,14 @@ use ironflowx_operations::{Engine, key_id};
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
-    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse, Function,
-    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
-    HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
-    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
-    PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest,
+    EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, ExplainRunRequest,
+    Explanation, FailRunRequest, FailRunResponse, FailStepRequest, FailStepResponse,
+    ForkRunRequest, ForkRunResponse, Function, FunctionPage, GetEventRequest, GetFunctionRequest,
+    GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse, KeyPage,
+    ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, Operation, Operations, PutFunctionRequest, PutFunctionResponse,
+    RelabelRunRequest, RelabelRunResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// Diagnostic text may contain a path, and an operator can paste a credential into one.
@@ -137,6 +137,7 @@ impl Operations for Logged {
         RelabelRunRequest,
         RelabelRunResponse
     );
+    logged!(explain_run, ExplainRun, ExplainRunRequest, Explanation);
     logged!(claim_run, ClaimRun, ClaimRunRequest, Option<Claim>);
     logged!(begin_step, BeginStep, BeginStepRequest, BeginStepResponse);
     logged!(
