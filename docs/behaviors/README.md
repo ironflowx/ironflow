@@ -34,6 +34,18 @@ The runner is the `cucumber` crate, in an unpublished workspace crate (D20), `cr
 
 The behavior suites start `serve` at `--log-level trace`, including for remote calls. They capture stdout and stderr separately. Successful `keys create`, `recover-key --stdout` and `seed generate` each deliver a credential in the top-level JSON `key` field with its matching ID. The searches in [TEN-3](../invariants.md) cover the other output and the data directory before and after shutdown. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
 
+## Key changes under concurrent suite load
+
+For [issue #11](https://github.com/ironflowx/ironflow/issues/11), the local acceptance check runs two behavior suites concurrently in separate worktrees on the same machine. Both must pass.
+
+To close the issue, trace a failed `create_key` or `revoke_key` call to the component that produced the failure and establish whether the key change took effect. Verify the fix under the same competing workload. If the current revision passes, reproduce on a known-affected revision and apply or revert the suspected change to verify its effect. Keep the issue open while the cause remains unexplained.
+
+Where feasible, cover the identified failure condition directly in required CI. Use the concurrent run for local acceptance.
+
+On app revision `d5bc75b`, four concurrent runs of `serve.feature` reproduced the revoked-seed failure. Cucumber polls scenario futures together, and synchronous steps such as waiting for a child process can delay the next poll of another scenario. In two failed runs the client began connecting, then went 10.33 s and 10.86 s before its next poll. In each case the host accepted the connection and its 10 s first-request-head timer expired before it saw a request. Delaying the next client poll by 11 s in the seed scenario alone reproduced the same error. Listing keys afterward returned only the seed key.
+
+The serve, events and tenancy runners share a limit of eight concurrent binary scenarios. With that limit, all 47 serve scenarios passed in each of four concurrent runs.
+
 ## Conventions
 
 - Tags: a stable `@EVT-nnn`, `@ACC-nnn`, `@HOST-nnn` or `@CLI-nnn` ID and the release that added it, as `@release-0.1`; `@door:cli` on every scenario of `cli.feature`. IDs are never reused.
