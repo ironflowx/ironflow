@@ -4,6 +4,7 @@ Each release lists what it adds and changes. The binary carries foundation's rel
 
 ## Unreleased
 
+- `ironflowx runs fork --run-id <source> --from-step N [--code v2]` creates a run that replays the source’s recorded steps before N.
 - **Listing runs by code label** ([foundation#326](https://github.com/ironflowx/foundation/issues/326)): foundation pinned at `61e77ac95d18`. `ironflowx runs list` takes `--code`, generated from foundation's new `ListRunsRequest.code`: only the runs on that label now, beside `--function`, `--status` and `--event-id`, so `runs list --code v1 --status queued` finds the runs to move. A label outside foundation's label rules is `invalid`, exit 2. CLI-009 checks the filter after its codeless body failure.
 - **Reading a run's journal** ([foundation#324](https://github.com/ironflowx/foundation/issues/324)): foundation pinned at `61e77ac95d18`. Foundation's new operation, `GetRunJournal`, reaches the binary through its logging wrapper and the CLI as `ironflowx runs journal --run-id <id>` (scope `read`): the run's first 20 entries, oldest first, each with its number, time and maker. Its example answers `not_found` on a fresh engine.
 - **A stop ends waiting claims** ([#5](https://github.com/ironflowx/ironflow/issues/5)): SIGINT, SIGTERM or a ledger fault now calls foundation's `Engine::begin_drain` before the slot stops admitting. An `executions claim` waiting for a run answers `unavailable` at once, and the host exits without waiting out the 10-second drain limit; a claim that arrives after it is refused as `unavailable`.

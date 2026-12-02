@@ -5,12 +5,12 @@ members = ["direct", "renamed", "optional", "target-only", "at-build", "through"
 
 # Foundation at the commit the root Cargo.toml pins.
 [workspace.dependencies]
-ironflowx = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
-ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "026990f8c53a1a7bf6795db2c6a5cfe9dcbf10f1" }
+ironflowx = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
+ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "cdd3660709973b9cdfb42cb4861cac74085d0999" }
