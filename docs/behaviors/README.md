@@ -8,7 +8,7 @@ What a client of the binary observes. Invariants that no single example can show
 |---|---|---|
 | [`cli.feature`](cli.feature) | 14 | Calling CLI-001–002, CLI-013–014 · keys CLI-006–007 · errors CLI-003–004, CLI-015 · describe CLI-008–010 · seeds, version CLI-012, CLI-016 |
 | [`serve.feature`](serve.feature) | 26 | First start and the bootstrap key HOST-001–005, HOST-017–019, HOST-030 · health HOST-006 · starting, stopping, refusing HOST-009–013, HOST-016 · settings HOST-014–015 · the wire HOST-021–027, HOST-029 |
-| [`events.feature`](../../vendor/foundation/docs/behaviors/events.feature), foundation's | 41 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
+| [`events.feature`](../../vendor/foundation/docs/behaviors/events.feature), foundation's | 49 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · lookup by key and by name EVT-073–077 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
 | [`tenancy.feature`](../../vendor/foundation/docs/behaviors/tenancy.feature), foundation's | 40 | Bootstrap and open ACC-001–018 · authentication ACC-020–024 · scopes ACC-030–032 · creating and listing keys ACC-040–047 · revoking and expiry ACC-050–054 · who emitted ACC-060–061 |
 
 IDs missing from these ranges are unassigned (CLI-005 too), except EVT-005, HOST-028 and CLI-011, which are retired.
