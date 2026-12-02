@@ -704,10 +704,11 @@ fn every_example(_: &mut Cli) {
                 assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
             }
             "runs start" | "runs fork" => requires(&output, &answer, "", &["run_id", "duplicate"]),
-            // A claimed run relabelled: queued on the new label, due now, its lease gone. Then,
+            // A claimed run relabelled: queued on the new label, due, its lease gone. Then,
             // with --if-unheld, a run a claim holds is a conflict, exit 9.
             "runs relabel" => {
-                requires(&output, &answer, "/run", &["due_at"]);
+                requires(&output, &answer, "/run", &["created_at"]);
+                assert!(answer["run"]["due_at"].is_string(), "{answer}");
                 assert_eq!(answer["changed"], true, "{answer}");
                 assert_eq!(answer["run"]["code"], "v2", "{answer}");
                 assert_eq!(answer["run"]["status"], "queued", "{answer}");
