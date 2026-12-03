@@ -7,6 +7,8 @@
 mod adapter;
 #[path = "behaviors/cli.rs"]
 mod cli;
+#[path = "behaviors/executors.rs"]
+mod executors;
 #[path = "behaviors/output.rs"]
 mod output;
 #[path = "behaviors/serve.rs"]
@@ -949,6 +951,7 @@ const EVENT_REMOTE_RUNS: usize = 110;
 const SCENARIOS: &[(&str, usize)] = &[
     ("cli.feature", 14),
     ("events.feature", 49),
+    ("executors.feature", 10),
     ("serve.feature", 26),
     ("tenancy.feature", 40),
 ];
@@ -1029,6 +1032,14 @@ async fn main() {
     runs.push(("serve.feature".to_owned(), serve, serve::RUNS));
     let cli = cli::run(Unescaped).await;
     runs.push(("cli.feature".to_owned(), cli, cli::RUNS));
+    for language in [executors::Language::Bash, executors::Language::Python] {
+        let ran = executors::run(Unescaped, language).await;
+        runs.push((
+            format!("executors.feature ({language:?})"),
+            ran,
+            executors::RUNS,
+        ));
+    }
     for (file, (failed, passed), expected) in runs {
         assert!(!failed, "{file} failed");
         assert_eq!(passed, expected, "{file}: scenarios run");
