@@ -557,6 +557,13 @@ fn real(w: &mut Cli, path: &str) -> Option<String> {
     }
     let started = ok(w, "ironflowx runs start --function refund");
     let run_id = started["run_id"].as_str().unwrap().to_owned();
+    if path == "runs fork" {
+        w.run(
+            &format!("ironflowx runs fork --run-id {run_id} --from-step 1"),
+            "",
+        );
+        return None;
+    }
     if path == "runs get" || path == "runs journal" {
         w.run(&format!("ironflowx {path} --run-id {run_id}"), "");
         return None;
@@ -653,6 +660,7 @@ fn every_example(_: &mut Cli) {
             "runs start",
             "runs get",
             "runs journal",
+            "runs fork",
             "executions begin-step",
             "executions complete-step",
             "executions fail-step",
@@ -692,7 +700,7 @@ fn every_example(_: &mut Cli) {
                 assert_eq!(answer["entries"][0]["created"]["function"], "refund");
                 assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
             }
-            "runs start" => requires(&output, &answer, "", &["run_id", "duplicate"]),
+            "runs start" | "runs fork" => requires(&output, &answer, "", &["run_id", "duplicate"]),
             "executions begin-step" => {
                 requires(&output, &answer, "/run", &["attempt"]);
                 assert_eq!(answer, json!({"run": {"attempt": 1}}));

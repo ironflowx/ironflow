@@ -11,12 +11,12 @@ use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
     CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, CreatedKey, EmitBatchRequest,
     EmitBatchResponse, EmitRequest, EmitResponse, Environment, Event, EventPage, FailRunRequest,
-    FailRunResponse, FailStepRequest, FailStepResponse, Function, FunctionPage, GetEventRequest,
-    GetFunctionRequest, GetRunJournalRequest, GetRunRequest, HeartbeatRequest, HeartbeatResponse,
-    KeyPage, ListEnvironmentsRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
-    ListRunsRequest, OpError, Operations, PutFunctionRequest, PutFunctionResponse,
-    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
-    StartRunResponse, Whoami, WhoamiRequest,
+    FailRunResponse, FailStepRequest, FailStepResponse, ForkRunRequest, ForkRunResponse, Function,
+    FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
+    ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operations,
+    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
+    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
 use super::output::Audit;
@@ -160,6 +160,7 @@ either! {
     put_function(PutFunctionRequest) -> PutFunctionResponse;
     get_function(GetFunctionRequest) -> Function;
     list_functions(ListFunctionsRequest) -> FunctionPage;
+    fork_run(ForkRunRequest) -> ForkRunResponse;
     start_run(StartRunRequest) -> StartRunResponse;
     get_run(GetRunRequest) -> Run;
     list_runs(ListRunsRequest) -> RunPage;

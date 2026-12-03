@@ -345,11 +345,13 @@ pub fn journal() -> RunJournal {
             execution: 11,
             error: error(),
             lost_leases: Some(10),
+            body_failures: 0,
         },
         JournalKind::Failed {
             execution: 12,
             error: error(),
             lost_leases: None,
+            body_failures: u32::MAX,
         },
     ];
     let entries = kinds.into_iter().zip(1..).map(|(kind, n)| JournalEntry {
@@ -370,6 +372,7 @@ pub fn journal() -> RunJournal {
 /// Each field at or near its edge, and no two alike.
 pub fn run() -> Run {
     Run {
+        forked_from: None,
         run_id: run_id(),
         function: "charge".into(),
         code: "v1".into(),
@@ -627,6 +630,10 @@ mod answers {
         _: &ListFunctionsRequest,
     ) -> fn(Whoami) -> FunctionPage {
         |_| function_page()
+    }
+
+    pub(super) fn fork_run(_: &Recording, _: &ForkRunRequest) -> fn(Whoami) -> ForkRunResponse {
+        |_| started()
     }
 
     pub(super) fn start_run(_: &Recording, _: &StartRunRequest) -> fn(Whoami) -> StartRunResponse {
