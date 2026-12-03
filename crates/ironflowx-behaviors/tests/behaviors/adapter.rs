@@ -15,8 +15,9 @@ use ironflowx_proto::{
     FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
     HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
     ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest,
 };
 
 use super::output::Audit;
@@ -165,6 +166,7 @@ either! {
     get_run(GetRunRequest) -> Run;
     list_runs(ListRunsRequest) -> RunPage;
     get_run_journal(GetRunJournalRequest) -> RunJournal;
+    relabel_run(RelabelRunRequest) -> RelabelRunResponse;
     claim_run(ClaimRunRequest) -> Option<Claim>;
     begin_step(BeginStepRequest) -> BeginStepResponse;
     complete_step(CompleteStepRequest) -> CompleteStepResponse;

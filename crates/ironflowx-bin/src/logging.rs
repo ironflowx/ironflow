@@ -14,8 +14,9 @@ use ironflowx_proto::{
     FunctionPage, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
     HeartbeatRequest, HeartbeatResponse, KeyPage, ListEnvironmentsRequest, ListEventsRequest,
     ListFunctionsRequest, ListKeysRequest, ListRunsRequest, OpError, Operation, Operations,
-    PutFunctionRequest, PutFunctionResponse, ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd,
-    RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
+    PutFunctionRequest, PutFunctionResponse, RelabelRunRequest, RelabelRunResponse,
+    ReleaseRunRequest, RevokeKeyRequest, Run, RunEnd, RunJournal, RunPage, StartRunRequest,
+    StartRunResponse, Whoami, WhoamiRequest,
 };
 
 /// Diagnostic text may contain a path, and an operator can paste a credential into one.
@@ -129,6 +130,12 @@ impl Operations for Logged {
         GetRunJournal,
         GetRunJournalRequest,
         RunJournal
+    );
+    logged!(
+        relabel_run,
+        RelabelRun,
+        RelabelRunRequest,
+        RelabelRunResponse
     );
     logged!(claim_run, ClaimRun, ClaimRunRequest, Option<Claim>);
     logged!(begin_step, BeginStep, BeginStepRequest, BeginStepResponse);
