@@ -12,8 +12,9 @@ use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
 use ironflowx_proto::{
-    Call, Client, CreateKeyRequest, EmitRequest, GetRunJournalRequest, GetRunRequest, JournalKind,
-    ListRunsRequest, Operations as _, PutFunctionRequest, Run, RunStatus, StartRunRequest,
+    Call, Client, CreateKeyRequest, EmitRequest, GetRunJournalRequest, GetRunRequest, JournalEntry,
+    JournalKind, ListRunsRequest, Operations as _, PutFunctionRequest, Run, RunStatus,
+    StartRunRequest,
 };
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::{Value, json};
@@ -148,6 +149,8 @@ impl Executors {
             .env("IRONFLOWX_KEY", &self.execute)
             .env("XTR_DIR", self.dir.path())
             .env("XTR_PAY", self.pay)
+            // Teardown's SIGKILL leaves the bash executor's scratch directory here.
+            .env("TMPDIR", self.dir.path())
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -188,6 +191,13 @@ impl Executors {
             (self.count(name) >= count).then_some(())
         })
         .await;
+    }
+
+    async fn journal(&self) -> Vec<JournalEntry> {
+        let run_id = self.run.clone().expect("a run");
+        let request = GetRunJournalRequest { run_id };
+        let journal = self.client().get_run_journal(&self.admin(), request).await;
+        journal.unwrap().entries
     }
 
     async fn get_run(&self) -> Run {
@@ -389,7 +399,8 @@ async fn second_waiting(w: &mut Executors) {
 )]
 async fn killed(w: &mut Executors) {
     w.written("pay", 1).await;
-    w.signal_group(0, Signal::KILL);
+    // The executor alone: what it started must stop calling the engine without it.
+    kill_process(Pid::from_child(&w.executors[0]), Signal::KILL).unwrap();
     w.executors[0].wait().unwrap();
     w.go();
     w.spawn();
@@ -412,8 +423,10 @@ async fn terminated(w: &mut Executors) {
     kill_process(Pid::from_child(&w.executors[0]), Signal::TERM).unwrap();
     let child = &mut w.executors[0];
     let status = until("stopped", || child.try_wait().unwrap()).await;
-    assert!(status.success(), "{status:?}: {}", w.log(0));
-    assert!(w.log(0).contains("executor: released"), "{}", w.log(0));
+    let log = w.log(0);
+    w.audit.check(log.as_bytes(), "executor output");
+    assert!(status.success(), "{status:?}: {log}");
+    assert!(log.contains("executor: released"), "{log}");
     w.go();
     w.spawn();
 }
@@ -447,15 +460,8 @@ async fn completes(w: &mut Executors) {
 #[then("the run completes, with no lost lease")]
 async fn completes_released(w: &mut Executors) {
     w.completed().await;
-    let request = GetRunJournalRequest {
-        run_id: w.run.clone().unwrap(),
-    };
-    let journal = w
-        .client()
-        .get_run_journal(&w.admin(), request)
-        .await
-        .unwrap();
-    let kinds: Vec<_> = journal.entries.iter().map(|e| &e.kind).collect();
+    let entries = w.journal().await;
+    let kinds: Vec<_> = entries.iter().map(|e| &e.kind).collect();
     assert!(
         kinds
             .iter()
@@ -477,6 +483,15 @@ async fn completes_released(w: &mut Executors) {
 #[then("the run completes in execution 1")]
 async fn first_execution(w: &mut Executors) {
     assert_eq!(w.completed().await.execution, 1);
+    // A 10-second lease outlived a 25-second step, with a second executor waiting: renewals.
+    let entries = w.journal().await;
+    let claimed = entries.iter().find_map(|entry| match entry.kind {
+        JournalKind::Claimed { lease_until, .. } => {
+            Some(lease_until.as_millis() - entry.at.as_millis())
+        }
+        _ => None,
+    });
+    assert_eq!(claimed, Some(10_000), "{entries:?}");
 }
 
 #[then(regex = r#"^the run fails with the error of "pay"$"#)]

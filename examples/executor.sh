@@ -27,14 +27,21 @@ trap 'rm -rf "$tmp"' EXIT
 log() { printf 'executor: %s\n' "$*" >&2; }
 
 # Runs `ironflowx ARGS...`: its answer in `answer`, a refusal's message in `message`, the CLI's exit
-# code returned. While the engine is unavailable it sends the call again: an execution call sent
-# again repeats no work, and the run of a claim whose answer was lost waits for its lease to lapse.
+# code returned. While the engine is unavailable (8), or its answer was lost (6), it sends the call
+# again: an execution call sent again repeats no work, and the run of a claim whose answer was lost
+# waits for its lease to lapse. A turn or heartbeat whose executor is gone calls nothing more.
 call() {
   local code
   while :; do
+    kill -0 "$$" 2>/dev/null || exit 1
     answer=$(ironflowx "$@" 2>&1)
     code=$?
-    [ "$code" -eq 8 ] || break
+    [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || break
+    # Stopping: an idle claim need not wait for the engine.
+    if [ -n "${stopping:-}" ] && [ "$2" = claim ]; then
+      answer='{}'
+      return 0
+    fi
     log "unavailable: $(jq -r .message <<<"$answer" 2>/dev/null)"
     sleep 1
   done
@@ -90,7 +97,7 @@ step() {
   shift
   position=$((position + 1))
   failed_step=
-  must executions begin-step --lease "$lease" --position "$position" --name "$name" ${once:+--once}
+  must executions begin-step --lease "$lease" --position "$position" --name="$name" ${once:+--once}
   if jq -e .run >/dev/null <<<"$answer"; then
     # In the background, so that SIGTERM need not wait for it.
     "$@" >"$tmp/step" 2>"$tmp/stderr" &
@@ -102,17 +109,17 @@ step() {
       [ -s "$tmp/step" ] || echo null >"$tmp/step"
       call executions complete-step --lease "$lease" --position "$position" --output "@$tmp/step"
       code=$?
-      if [ "$code" -eq 2 ]; then
-        # The engine refused the output: record the failure, final, rather than run the step again.
-        must executions fail-step --lease "$lease" --position "$position" --message "$message" --final
+      if [ "$code" -eq 2 ] || [ "$code" -eq 7 ]; then
+        # The output was refused: record the failure, final, rather than run the step again.
+        must executions fail-step --lease "$lease" --position "$position" --message="$message" --final
       elif [ "$code" -ne 0 ]; then
         refused "$code"
       fi
     else
-      # shortcut: a last line over 8,192 bytes is refused, stopping the executor; trim it if needed.
-      message=$(tail -n 1 "$tmp/stderr")
+      # The last line, within the engine's 8,192 bytes and valid UTF-8, with no NUL.
+      message=$(tail -n 1 "$tmp/stderr" | tr -d '\000' | head -c 8192 | iconv -c -f UTF-8 -t UTF-8)
       must executions fail-step --lease "$lease" --position "$position" \
-        --message "${message:-$name exited with status $code}"
+        --message="${message:-$name exited with status $code}"
     fi
   fi
   outcome
@@ -125,7 +132,10 @@ perform() {
   position=0
   failed_step=
   step_pid=
-  trap '[ -z "$step_pid" ] || kill "$step_pid" 2>/dev/null; exit 143' TERM
+  # shortcut: stops the step's shell and its children, not deeper descendants; a step that starts a
+  # process tree should end it on SIGTERM itself.
+  trap '[ -z "$step_pid" ] || { pkill -TERM -P "$step_pid"; kill "$step_pid"; wait "$step_pid"; }
+    exit 143' TERM
   main "$(jq -c 'if .claim.event then .claim.event.data else .claim.input end' <<<"$1")" \
     >"$tmp/output"
   rc=$?
@@ -137,8 +147,8 @@ perform() {
     [ -s "$tmp/output" ] || echo null >"$tmp/output"
     call executions complete --lease "$lease" --steps "$position" --output "@$tmp/output"
     rc=$?
-    if [ "$rc" -eq 2 ]; then
-      must executions fail --lease "$lease" --message "$message" --final
+    if [ "$rc" -eq 2 ] || [ "$rc" -eq 7 ]; then
+      must executions fail --lease "$lease" --message="$message" --final
     elif [ "$rc" -ne 0 ]; then
       refused "$rc"
     fi
@@ -146,15 +156,17 @@ perform() {
   ended
 }
 
-# Renews the lease until a renewal is refused; the run's next call then answers conflict.
+# Renews the lease until a renewal is refused, which stops the turn ($3) and its step.
 heartbeat() {
   while sleep "$2"; do
     call executions heartbeat --leases "$1" || {
       log "refused: $message"
+      kill "$3" 2>/dev/null
       return
     }
     if jq -e '.results[0].error' >/dev/null <<<"$answer"; then
       log "$(jq -r '.results[0].error | "\(.kind): \(.message)"' <<<"$answer")"
+      kill "$3" 2>/dev/null
       return
     fi
   done
@@ -179,7 +191,7 @@ while [ -z "$stopping" ]; do
     perform "$claim" &
     run_pid=$!
     [ -z "$stopping" ] || kill "$run_pid" 2>/dev/null
-    heartbeat "$lease" "$(jq -r '.claim.renew_after_seconds // 20' <<<"$claim")" &
+    heartbeat "$lease" "$(jq -r '.claim.renew_after_seconds // 20' <<<"$claim")" "$run_pid" &
     beat_pid=$!
     wait "$run_pid"
     status=$?
@@ -199,7 +211,7 @@ while [ -z "$stopping" ]; do
     else
       log "refused: $message"
     fi
-  elif [ "$status" -ne 0 ]; then
+  elif [ "$status" -ne 0 ] && [ "$status" -ne 143 ]; then
     exit "$status"
   fi
 done

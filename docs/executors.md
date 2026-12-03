@@ -1,6 +1,6 @@
 # Executors
 
-An executor is any program that holds a key with the `execute` scope, claims runs of a function and performs the function's code, asking the engine about each step. The engine holds the run's history, so an executor holds no state between calls: a killed or restarted executor asks again and gets each recorded outcome back instead of redoing the work. The protocol is eight calls of `ExecutionService`; no library or other channel is needed (RUN-17). Foundation's [execution rules](https://github.com/ironflowx/foundation/blob/main/docs/architecture.md#execution-rules) are the authority on every answer.
+An executor is any program that holds a key with the `execute` scope, claims runs of a function and performs the function's code, asking the engine about each step. The engine holds the run's history, so an executor holds no state between calls: a killed or restarted executor asks again and gets each recorded outcome back instead of redoing the work. The protocol is eight calls of `ExecutionService`; no library or other channel is needed (RUN-17). Foundation's [execution rules](https://github.com/ironflowx/foundation/blob/e309e438a36ca9e3ee3c14973c71905ae05ae818/docs/architecture.md#execution-rules), at the commit the root `Cargo.toml` pins, are the authority on every answer.
 
 Two reference executors implement the loop below and nothing more:
 
@@ -14,8 +14,8 @@ Two reference executors implement the loop below and nothing more:
 ## Running one
 
 ```sh
-ironflowx functions put --name order --code v1 --triggers order.placed --max-attempts 3
 export IRONFLOWX_URL=http://127.0.0.1:9310
+ironflowx functions put --name order --code v1 --triggers order.placed --key-file .ironflowx/admin.key
 export IRONFLOWX_KEY=$(ironflowx keys create --scopes execute --key-file .ironflowx/admin.key | jq -r .key)
 examples/executor.sh order@v1 order.sh       # or: examples/executor.py order@v1 order.py
 ```
@@ -52,12 +52,12 @@ flowchart TD
 | Hold no history: run the code from the top on every claim | The engine answers every recorded step; only a step without an outcome runs | Starts the code fresh for each claim |
 | Number steps in the order the code reaches them, with stable names | A different name at a recorded position fails the run with `ironflowx.step_order` | Counts positions as `step` is called |
 | Take a recorded outcome as the step's result | Replay returns the first outcome, byte for byte; work after it would run twice | Returns the output, or raises or returns 1 with the error |
-| Heartbeat every `renew_after_seconds` | Without renewals the lease lapses and another claim takes the run | A background loop (bash) or thread (Python) |
+| Heartbeat every `renew_after_seconds` | Without renewals the lease lapses and another claim takes the run | A background loop (bash) or thread (Python); a refused renewal stops the step that is running, and the bash loop stops once the executor is gone |
 | `Conflict` on any call naming the lease means stop working on the run | The execution was superseded, or is over; nothing it reports will count | Logs `conflict:` and claims again, with no further step |
 | `retry` or `ended` ends the turn | The run waits for its due time, or has ended | Logs it and claims again |
-| `Unavailable` means send the same call again | An execution call sent again repeats no work, after a lost reply too | Retries every second until the engine answers |
-| An output the engine refuses is a final failure, not a retry | The same output would be refused again, and the step's work would repeat | `FailStep` with the refusal's message and `final` |
+| `Unavailable`, or `Unknown` (a lost answer), means send the same call again | An execution call sent again repeats no work, after a lost reply too | Retries every second until the engine answers; a stopping executor sends no more claims |
+| An output the engine refuses is a final failure, not a retry | The same output would be refused again, `invalid` over 512 KiB or `resource_exhausted` over the wire's 16 MiB, and the step's work would repeat | `FailStep`, or `FailRun` for the run's output, with the refusal's message and `final` |
 | A `once` step left open fails, not repeats | Its work may have happened; the engine answers `failed` with `ironflowx.unknown_outcome` | Passes `--once` or `once=True`; the failure reaches the code |
-| SIGTERM gives the run back | `ReleaseRun` makes it due now and counts nothing against it, so another executor takes it at once | Stops the step, sends `ReleaseRun`, exits 0 |
+| SIGTERM gives the run back | `ReleaseRun` makes it due now and counts nothing against it, so another executor takes it at once | Stops the step (bash: its shell and that shell's children), starts no new one, sends `ReleaseRun`, exits 0 |
 
-A killed executor sends nothing: its run waits until the lease lapses, then the next claim takes it, counting one lost lease, and replays it. A step that was open when it died runs again, unless it is `once`. A frozen executor that wakes after another took its run gets `Conflict` from its next call and stops.
+A killed executor sends nothing more, and what it started stops renewing: its run waits until the lease lapses, then the next claim takes it, counting one lost lease, and replays it. A step that was open when it died runs again, unless it is `once`. A frozen executor that wakes after another took its run gets `Conflict` from its next call and stops.

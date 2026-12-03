@@ -14,6 +14,7 @@ step's error. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, n
 the key, as for the CLI.
 """
 
+import http.client
 import json
 import os
 import runpy
@@ -25,7 +26,17 @@ import urllib.error
 import urllib.request
 
 URL = os.environ.get("IRONFLOWX_URL", "http://127.0.0.1:9310").rstrip("/")
-KEY = os.environ.get("IRONFLOWX_KEY", "")
+KEY = os.environ.get("IRONFLOWX_KEY", "").strip()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the key elsewhere: it is refused instead."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def log(text):
@@ -59,6 +70,9 @@ class Stopping(BaseException):
 
 stopping = False
 in_step = False
+# The lease of the current turn, and one whose renewal was refused.
+current = None
+lost = None
 
 
 def on_term(signum, frame):
@@ -69,28 +83,41 @@ def on_term(signum, frame):
         raise Stopping
 
 
+def on_lost(signum, frame):
+    """The heartbeat was refused: stop the turn's step."""
+    global in_step
+    if in_step and lost == current:
+        in_step = False
+        raise Over
+
+
 def call(method, request):
-    """Calls an ExecutionService method. While the engine is unavailable it sends the call again:
-    an execution call sent again repeats no work, and the run of a claim whose answer was lost
-    waits for its lease to lapse."""
+    """Calls an ExecutionService method. While the engine is unavailable, or its answer was lost,
+    it sends the call again: an execution call sent again repeats no work, and the run of a claim
+    whose answer was lost waits for its lease to lapse."""
     body = json.dumps(request).encode()
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
         try:
             # A claim waits up to 20 seconds.
-            with urllib.request.urlopen(urllib.request.Request(url, body, headers), timeout=60) as r:
+            with OPENER.open(urllib.request.Request(url, body, headers), timeout=60) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             try:
                 error = json.load(e)
-            except ValueError:
-                error = {"code": "unavailable", "message": f"HTTP {e.code}"}
-            if error.get("code") != "unavailable":
+            except (ValueError, OSError, http.client.HTTPException):
+                gateway = e.code in (502, 503, 504)
+                error = {"code": "unavailable" if gateway else f"http_{e.code}"}
+                error["message"] = f"HTTP {e.code}"
+            if error.get("code") not in ("unavailable", "unknown"):
                 raise Refused(error) from None
             log(f"unavailable: {error.get('message')}")
-        except OSError as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             log(f"unavailable: {e}")
+        # Stopping: an idle claim need not wait for the engine.
+        if stopping and method == "ClaimRun":
+            return {}
         time.sleep(1)
 
 
@@ -112,6 +139,8 @@ class Turn:
     """One turn at a claimed run."""
 
     def __init__(self, lease):
+        global current
+        current = lease
         self.lease = lease
         self.position = 0
 
@@ -135,6 +164,11 @@ class Turn:
             try:
                 in_step = True
                 try:
+                    # SIGTERM or a lost lease during BeginStep: do not start the work.
+                    if stopping:
+                        raise Stopping
+                    if lost == self.lease:
+                        raise Over
                     output = json.dumps(fn())
                 finally:
                     in_step = False
@@ -144,10 +178,10 @@ class Turn:
                 try:
                     answer = self.ask("CompleteStep", position=position, output=output)
                 except Refused as e:
-                    if e.code != "invalid_argument":
+                    if e.code not in ("invalid_argument", "resource_exhausted"):
                         raise
-                    # The engine refused the output: record the failure, final, rather than run
-                    # the step again.
+                    # The output was refused: record the failure, final, rather than run the step
+                    # again.
                     answer = self.ask("FailStep", position=position, message=str(e), final=True)
         if "completed" in answer:
             return json.loads(answer["completed"].get("output") or "null")
@@ -167,22 +201,27 @@ class Turn:
         try:
             answer = self.ask("CompleteRun", steps=self.position, output=output)
         except Refused as e:
-            if e.code != "invalid_argument":
+            if e.code not in ("invalid_argument", "resource_exhausted"):
                 raise
             answer = self.ask("FailRun", message=str(e), final=True)
         ended(answer)
 
 
 def heartbeat(lease, every, done):
-    """Renews the lease until a renewal is refused; the run's next call then answers conflict."""
+    """Renews the lease until a renewal is refused, which stops the turn's step."""
+    global lost
     while not done.wait(every):
         try:
             result = call("Heartbeat", {"leases": [lease]})["results"][0]
         except Refused as e:
             log(f"refused: {e}")
-            return
-        if "error" in result:
-            log(f"{result['error']['kind']}: {result['error']['message']}")
+            result = None
+        if result is None or "error" in result:
+            if result:
+                log(f"{result['error']['kind']}: {result['error']['message']}")
+            if not done.is_set():
+                lost = lease
+                os.kill(os.getpid(), signal.SIGUSR1)
             return
 
 
@@ -198,12 +237,16 @@ def main():
     if len(sys.argv) not in (3, 4):
         print("usage: executor.py NAME@CODE FILE [LEASE_SECONDS]", file=sys.stderr)
         sys.exit(2)
+    if not KEY.isprintable() or " " in KEY:
+        print("executor: IRONFLOWX_KEY holds a character no key has", file=sys.stderr)
+        sys.exit(2)
     code = runpy.run_path(sys.argv[2])["main"]
     request = {"functions": [sys.argv[1]]}
     if len(sys.argv) == 4:
         request["lease_seconds"] = int(sys.argv[3])
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
+    signal.signal(signal.SIGUSR1, on_lost)
     try:
         while not stopping:
             log("claiming")
