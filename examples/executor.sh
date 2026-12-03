@@ -8,9 +8,10 @@
 # an event's data or a started run's input, and prints the run's output as JSON. In it,
 # `step [--once] NAME COMMAND...` performs one step: COMMAND prints the step's output as JSON and
 # exits 0, or exits nonzero with the failure's message as its last line of stderr. `step` sets
-# REPLY to the step's output, or to its error and returns 1. When `main` returns nonzero after a
-# failed step, the run fails with that step's error. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the
-# `execute` scope, name the engine and the key, as for the CLI.
+# REPLY to the step's output, or to its error and returns 75. When `main` returns that 75, as
+# `step ... || return` does, the run fails with that step's error; another nonzero status is a
+# failure of the body. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the
+# engine and the key, as for the CLI.
 set -u
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
@@ -72,7 +73,7 @@ outcome() {
     failed)
       REPLY=$(jq -c '.failed.error' <<<"$answer")
       failed_step=$position
-      return 1
+      return 75
       ;;
     *) ended ;;
   esac
@@ -88,15 +89,15 @@ ended() {
   exit 0
 }
 
-# SIGTERM in a turn. shortcut: stops the step's shell and its children, not deeper descendants; a
-# step that starts a process tree should end it on SIGTERM itself.
-stop_step() {
-  if [ -n "$step_pid" ]; then
-    pkill -TERM -P "$step_pid"
-    kill "$step_pid" 2>/dev/null
-    wait "$step_pid"
-  fi
-  exit 143
+# Stops a process and every process under it, each frozen first so that it starts no other.
+stop_tree() {
+  local child
+  kill -STOP "$1" 2>/dev/null || return 0
+  for child in $(pgrep -P "$1"); do
+    stop_tree "$child"
+  done
+  kill -TERM "$1" 2>/dev/null
+  kill -CONT "$1" 2>/dev/null
 }
 
 step() {
@@ -111,16 +112,8 @@ step() {
   failed_step=
   must executions begin-step --lease "$lease" --position "$position" --name="$name" ${once:+--once}
   if jq -e .run >/dev/null <<<"$answer"; then
-    # In the background, so that SIGTERM need not wait for it.
-    # A SIGTERM before `step_pid` is set waits for it.
-    launching=1
-    "$@" >"$tmp/step" 2>"$tmp/stderr" &
-    step_pid=$!
-    [ "$launching" = 1 ] || stop_step
-    launching=
-    wait "$step_pid"
+    "$@" >"$tmp/step" 2>"$tmp/stderr"
     code=$?
-    step_pid=
     if [ "$code" -eq 0 ]; then
       [ -s "$tmp/step" ] || echo null >"$tmp/step"
       call executions complete-step --lease "$lease" --position "$position" --output "@$tmp/step"
@@ -141,19 +134,16 @@ step() {
   outcome
 }
 
-# One turn at a claimed run, in a subshell of its own. It exits 0 once the turn is over.
-perform() {
+# The code, then the run's end.
+turn() {
   local rc
   lease=$(jq -r .claim.lease <<<"$1")
   position=0
   failed_step=
-  step_pid=
-  launching=
-  trap 'if [ -n "$launching" ]; then launching=term; else stop_step; fi' TERM
   main "$(jq -c 'if .claim.event then .claim.event.data else .claim.input end' <<<"$1")" \
     >"$tmp/output"
   rc=$?
-  if [ "$rc" -ne 0 ] && [ -n "$failed_step" ]; then
+  if [ "$rc" -eq 75 ] && [ -n "$failed_step" ]; then
     must executions fail --lease "$lease" --failed-step "$failed_step"
   elif [ "$rc" -ne 0 ]; then
     must executions fail --lease "$lease" --message "main exited with status $rc"
@@ -168,6 +158,21 @@ perform() {
     fi
   fi
   ended
+}
+
+# One turn at a claimed run, in a subshell of its own, which exits 0 once the turn is over. The
+# turn runs in the background, so that SIGTERM stops it, and whatever it runs, wherever it is.
+perform() {
+  local pid='' stop=''
+  trap 'stop=1; [ -z "$pid" ] || { stop_tree "$pid"; wait "$pid"; exit 143; }' TERM
+  turn "$1" &
+  pid=$!
+  if [ -n "$stop" ]; then
+    stop_tree "$pid"
+    wait "$pid"
+    exit 143
+  fi
+  wait "$pid"
 }
 
 # Renews the lease until a renewal is refused, which stops the turn ($3) and its step.

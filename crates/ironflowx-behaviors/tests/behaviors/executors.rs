@@ -392,6 +392,22 @@ async fn second_waiting(w: &mut Executors) {
     })
     .await;
     w.spawn();
+    // The heartbeat renews the lease while "pay" runs.
+    w.written("pay", 1).await;
+    let first = w.get_run().await.lease_until;
+    let started = Instant::now();
+    loop {
+        let run = w.get_run().await;
+        assert_eq!(run.step.as_deref(), Some("pay"), "{run:?}");
+        if run.lease_until > first {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no renewal: {run:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[when(

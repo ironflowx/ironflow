@@ -38,6 +38,31 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 OPENER = urllib.request.build_opener(NoRedirect)
 
+# The HTTP status Connect gives each code an execution call can answer: an error whose status does
+# not match is not the engine's.
+STATUS = {
+    "invalid_argument": 400,
+    "failed_precondition": 400,
+    "unauthenticated": 401,
+    "permission_denied": 403,
+    "not_found": 404,
+    "resource_exhausted": 429,
+    "internal": 500,
+    "unknown": 500,
+    "unavailable": 503,
+}
+
+# What each answer holds one of; an answer with none of them is not the engine's.
+ANSWERS = {
+    "BeginStep": {"run", "completed", "failed", "ended"},
+    "CompleteStep": {"completed", "failed"},
+    "FailStep": {"retry", "failed", "completed"},
+    "CompleteRun": {"ended"},
+    "FailRun": {"retry", "ended"},
+    "Heartbeat": {"results"},
+    "ReleaseRun": {"due_at"},
+}
+
 
 def log(text):
     print(f"executor: {text}", file=sys.stderr, flush=True)
@@ -104,14 +129,18 @@ def call(method, request):
         try:
             # A claim waits up to 20 seconds.
             with OPENER.open(urllib.request.Request(url, body, headers), timeout=60) as r:
-                return json.load(r)
+                answer = json.load(r)
+            expected = ANSWERS.get(method)  # a claim's answer may be empty: no claim
+            if isinstance(answer, dict) and (expected is None or expected & answer.keys()):
+                return answer
+            log("unavailable: an answer that is not the engine's")
         except urllib.error.HTTPError as e:
             try:
                 error = json.load(e)
-                code = error["code"]
+                code = error["code"] if STATUS.get(error["code"]) == e.code else None
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
-                # Not the engine's answer: the call may or may not have landed.
-                error = code = None
+                code = None
+            # Otherwise not the engine's answer: the call may or may not have landed.
             if code not in (None, "unavailable", "unknown"):
                 raise Refused(error) from None
             # Only the status: a body that is not the engine's could echo anything.
@@ -125,7 +154,7 @@ def call(method, request):
 
 
 def message(e, name):
-    text = str(e).replace("\0", "").encode()[:8192].decode(errors="ignore")
+    text = str(e).replace("\0", "").encode(errors="replace")[:8192].decode(errors="ignore")
     return text or f"{name} raised {type(e).__name__}"
 
 
