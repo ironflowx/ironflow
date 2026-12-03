@@ -17,7 +17,23 @@ Two reference executors implement the loop below and nothing more:
 export IRONFLOWX_URL=http://127.0.0.1:9310
 ironflowx functions put --name order --code v1 --triggers order.placed --key-file .ironflowx/admin.key
 export IRONFLOWX_KEY=$(ironflowx keys create --scopes execute --key-file .ironflowx/admin.key | jq -r .key)
-examples/executor.sh order@v1 order.sh       # or: examples/executor.py order@v1 order.py
+cat >order.sh <<'EOF'
+main() {
+  step reserve echo '{"reserved": true}' || return
+  step pay echo '{"paid": true}' || return
+  echo "$1"
+}
+EOF
+examples/executor.sh order@v1 order.sh
+```
+
+The same function for `examples/executor.py order@v1 order.py`:
+
+```python
+def main(value, step):
+    step("reserve", lambda: {"reserved": True})
+    step("pay", lambda: {"paid": True})
+    return value
 ```
 
 Each takes `NAME@CODE FILE [LEASE_SECONDS]`. `FILE` holds the function's code: for bash, a `main` that receives the run's input as JSON in `$1`, calls `step [--once] NAME COMMAND...` for each step and prints the run's output; for Python, a `main(input, step)` that calls `step(name, fn, once=False)` and returns the output. A step whose code fails raises (Python) or returns 1 (bash) once its failure is final; code that lets it through fails the run with that step's error. The functions in [`crates/ironflowx-behaviors/tests/behaviors/executors/`](../crates/ironflowx-behaviors/tests/behaviors/executors/) are complete examples. Each executor logs one line per event to stderr, `executor: claimed <lease>`, `executor: conflict: <message>` and so on.
@@ -52,7 +68,7 @@ flowchart TD
 | Hold no history: run the code from the top on every claim | The engine answers every recorded step; only a step without an outcome runs | Starts the code fresh for each claim |
 | Number steps in the order the code reaches them, with stable names | A different name at a recorded position fails the run with `ironflowx.step_order` | Counts positions as `step` is called |
 | Take a recorded outcome as the step's result | Replay returns the first outcome, byte for byte; work after it would run twice | Returns the output, or raises or returns 1 with the error |
-| Heartbeat every `renew_after_seconds` | Without renewals the lease lapses and another claim takes the run | A background loop (bash) or thread (Python); a refused renewal stops the step that is running, and the bash loop stops once the executor is gone |
+| Heartbeat every `renew_after_seconds` | Without renewals the lease lapses and another claim takes the run | A background loop (bash) or thread (Python); a refused renewal stops the turn and its step, and the bash loop stops once the executor is gone or a zombie |
 | `Conflict` on any call naming the lease means stop working on the run | The execution was superseded, or is over; nothing it reports will count | Logs `conflict:` and claims again, with no further step |
 | `retry` or `ended` ends the turn | The run waits for its due time, or has ended | Logs it and claims again |
 | `Unavailable`, or `Unknown` (a lost answer), means send the same call again | An execution call sent again repeats no work, after a lost reply too | Retries every second until the engine answers; a stopping executor sends no more claims |

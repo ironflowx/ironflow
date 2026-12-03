@@ -69,25 +69,25 @@ class Stopping(BaseException):
 
 
 stopping = False
-in_step = False
+in_turn = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
 lost = None
 
 
 def on_term(signum, frame):
-    global stopping, in_step
+    global stopping, in_turn
     stopping = True
-    if in_step:
-        in_step = False
+    if in_turn:
+        in_turn = False
         raise Stopping
 
 
 def on_lost(signum, frame):
-    """The heartbeat was refused: stop the turn's step."""
-    global in_step
-    if in_step and lost == current:
-        in_step = False
+    """The heartbeat was refused: stop the turn, and the step it runs."""
+    global in_turn
+    if in_turn and lost == current:
+        in_turn = False
         raise Over
 
 
@@ -96,6 +96,8 @@ def call(method, request):
     it sends the call again: an execution call sent again repeats no work, and the run of a claim
     whose answer was lost waits for its lease to lapse."""
     body = json.dumps(request).encode()
+    if len(body) > 16 << 20:
+        raise Refused({"code": "resource_exhausted", "message": "the request exceeds 16 MiB"})
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
@@ -106,24 +108,25 @@ def call(method, request):
         except urllib.error.HTTPError as e:
             try:
                 error = json.load(e)
-            except (ValueError, OSError, http.client.HTTPException):
-                gateway = e.code in (502, 503, 504)
-                error = {"code": "unavailable" if gateway else f"http_{e.code}"}
-                error["message"] = f"HTTP {e.code}"
-            if error.get("code") not in ("unavailable", "unknown"):
+                code = error["code"]
+            except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
+                # Not the engine's answer: the call may or may not have landed.
+                error = code = None
+            if code not in (None, "unavailable", "unknown"):
                 raise Refused(error) from None
-            log(f"unavailable: {error.get('message')}")
+            # Only the status: a body that is not the engine's could echo anything.
+            log(f"unavailable: HTTP {e.code} {code or ''}")
         except (OSError, ValueError, http.client.HTTPException) as e:
-            log(f"unavailable: {e}")
+            log(f"unavailable: {type(e).__name__}")
+        time.sleep(1)
         # Stopping: an idle claim need not wait for the engine.
         if stopping and method == "ClaimRun":
             return {}
-        time.sleep(1)
 
 
 def message(e, name):
-    text = (str(e) or f"{name} raised {type(e).__name__}").replace("\0", "")
-    return text.encode()[:8192].decode(errors="ignore")
+    text = str(e).replace("\0", "").encode()[:8192].decode(errors="ignore")
+    return text or f"{name} raised {type(e).__name__}"
 
 
 def ended(answer):
@@ -154,24 +157,12 @@ class Turn:
             raise Over from None
 
     def step(self, name, fn, once=False):
-        global in_step
-        if stopping:
-            raise Stopping
         self.position += 1
         position = self.position
         answer = self.ask("BeginStep", position=position, name=name, once=once)
         if "run" in answer:
             try:
-                in_step = True
-                try:
-                    # SIGTERM or a lost lease during BeginStep: do not start the work.
-                    if stopping:
-                        raise Stopping
-                    if lost == self.lease:
-                        raise Over
-                    output = json.dumps(fn())
-                finally:
-                    in_step = False
+                output = json.dumps(fn())
             except Exception as e:
                 answer = self.ask("FailStep", position=position, message=message(e, name))
             else:
@@ -208,7 +199,7 @@ class Turn:
 
 
 def heartbeat(lease, every, done):
-    """Renews the lease until a renewal is refused, which stops the turn's step."""
+    """Renews the lease until a renewal is refused, which stops the turn."""
     global lost
     while not done.wait(every):
         try:
@@ -234,10 +225,11 @@ def run_input(claim):
 
 
 def main():
+    global in_turn
     if len(sys.argv) not in (3, 4):
         print("usage: executor.py NAME@CODE FILE [LEASE_SECONDS]", file=sys.stderr)
         sys.exit(2)
-    if not KEY.isprintable() or " " in KEY:
+    if not KEY or not all("!" <= c <= "~" for c in KEY):
         print("executor: IRONFLOWX_KEY holds a character no key has", file=sys.stderr)
         sys.exit(2)
     code = runpy.run_path(sys.argv[2])["main"]
@@ -259,9 +251,14 @@ def main():
             every = claim.get("renew_after_seconds", 20)
             threading.Thread(target=heartbeat, args=(lease, every, done), daemon=True).start()
             try:
-                if stopping:
-                    raise Stopping
-                Turn(lease).perform(code, run_input(claim))
+                # From here SIGTERM, or a refused heartbeat, interrupts the turn wherever it is.
+                try:
+                    in_turn = True
+                    if stopping:
+                        raise Stopping
+                    Turn(lease).perform(code, run_input(claim))
+                finally:
+                    in_turn = False
             except Over:
                 pass
             except Stopping:

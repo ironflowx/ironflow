@@ -33,17 +33,18 @@ log() { printf 'executor: %s\n' "$*" >&2; }
 call() {
   local code
   while :; do
-    kill -0 "$$" 2>/dev/null || exit 1
+    # Gone, or a zombie its parent has yet to reap.
+    case $(ps -o stat= -p "$$" 2>/dev/null) in '' | Z*) exit 1 ;; esac
     answer=$(ironflowx "$@" 2>&1)
     code=$?
     [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || break
+    log "unavailable: $(jq -r .message <<<"$answer" 2>/dev/null)"
+    sleep 1
     # Stopping: an idle claim need not wait for the engine.
     if [ -n "${stopping:-}" ] && [ "$2" = claim ]; then
       answer='{}'
       return 0
     fi
-    log "unavailable: $(jq -r .message <<<"$answer" 2>/dev/null)"
-    sleep 1
   done
   message=
   if [ "$code" -ne 0 ]; then
@@ -87,6 +88,17 @@ ended() {
   exit 0
 }
 
+# SIGTERM in a turn. shortcut: stops the step's shell and its children, not deeper descendants; a
+# step that starts a process tree should end it on SIGTERM itself.
+stop_step() {
+  if [ -n "$step_pid" ]; then
+    pkill -TERM -P "$step_pid"
+    kill "$step_pid" 2>/dev/null
+    wait "$step_pid"
+  fi
+  exit 143
+}
+
 step() {
   local once='' name code
   if [ "$1" = --once ]; then
@@ -100,8 +112,12 @@ step() {
   must executions begin-step --lease "$lease" --position "$position" --name="$name" ${once:+--once}
   if jq -e .run >/dev/null <<<"$answer"; then
     # In the background, so that SIGTERM need not wait for it.
+    # A SIGTERM before `step_pid` is set waits for it.
+    launching=1
     "$@" >"$tmp/step" 2>"$tmp/stderr" &
     step_pid=$!
+    [ "$launching" = 1 ] || stop_step
+    launching=
     wait "$step_pid"
     code=$?
     step_pid=
@@ -132,10 +148,8 @@ perform() {
   position=0
   failed_step=
   step_pid=
-  # shortcut: stops the step's shell and its children, not deeper descendants; a step that starts a
-  # process tree should end it on SIGTERM itself.
-  trap '[ -z "$step_pid" ] || { pkill -TERM -P "$step_pid"; kill "$step_pid"; wait "$step_pid"; }
-    exit 143' TERM
+  launching=
+  trap 'if [ -n "$launching" ]; then launching=term; else stop_step; fi' TERM
   main "$(jq -c 'if .claim.event then .claim.event.data else .claim.input end' <<<"$1")" \
     >"$tmp/output"
   rc=$?
@@ -177,7 +191,7 @@ run_pid=
 trap 'stopping=1; [ -z "$run_pid" ] || kill "$run_pid" 2>/dev/null' TERM INT
 while [ -z "$stopping" ]; do
   log claiming
-  call executions claim --functions "$pair" ${lease_seconds:+--lease-seconds "$lease_seconds"} || {
+  call executions claim --functions="$pair" ${lease_seconds:+--lease-seconds "$lease_seconds"} || {
     code=$?
     log "refused: $message"
     exit "$code"
