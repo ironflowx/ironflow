@@ -31,7 +31,7 @@ pub struct Told {
 pub struct Output {
     pub keys: Vec<Told>,
     pub stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 impl Output {
@@ -286,7 +286,7 @@ impl Process {
         output
     }
 
-    fn finish(mut self) -> (ExitStatus, Output) {
+    pub fn finish(mut self) -> (ExitStatus, Output) {
         let deadline = Instant::now() + WAIT;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use ironflowx_core::{ErrorKind, FaultPoint};
 use ironflowx_operations::generate_seed;
@@ -333,20 +333,7 @@ async fn crash(point: FaultPoint, warmup: usize, crossing: u64, drain: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seeded_random_kill() {
-    let seed = std::env::var("SERVER_CRASH_SEED").ok().map_or_else(
-        || {
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64
-        },
-        |seed| seed.parse().expect("numeric SERVER_CRASH_SEED"),
-    );
-    // SplitMix64 also disperses adjacent seeds and accepts zero.
-    let mixed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    let mixed = mixed ^ (mixed >> 31);
+    let (seed, mixed) = super::seeded();
     let point = [
         FaultPoint::BeforeAppend,
         FaultPoint::AfterFsync,
