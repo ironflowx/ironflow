@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cucumber::gherkin::Scenario;
 use ironflowx_core::{Clock, Timestamp};
@@ -38,7 +39,7 @@ pub const SERVED: usize = BINARIES;
 /// clock: they move it, or check a time against it. Foundation's door opens its engine on that
 /// clock; the binary keeps the machine's, which no test moves. Each is an ID and, for an outline,
 /// text of its example's first step. At the pin, through foundation's door opened on the
-/// machine's clock instead, each of these failed and every other case passed.
+/// machine's clock instead, each of these but XPL-017 failed and every other case passed.
 pub const CLOCK: &[(&str, &str)] = &[
     ("FUN-014", ""),
     ("EXE-002", ""),
@@ -70,6 +71,9 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("XPL-002", ""),
     ("XPL-004", ""),
     ("XPL-006", ""),
+    // Not measured: it asserts a retry delay of about a second still holds, which a pause on the
+    // machine's clock can outlast, as XPL-004 does.
+    ("XPL-017", ""),
     ("XPL-013", "the run of XPL-018"),
     ("XPL-018", ""),
     ("XPL-021", "to be retried, and the run was relabelled"),
@@ -88,6 +92,10 @@ pub fn selected(scenario: &Scenario, remote: bool) -> bool {
         .any(|(id, example)| scenario.tags.iter().any(|tag| tag == id) && first.contains(example));
     runs_remotely(scenario) && !clock
 }
+
+/// How many binaries failed their stop and its key audit (TEN-3). Counted apart, since foundation's
+/// runner takes a failed `@pending` case for one not built.
+pub static STOPS_FAILED: AtomicUsize = AtomicUsize::new(0);
 
 /// What foundation's run Worlds give its runner.
 pub trait Served {
@@ -168,6 +176,7 @@ impl Adapter {
                     served.stop(&data_dir, &audit.into_inner().unwrap());
                 })
                 .await
+                .inspect_err(|_| _ = STOPS_FAILED.fetch_add(1, Ordering::Relaxed))
                 .unwrap();
             }
         }
@@ -196,6 +205,24 @@ macro_rules! either {
                         let audit = remote.audit.lock().unwrap();
                         match &answer {
                             Ok(batch) => audit.batch(batch),
+                            Err(error) => audit.op_error(error),
+                        }
+                        answer
+                    }
+                }
+            }
+
+            async fn heartbeat(&self, cx: &Call, req: HeartbeatRequest) -> Result<HeartbeatResponse, OpError> {
+                match self {
+                    Self::Engine(engine) => engine.heartbeat(cx, req).await,
+                    Self::Door(remote) => {
+                        remote.presented(cx);
+                        let answer = remote.client.heartbeat(cx, req).await;
+                        let audit = remote.audit.lock().unwrap();
+                        match &answer {
+                            Ok(renewed) => {
+                                renewed.results.iter().filter_map(|r| r.as_ref().err()).for_each(|e| audit.op_error(e));
+                            }
                             Err(error) => audit.op_error(error),
                         }
                         answer
@@ -245,6 +272,5 @@ either! {
     fail_step(FailStepRequest) -> FailStepResponse;
     complete_run(CompleteRunRequest) -> RunEnd;
     fail_run(FailRunRequest) -> FailRunResponse;
-    heartbeat(HeartbeatRequest) -> HeartbeatResponse;
     release_run(ReleaseRunRequest) -> Timestamp;
 }

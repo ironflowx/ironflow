@@ -1007,7 +1007,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         "explain.feature",
         runs::EXPLAIN_RUNS,
         runs::EXPLAIN_PENDING,
-        6,
+        7,
     ),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
@@ -1103,6 +1103,8 @@ async fn main() {
         assert_eq!(not_built, pending, "{file}: cases pending");
         runs.push((file.to_owned(), (failed, passed), door - clock));
     }
+    let stops = adapter::STOPS_FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(stops, 0, "binaries that failed their stop or its key audit");
     for language in [executors::Language::Bash, executors::Language::Python] {
         let ran = executors::run(Unescaped, language).await;
         runs.push((
