@@ -1,11 +1,12 @@
-//! What the steps of `events.feature` and `tenancy.feature` call: an engine in the test's process,
-//! or the `ironflowx` binary through the proto client.
+//! What the steps of foundation's feature files call: an engine in the test's process, or the
+//! `ironflowx` binary through the proto client, the door to foundation's vendored run steps.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cucumber::gherkin::Scenario;
-use ironflowx_core::Timestamp;
+use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, Claim, ClaimRunRequest, Client, CompleteRunRequest,
@@ -21,7 +22,7 @@ use ironflowx_proto::{
 };
 
 use super::output::Audit;
-use super::serve::Served;
+use super::serve::Served as Binary;
 
 /// How many scenarios run at once against the binary, each with one of its own to start.
 pub const BINARIES: usize = 8;
@@ -31,14 +32,88 @@ pub fn runs_remotely(scenario: &Scenario) -> bool {
     !scenario.tags.iter().any(|tag| tag == "local")
 }
 
+/// Foundation's name for `BINARIES`, which its vendored runner uses.
+pub const SERVED: usize = BINARIES;
+
+/// The cases of foundation's run files that need the scenario's `ManualClock` to be the engine's
+/// clock: they move it, or check a time against it. Foundation's door opens its engine on that
+/// clock; the binary keeps the machine's, which no test moves. Each is an ID and, for an outline,
+/// text of its example's first step. At the pin, through foundation's door opened on the
+/// machine's clock instead, each of these but XPL-017 failed and every other case passed.
+pub const CLOCK: &[(&str, &str)] = &[
+    ("FUN-014", ""),
+    ("EXE-002", ""),
+    ("EXE-006", ""),
+    ("EXE-015", ""),
+    ("EXE-020", ""),
+    ("EXE-021", ""),
+    ("EXE-023", ""),
+    ("EXE-025", ""),
+    ("EXE-026", ""),
+    ("EXE-028", ""),
+    ("EXE-033", ""),
+    ("EXE-036", "released the run"),
+    ("EXE-044", ""),
+    ("EXE-045", ""),
+    ("JRN-001", ""),
+    ("JRN-003", ""),
+    ("JRN-004", ""),
+    ("JRN-012", ""),
+    ("FRK-001", ""),
+    ("FRK-010", ""),
+    ("FRK-014", ""),
+    ("FRK-016", ""),
+    ("FRK-031", ""),
+    ("FRK-032", ""),
+    ("FRK-039", ""),
+    ("FRK-042", ""),
+    ("FRK-043", ""),
+    ("XPL-002", ""),
+    ("XPL-004", ""),
+    ("XPL-006", ""),
+    ("XPL-010", ""),
+    // Not measured: it asserts a retry delay of about a second still holds, which a pause on the
+    // machine's clock can outlast, as XPL-004 does.
+    ("XPL-017", ""),
+    ("XPL-013", "the run of XPL-010"),
+    ("XPL-013", "the run of XPL-018"),
+    ("XPL-018", ""),
+    ("XPL-021", "to be retried, and the run was relabelled"),
+];
+
+/// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
+/// `CLOCK`. Foundation's runner calls it, with `remote` always true here.
+pub fn selected(scenario: &Scenario, remote: bool) -> bool {
+    assert!(remote, "foundation's run files run against the binary only");
+    let first = scenario
+        .steps
+        .first()
+        .map_or("", |step| step.value.as_str());
+    let clock = CLOCK
+        .iter()
+        .any(|(id, example)| scenario.tags.iter().any(|tag| tag == id) && first.contains(example));
+    runs_remotely(scenario) && !clock
+}
+
+/// How many binaries failed their stop and its key audit (TEN-3). Counted apart, since foundation's
+/// runner takes a failed `@pending` case for one not built.
+pub static STOPS_FAILED: AtomicUsize = AtomicUsize::new(0);
+
+/// What foundation's run Worlds give its runner.
+pub trait Served {
+    fn set_remote(&mut self, remote: bool);
+    fn take_ops(&mut self) -> Option<Adapter>;
+}
+
 pub enum Adapter {
     Engine(Engine),
-    Binary(Box<Remote>),
+    /// The binary, through the proto client.
+    Door(Box<Remote>),
 }
 
 pub struct Remote {
     client: Client,
-    served: Served,
+    served: Binary,
     data_dir: PathBuf,
     audit: Mutex<Audit>,
 }
@@ -63,7 +138,7 @@ impl Adapter {
         // Off the thread every scenario runs on.
         let dir = data_dir.clone();
         let start = tokio::task::spawn_blocking(move || {
-            let served = Served::start(&dir, "127.0.0.1:0");
+            let served = Binary::start(&dir, "127.0.0.1:0");
             served.ready();
             served
         });
@@ -79,14 +154,20 @@ impl Adapter {
             data_dir,
             audit: Mutex::new(audit),
         };
-        (Self::Binary(Box::new(remote)), key)
+        (Self::Door(Box::new(remote)), key)
+    }
+
+    /// As [`Self::served`]: the binary keeps the machine's clock, not `clock`, so the cases that
+    /// need the scenario's clock do not run (`CLOCK`).
+    pub async fn served_on(data_dir: &Path, _clock: impl Clock) -> (Self, String) {
+        Self::served(data_dir).await
     }
 
     /// `close`, not a drop, of an engine: dropping joins the writer thread on the runtime.
     pub async fn close(self) {
         match self {
             Self::Engine(engine) => engine.close().await,
-            Self::Binary(remote) => {
+            Self::Door(remote) => {
                 tokio::task::spawn_blocking(move || {
                     let Remote {
                         served,
@@ -97,6 +178,7 @@ impl Adapter {
                     served.stop(&data_dir, &audit.into_inner().unwrap());
                 })
                 .await
+                .inspect_err(|_| _ = STOPS_FAILED.fetch_add(1, Ordering::Relaxed))
                 .unwrap();
             }
         }
@@ -109,7 +191,7 @@ macro_rules! either {
             $(async fn $name(&self, cx: &Call, req: $request) -> Result<$answer, OpError> {
                 match self {
                     Self::Engine(engine) => engine.$name(cx, req).await,
-                    Self::Binary(remote) => {
+                    Self::Door(remote) => {
                         remote.presented(cx);
                         remote.client.$name(cx, req).await.inspect_err(|error| remote.diagnostic(error))
                     }
@@ -119,7 +201,7 @@ macro_rules! either {
             async fn emit_batch(&self, cx: &Call, req: EmitBatchRequest) -> Result<EmitBatchResponse, OpError> {
                 match self {
                     Self::Engine(engine) => engine.emit_batch(cx, req).await,
-                    Self::Binary(remote) => {
+                    Self::Door(remote) => {
                         remote.presented(cx);
                         let answer = remote.client.emit_batch(cx, req).await;
                         let audit = remote.audit.lock().unwrap();
@@ -132,10 +214,28 @@ macro_rules! either {
                 }
             }
 
+            async fn heartbeat(&self, cx: &Call, req: HeartbeatRequest) -> Result<HeartbeatResponse, OpError> {
+                match self {
+                    Self::Engine(engine) => engine.heartbeat(cx, req).await,
+                    Self::Door(remote) => {
+                        remote.presented(cx);
+                        let answer = remote.client.heartbeat(cx, req).await;
+                        let audit = remote.audit.lock().unwrap();
+                        match &answer {
+                            Ok(renewed) => {
+                                renewed.results.iter().filter_map(|r| r.as_ref().err()).for_each(|e| audit.op_error(e));
+                            }
+                            Err(error) => audit.op_error(error),
+                        }
+                        answer
+                    }
+                }
+            }
+
             async fn create_key(&self, cx: &Call, req: CreateKeyRequest) -> Result<CreatedKey, OpError> {
                 match self {
                     Self::Engine(engine) => engine.create_key(cx, req).await,
-                    Self::Binary(remote) => {
+                    Self::Door(remote) => {
                         remote.presented(cx);
                         let answer = remote.client.create_key(cx, req).await;
                         match &answer {
@@ -174,6 +274,5 @@ either! {
     fail_step(FailStepRequest) -> FailStepResponse;
     complete_run(CompleteRunRequest) -> RunEnd;
     fail_run(FailRunRequest) -> FailRunResponse;
-    heartbeat(HeartbeatRequest) -> HeartbeatResponse;
     release_run(ReleaseRunRequest) -> Timestamp;
 }

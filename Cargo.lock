@@ -1245,6 +1245,7 @@ dependencies = [
  "ironflowx-cell",
  "ironflowx-core",
  "ironflowx-events",
+ "ironflowx-execution",
  "ironflowx-operations",
  "ironflowx-proto",
  "jsonschema",

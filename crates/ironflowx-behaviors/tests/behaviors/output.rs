@@ -103,6 +103,9 @@ impl Audit {
         if let Some(hint) = &error.hint {
             self.check(hint.as_bytes(), "remote error hint");
         }
+        if let Some(reason) = &error.reason {
+            self.check(reason.as_bytes(), "remote error reason");
+        }
     }
 
     pub fn batch(&self, batch: &EmitBatchResponse) {

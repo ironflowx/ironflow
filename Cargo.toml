@@ -19,6 +19,7 @@ ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "d6
 ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 ironflowx-doors = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-execution = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }

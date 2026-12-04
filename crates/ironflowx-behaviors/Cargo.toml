@@ -11,6 +11,8 @@ license.workspace = true
 ironflowx-core.workspace = true
 ironflowx-cell.workspace = true
 ironflowx-events.workspace = true
+# For the journal steps of foundation's run files, vendored, which replay a journal.
+ironflowx-execution.workspace = true
 ironflowx-operations.workspace = true
 ironflowx-proto = { workspace = true, features = ["client", "wire"] }
 serde_json.workspace = true

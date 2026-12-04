@@ -18,8 +18,12 @@ use std::sync::Arc;
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, Event, EventPage, GetEventRequest,
-    ListEventsRequest, ListKeysRequest, OpError, RevokeKeyRequest, Whoami,
+    BeginStepRequest, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest, CreateKeyRequest,
+    EmitBatchRequest, EmitRequest, Event, EventPage, ExplainRunRequest, FailRunRequest,
+    FailStepRequest, ForkRunRequest, GetEventRequest, GetFunctionRequest, GetRunJournalRequest,
+    GetRunRequest, HeartbeatRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest,
+    ListRunsRequest, OpError, PutFunctionRequest, RelabelRunRequest, ReleaseRunRequest,
+    RevokeKeyRequest, StartRunRequest, Whoami, wire,
 };
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
@@ -149,7 +153,7 @@ fn every_field_that_is_not_optional_is_printed() {
 }
 
 /// Each generated command: the answer on stdout, the new key of `keys create` there alone (TEN-3),
-/// and the request no flag gives.
+/// and the request no flag gives, for the commands of functions, runs and executions too.
 #[test]
 fn each_command_prints_its_operations_answer() {
     let served = Served::answering(Ok(whoami()));
@@ -242,6 +246,159 @@ fn each_command_prints_its_operations_answer() {
         assert_eq!(stdout(&out), format!("{answer}\n"));
         assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
         assert_eq!(served.operations.take_requests(), [request]);
+        assert_eq!(served.operations.take(), [Some(KEY.to_owned())]);
+    }
+    // The commands of functions, runs and executions: each sends its request type's default
+    // unless it must name what the recording door's answer names (`runs explain`, whose answer the
+    // client checks against the run it asked of, and `executions heartbeat`, one result per
+    // lease), built so that it holds as foundation adds fields (D132). Each prints one line: one
+    // JSON object, its answer, whole where it is short, else with a value only that fixture has at
+    // its place.
+    let explained = common::explained().run_id.to_string();
+    let fork = format!(
+        "{:?}",
+        ForkRunRequest::try_from(wire::ForkRunRequest::default()).unwrap()
+    );
+    let runs = [
+        (
+            &["functions", "put"][..],
+            format!("{:?}", PutFunctionRequest::default()),
+            "/function/put_by",
+            r#""embedder:a b""#,
+        ),
+        (
+            &["functions", "get"],
+            format!("{:?}", GetFunctionRequest::default()),
+            "/name",
+            r#""charge""#,
+        ),
+        (
+            &["functions", "list"],
+            format!("{:?}", ListFunctionsRequest::default()),
+            "/functions/1/name",
+            r#""refund""#,
+        ),
+        (
+            &["runs", "start"],
+            format!("{:?}", StartRunRequest::default()),
+            "",
+            r#"{"duplicate":true,"run_id":"0190b5f0-0000-7000-8000-000000000006"}"#,
+        ),
+        (
+            &["runs", "get"],
+            format!("{:?}", GetRunRequest::default()),
+            "/created_by",
+            r#""key:0190b5f0-0000-7000-8000-000000000001""#,
+        ),
+        (
+            &["runs", "list"],
+            format!("{:?}", ListRunsRequest::default()),
+            "/next",
+            r#""0123456789abcdef0123456789abcdef.7""#,
+        ),
+        (
+            &["runs", "fork"],
+            fork,
+            "",
+            r#"{"duplicate":true,"run_id":"0190b5f0-0000-7000-8000-000000000006"}"#,
+        ),
+        (
+            &["runs", "journal"],
+            format!("{:?}", GetRunJournalRequest::default()),
+            "/entries/1/by",
+            r#""embedder:app""#,
+        ),
+        (
+            &["runs", "relabel"],
+            format!("{:?}", RelabelRunRequest::default()),
+            "/run/function",
+            r#""charge""#,
+        ),
+        (
+            &["runs", "explain", "--run-id", &explained],
+            format!(
+                "{:?}",
+                ExplainRunRequest {
+                    run_id: explained.clone()
+                }
+            ),
+            "/forked_from",
+            r#"{"run_id":"0190b5f0-0000-7000-8000-000000000006","step":1000}"#,
+        ),
+        (
+            &["executions", "claim"],
+            format!("{:?}", ClaimRunRequest::default()),
+            "/claim/lease",
+            r#""0190b5f0-0000-7000-8000-000000000006.7""#,
+        ),
+        (
+            &["executions", "begin-step"],
+            format!("{:?}", BeginStepRequest::default()),
+            "/completed/output/a/0",
+            r#"9007199254740993"#,
+        ),
+        (
+            &["executions", "complete-step"],
+            format!("{:?}", CompleteStepRequest::default()),
+            "/completed/output/z",
+            r#""\u007f\u2028😀\ud83d\ude00\/""#,
+        ),
+        (
+            &["executions", "fail-step"],
+            format!("{:?}", FailStepRequest::default()),
+            "/failed/error/code",
+            r#""ironflowx.step_order""#,
+        ),
+        (
+            &["executions", "complete"],
+            format!("{:?}", CompleteRunRequest::default()),
+            "/ended/run/status",
+            r#""failed""#,
+        ),
+        (
+            &["executions", "fail"],
+            format!("{:?}", FailRunRequest::default()),
+            "",
+            r#"{"retry":{"due_at":"2023-11-14T22:13:20.008Z"}}"#,
+        ),
+        (
+            &["executions", "heartbeat", "--leases", "a", "--leases", "b"],
+            format!(
+                "{:?}",
+                HeartbeatRequest {
+                    leases: vec!["a".into(), "b".into()]
+                }
+            ),
+            "",
+            r#"{"results":[{"renewed":{"lease_until":"2023-11-14T22:13:20.007Z"}},{"error":{"hint":"this execution is over","kind":"conflict","message":"the execution is over"}}]}"#,
+        ),
+        (
+            &["executions", "release"],
+            format!("{:?}", ReleaseRunRequest::default()),
+            "",
+            r#"{"due_at":"2023-11-14T22:13:20.008Z"}"#,
+        ),
+    ];
+    for (args, request, pointer, answer) in runs {
+        let mut command = command(args);
+        command.env("IRONFLOWX_URL", &served.url);
+        let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+        assert_eq!(
+            (out.status.code(), &*out.stderr),
+            (Some(0), &[][..]),
+            "{args:?}"
+        );
+        assert!(stdout(&out).ends_with('\n'), "{args:?}");
+        assert_eq!(stdout(&out).lines().count(), 1, "{args:?}");
+        let printed: Value = serde_json::from_str(stdout(&out)).unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        assert!(printed.is_object(), "{args:?}: {printed}");
+        assert_eq!(
+            printed.pointer(pointer),
+            Some(&answer),
+            "{args:?}: {printed}"
+        );
+        assert_eq!(served.operations.take_requests(), [request], "{args:?}");
         assert_eq!(served.operations.take(), [Some(KEY.to_owned())]);
     }
 }
