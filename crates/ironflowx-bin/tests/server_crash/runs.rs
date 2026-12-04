@@ -210,7 +210,8 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
         ),
         "{run}: the journal begins with the run's creation"
     );
-    let (mut recorded, mut begun) = (0, 0);
+    // The step last begun, and by which execution; the execution that holds the run.
+    let (mut recorded, mut begun, mut holder) = (0, (0, 0), 0);
     let mut ended = false;
     for kind in kinds {
         // A fork of an ended run is the one entry it gains after its end (RUN-2 extended).
@@ -223,17 +224,31 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
                 panic!("{run}: a second creation")
             }
             JournalKind::Carried { position, .. } => {
-                assert!(*position == recorded + 1 && begun == 0, "{run}: {kind:?}");
+                assert!(*position == recorded + 1 && begun.0 == 0, "{run}: {kind:?}");
                 recorded = *position;
             }
-            // A later execution begins an open step again.
-            JournalKind::StepBegan { position, .. } => {
-                assert!(*position == recorded + 1, "{run}: {kind:?}");
-                begun = *position;
-            }
-            JournalKind::StepCompleted { position, .. } => {
+            JournalKind::Claimed { execution, .. } => holder = *execution,
+            // Only a later execution begins an open step again.
+            JournalKind::StepBegan {
+                position,
+                execution,
+                ..
+            } => {
                 assert!(
-                    *position == begun && *position == recorded + 1,
+                    *position == recorded + 1
+                        && *execution == holder
+                        && begun != (*position, holder),
+                    "{run}: {kind:?}"
+                );
+                begun = (*position, holder);
+            }
+            JournalKind::StepCompleted {
+                position,
+                execution,
+                ..
+            } => {
+                assert!(
+                    (*position, *execution) == begun && *position == recorded + 1,
                     "{run}: {kind:?}"
                 );
                 recorded = *position;
@@ -328,7 +343,7 @@ async fn finish(client: &Client, auth: &Call, lease: Lease, tag: &str) {
 fn replays(journal: &[JournalEntry], run: &Run) {
     let mut code = None;
     let mut status = RunStatus::Queued;
-    let (mut execution, mut steps) = (0, 0);
+    let (mut execution, mut steps, mut open) = (0, 0, None);
     let (mut output, mut forked_from, mut created_at, mut ended_at) = (None, None, None, None);
     for entry in journal {
         match &entry.kind {
@@ -343,8 +358,10 @@ fn replays(journal: &[JournalEntry], run: &Run) {
                 forked_from = Some(*source);
                 created_at = Some(entry.at);
             }
-            JournalKind::Carried { position, .. } | JournalKind::StepBegan { position, .. } => {
+            JournalKind::Carried { position, .. } => steps = steps.max(*position),
+            JournalKind::StepBegan { position, name, .. } => {
                 steps = steps.max(*position);
+                open = Some(name.clone());
             }
             JournalKind::Claimed { execution: e, .. } => {
                 execution = *e;
@@ -360,7 +377,8 @@ fn replays(journal: &[JournalEntry], run: &Run) {
                 status = RunStatus::Completed;
                 ended_at = Some(entry.at);
             }
-            JournalKind::StepCompleted { .. } | JournalKind::ForkTo { .. } => {}
+            JournalKind::StepCompleted { .. } => open = None,
+            JournalKind::ForkTo { .. } => {}
             kind @ (JournalKind::StepFailed { .. }
             | JournalKind::BodyFailed { .. }
             | JournalKind::Failed { .. }) => panic!("this workload fails nothing: {kind:?}"),
@@ -372,6 +390,7 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             status,
             execution,
             steps,
+            open.as_deref(),
             output.as_ref(),
             forked_from,
             created_at,
@@ -382,6 +401,7 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             run.status,
             run.execution,
             run.steps,
+            run.step.as_deref(),
             run.output.as_ref(),
             run.forked_from,
             Some(run.created_at),
@@ -565,12 +585,13 @@ async fn executor_random_kill() {
     host.stop().check_secrets([&data.seed, &execute]);
 }
 
-/// Step 1's outcome reported with the writer killed at each point: afterwards it is absent and
+/// Step 1's outcome reported with the writer killed at each point, `read.db` kept or deleted:
+/// afterwards it is absent and
 /// the step runs again, or recorded, and the step never runs again; an acknowledged outcome is
 /// always recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_outcome_whole_or_none() {
-    for point in POINTS {
+    for (point, rebuild) in POINTS.into_iter().flat_map(|p| [(p, false), (p, true)]) {
         let data = Data::new();
         let auth = &data.auth;
         let mut host = data.serve(None);
@@ -598,10 +619,14 @@ async fn step_outcome_whole_or_none() {
             host.kill().check_secrets([&data.seed]);
             report.await.unwrap()
         };
+        if rebuild {
+            data.drop_read_store();
+        }
 
         let mut host = data.serve(None);
         let client = host.ready().await;
         let after = journal(&client, auth, run).await;
+        replays(&after, &get_run(&client, auth, run).await);
         let again = expect_answer(begin(&client, auth, lease, 1).await, "begin again");
         let recorded = CompleteStepResponse::Completed {
             output: step_output(1),
@@ -695,6 +720,7 @@ async fn relabel_whole_or_none() {
         let client = host.ready().await;
         let after = get_run(&client, auth, run).await;
         let after_journal = journal(&client, auth, run).await;
+        replays(&after_journal, &after);
         let lease = if point == FaultPoint::BeforeAppend {
             lost(reply);
             assert_eq!(after, held, "{}: the run is as it was", point.name());
@@ -808,6 +834,7 @@ async fn fork_whole_or_none() {
             point.name()
         );
         let source_journal = journal(&client, auth, source).await;
+        replays(&source_journal, &ended);
         if point == FaultPoint::BeforeAppend {
             let Err(cli) = answered else { unreachable!() };
             let (status, output) = cli.finish();
