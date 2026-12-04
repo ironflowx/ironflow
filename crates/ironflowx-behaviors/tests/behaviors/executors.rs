@@ -1,0 +1,612 @@
+//! `executors.feature` on the `ironflowx` binary: each reference executor in `examples/`, run as a
+//! child process in a process group of its own, performs `executors/order.sh` or `order.py`.
+
+use std::fmt;
+use std::fs::File;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use cucumber::writer::Stats as _;
+use cucumber::{World, given, then, when};
+use ironflowx_core::{Scope, Secret};
+use ironflowx_proto::{
+    Call, Client, CreateKeyRequest, EmitRequest, GetRunJournalRequest, GetRunRequest, JournalEntry,
+    JournalKind, ListRunsRequest, Operations as _, PutFunctionRequest, Run, RunStatus,
+    StartRunRequest,
+};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::output::Audit;
+use super::serve::{Served, command};
+
+/// How many scenarios run with each executor.
+pub const RUNS: usize = 10;
+
+/// Longer than a lapsed 60-second lease and a claim's 20-second wait.
+const LATE: Duration = Duration::from_secs(150);
+
+const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Bash,
+    Python,
+}
+
+impl Language {
+    fn files(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Bash => ("executor.sh", "order.sh"),
+            Self::Python => ("executor.py", "order.py"),
+        }
+    }
+}
+
+#[derive(World)]
+#[world(init = Self::new)]
+pub struct Executors {
+    language: Language,
+    // Before `dir`, which holds the data directory.
+    served: Option<Served>,
+    executors: Vec<Child>,
+    dir: TempDir,
+    admin: String,
+    execute: String,
+    /// What "pay" does besides writing its line: `XTR_PAY`.
+    pay: &'static str,
+    lease: Option<u32>,
+    run: Option<String>,
+    audit: Audit,
+}
+
+impl fmt::Debug for Executors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Executors")
+            .field("language", &self.language)
+            .field("pay", &self.pay)
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Executors {
+    fn new() -> Self {
+        Self {
+            language: Language::Bash,
+            served: None,
+            executors: Vec::new(),
+            dir: tempfile::tempdir().unwrap(),
+            admin: String::new(),
+            execute: String::new(),
+            pay: "",
+            lease: None,
+            run: None,
+            audit: Audit::default(),
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    fn url(&self) -> String {
+        self.served.as_ref().expect("a served engine").url()
+    }
+
+    fn client(&self) -> Client {
+        Client::new(&self.url()).unwrap()
+    }
+
+    fn admin(&self) -> Call {
+        Call::with_key(Secret::new(self.admin.clone()))
+    }
+
+    fn log(&self, n: usize) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!("executor-{n}.log"))).unwrap()
+    }
+
+    /// The lines the function wrote.
+    fn lines(&self) -> Vec<String> {
+        match std::fs::read_to_string(self.dir.path().join("lines")) {
+            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.lines().iter().filter(|line| *line == name).count()
+    }
+
+    /// Starts one more executor, logging to `executor-<n>.log`.
+    fn spawn(&mut self) {
+        let (executor, function) = self.language.files();
+        let n = self.executors.len();
+        let log = File::create(self.dir.path().join(format!("executor-{n}.log"))).unwrap();
+        let binary = command();
+        let bin_dir = Path::new(binary.get_program()).parent().unwrap().to_owned();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir];
+        paths.extend(std::env::split_paths(&path));
+        let mut cmd = Command::new(Path::new(EXAMPLES).join(executor));
+        cmd.arg("order@v1").arg(Path::new(FUNCTIONS).join(function));
+        if let Some(lease) = self.lease {
+            cmd.arg(lease.to_string());
+        }
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("IRONFLOWX_") {
+                cmd.env_remove(name);
+            }
+        }
+        let child = cmd
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("IRONFLOWX_URL", self.url())
+            .env("IRONFLOWX_KEY", &self.execute)
+            .env("XTR_DIR", self.dir.path())
+            .env("XTR_PAY", self.pay)
+            // Teardown's SIGKILL leaves the bash executor's scratch directory here.
+            .env("TMPDIR", self.dir.path())
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.executors.push(child);
+    }
+
+    /// Signals executor `n`'s process group: the executor and every process it started.
+    fn signal_group(&self, n: usize, signal: Signal) {
+        let pid = Pid::from_child(&self.executors[n]);
+        kill_process_group(pid, signal).unwrap();
+    }
+
+    async fn put(&self, max_attempts: Option<u32>) {
+        let request = PutFunctionRequest {
+            name: "order".into(),
+            code: "v1".into(),
+            triggers: vec!["order.placed".into()],
+            max_attempts,
+            first_delay_seconds: None,
+            max_delay_seconds: None,
+        };
+        self.client()
+            .put_function(&self.admin(), request)
+            .await
+            .unwrap();
+    }
+
+    fn go(&self) {
+        std::fs::write(self.dir.path().join("go"), "").unwrap();
+    }
+
+    /// Waits until the function has written `name` `count` times.
+    async fn written(&self, name: &str, count: usize) {
+        until(&format!("{count} {name:?}"), || {
+            (self.count(name) >= count).then_some(())
+        })
+        .await;
+    }
+
+    async fn journal(&self) -> Vec<JournalEntry> {
+        let run_id = self.run.clone().expect("a run");
+        let request = GetRunJournalRequest { run_id };
+        let journal = self.client().get_run_journal(&self.admin(), request).await;
+        journal.unwrap().entries
+    }
+
+    async fn get_run(&self) -> Run {
+        let run_id = self.run.clone().expect("a run");
+        let request = GetRunRequest { run_id };
+        self.client().get_run(&self.admin(), request).await.unwrap()
+    }
+
+    /// The run, once it has ended.
+    async fn ended(&self) -> Run {
+        let started = Instant::now();
+        loop {
+            let run = self.get_run().await;
+            if matches!(run.status, RunStatus::Completed | RunStatus::Failed) {
+                return run;
+            }
+            assert!(started.elapsed() < LATE, "the run did not end: {run:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn completed(&self) -> Run {
+        let run = self.ended().await;
+        assert_eq!(run.status, RunStatus::Completed, "{run:?}");
+        run
+    }
+
+    async fn failed(&self) -> ironflowx_proto::RunError {
+        let run = self.ended().await;
+        assert_eq!(run.status, RunStatus::Failed, "{run:?}");
+        run.error.expect("a failed run's error")
+    }
+
+    fn finish(&mut self) {
+        for (n, child) in self.executors.iter_mut().enumerate() {
+            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+            let _ = child.wait();
+            let log = self.dir.path().join(format!("executor-{n}.log"));
+            self.audit
+                .check(&std::fs::read(log).unwrap(), "executor output");
+        }
+        if let Some(served) = self.served.take() {
+            served.stop(&self.data_dir(), &self.audit);
+        }
+    }
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = f() {
+            return value;
+        }
+        assert!(started.elapsed() < LATE, "not {what} in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn serve(data_dir: PathBuf, listen: String) -> Served {
+    // Off the thread every scenario runs on.
+    tokio::task::spawn_blocking(move || {
+        let served = Served::start(&data_dir, &listen);
+        served.ready();
+        served
+    })
+    .await
+    .unwrap()
+}
+
+#[given("the engine is served on a fresh data directory")]
+async fn served(w: &mut Executors) {
+    w.served = Some(serve(w.data_dir(), "127.0.0.1:0".into()).await);
+    let key = std::fs::read_to_string(w.data_dir().join("admin.key")).unwrap();
+    w.admin = key.strip_suffix('\n').expect("a newline").to_owned();
+    w.audit.file_key(&w.admin);
+}
+
+#[given(
+    regex = r#"^a function that performs steps "reserve", "pay" and "notify", each writing a line to a file$"#
+)]
+async fn function(w: &mut Executors) {
+    w.put(None).await;
+}
+
+#[given(regex = r#"^a reference executor with a key that holds only "execute"$"#)]
+async fn execute_key(w: &mut Executors) {
+    let request = CreateKeyRequest {
+        scopes: [Scope::Execute].into(),
+        expires_at: None,
+        label: None,
+        if_label_absent: false,
+    };
+    let created = w.client().create_key(&w.admin(), request).await.unwrap();
+    w.execute = created.key.expose().to_owned();
+    w.audit.remember(&w.execute);
+}
+
+/// A function that waits in "pay" is running: an executor took its run.
+async fn waiting(w: &mut Executors, pay: &'static str, lease: Option<u32>) {
+    w.pay = pay;
+    w.lease = lease;
+    w.spawn();
+    start(w).await;
+}
+
+#[given(regex = r#"^the function waits in "pay"(?: after writing its line)?$"#)]
+async fn waits(w: &mut Executors) {
+    waiting(w, "wait", None).await;
+}
+
+#[given(regex = r#"^the function waits in "pay" and the executor claims 10 second leases$"#)]
+async fn waits_short(w: &mut Executors) {
+    waiting(w, "wait", Some(10)).await;
+}
+
+#[given(regex = r#"^"pay" fails the first time$"#)]
+fn fails_once(w: &mut Executors) {
+    w.pay = "fail-once";
+}
+
+#[given(regex = r#"^"pay" always fails and the function has 2 attempts$"#)]
+async fn always_fails(w: &mut Executors) {
+    w.pay = "fail";
+    w.put(Some(2)).await;
+}
+
+#[given(regex = r#"^"pay" takes 25 seconds and the executor claims 10 second leases$"#)]
+fn slow(w: &mut Executors) {
+    w.pay = "slow";
+    w.lease = Some(10);
+}
+
+#[given(regex = r#"^"pay" returns more than 512 KiB$"#)]
+fn large(w: &mut Executors) {
+    w.pay = "large";
+}
+
+/// Neither function handles a step's failure.
+#[given(regex = r#"^the code does not handle the failure of "pay"$"#)]
+fn unhandled(_: &mut Executors) {}
+
+#[given(regex = r#"^"pay" is a once step in which the function waits after writing its line$"#)]
+async fn once(w: &mut Executors) {
+    waiting(w, "once", None).await;
+}
+
+#[when("a client emits the event that triggers it")]
+async fn emit(w: &mut Executors) {
+    w.spawn();
+    let request = EmitRequest {
+        name: "order.placed".into(),
+        data: Some(br#"{"id": 7}"#.to_vec()),
+        content_type: None,
+        metadata: None,
+        version: None,
+        idempotency_key: None,
+    };
+    let emitted = w.client().emit(&w.admin(), request).await.unwrap();
+    let request = ListRunsRequest {
+        event_id: Some(emitted.event_id.to_string()),
+        ..ListRunsRequest::default()
+    };
+    let page = w.client().list_runs(&w.admin(), request).await.unwrap();
+    let [run] = &page.runs[..] else {
+        panic!("one run: {page:?}")
+    };
+    w.run = Some(run.run_id.to_string());
+}
+
+async fn start(w: &mut Executors) {
+    let request = StartRunRequest {
+        function: "order".into(),
+        input: Some(br#"{"id": 7}"#.to_vec()),
+        idempotency_key: None,
+    };
+    let started = w.client().start_run(&w.admin(), request).await.unwrap();
+    w.run = Some(started.run_id.to_string());
+}
+
+#[when("the function is started")]
+async fn started(w: &mut Executors) {
+    w.spawn();
+    start(w).await;
+}
+
+#[when("the function is started, and a second executor is waiting")]
+async fn second_waiting(w: &mut Executors) {
+    w.spawn();
+    start(w).await;
+    until("claimed", || {
+        w.log(0).contains("executor: claimed").then_some(())
+    })
+    .await;
+    w.spawn();
+    // The heartbeat renews the lease while "pay" runs.
+    w.written("pay", 1).await;
+    let first = w.get_run().await.lease_until;
+    let started = Instant::now();
+    loop {
+        let run = w.get_run().await;
+        assert_eq!(run.step.as_deref(), Some("pay"), "{run:?}");
+        if run.lease_until > first {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no renewal: {run:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[when(
+    regex = r"^the executor(?:'s process)? is killed there with SIGKILL and another one starts$"
+)]
+async fn killed(w: &mut Executors) {
+    w.written("pay", 1).await;
+    // The executor alone: what it started must stop calling the engine without it.
+    kill_process(Pid::from_child(&w.executors[0]), Signal::KILL).unwrap();
+    w.executors[0].wait().unwrap();
+    w.go();
+    w.spawn();
+}
+
+#[when("the engine is killed there with SIGKILL and served again, and the function is let go")]
+async fn engine_killed(w: &mut Executors) {
+    w.written("pay", 1).await;
+    let url = w.url();
+    let listen = url.strip_prefix("http://").expect("an http URL").to_owned();
+    // Dropping it sends SIGKILL.
+    drop(w.served.take());
+    w.served = Some(serve(w.data_dir(), listen).await);
+    w.go();
+}
+
+#[when("the executor is sent SIGTERM and another one starts")]
+async fn terminated(w: &mut Executors) {
+    w.written("pay", 1).await;
+    kill_process(Pid::from_child(&w.executors[0]), Signal::TERM).unwrap();
+    let child = &mut w.executors[0];
+    let status = until("stopped", || child.try_wait().unwrap()).await;
+    let log = w.log(0);
+    w.audit.check(log.as_bytes(), "executor output");
+    assert!(status.success(), "{status:?}: {log}");
+    assert!(log.contains("executor: released"), "{log}");
+    w.go();
+    w.spawn();
+}
+
+#[when("the executor's process is frozen with SIGSTOP and another one completes the run")]
+async fn frozen(w: &mut Executors) {
+    w.written("pay", 1).await;
+    w.signal_group(0, Signal::STOP);
+    w.go();
+    w.spawn();
+    w.completed().await;
+}
+
+#[when("the first is continued")]
+fn continued(w: &mut Executors) {
+    w.signal_group(0, Signal::CONT);
+}
+
+#[then("the run completes with the function's output")]
+async fn completes_with_output(w: &mut Executors) {
+    let run = w.completed().await;
+    let output: Value = serde_json::from_slice(&run.output.unwrap()).unwrap();
+    assert_eq!(output, json!({"id": 7, "done": true}));
+}
+
+#[then("the run completes")]
+async fn completes(w: &mut Executors) {
+    w.completed().await;
+}
+
+#[then("the run completes, with no lost lease")]
+async fn completes_released(w: &mut Executors) {
+    w.completed().await;
+    let entries = w.journal().await;
+    let kinds: Vec<_> = entries.iter().map(|e| &e.kind).collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, JournalKind::Released { .. })),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.iter().any(|kind| matches!(
+            kind,
+            JournalKind::Claimed {
+                lost_leases: Some(_),
+                ..
+            }
+        )),
+        "{kinds:?}"
+    );
+}
+
+#[then("the run completes in execution 1")]
+async fn first_execution(w: &mut Executors) {
+    assert_eq!(w.completed().await.execution, 1);
+    // A 10-second lease outlived a 25-second step, with a second executor waiting: renewals.
+    let entries = w.journal().await;
+    let claimed = entries.iter().find_map(|entry| match entry.kind {
+        JournalKind::Claimed { lease_until, .. } => {
+            Some(lease_until.as_millis() - entry.at.as_millis())
+        }
+        _ => None,
+    });
+    assert_eq!(claimed, Some(10_000), "{entries:?}");
+}
+
+#[then(regex = r#"^the run fails with the error of "pay"$"#)]
+async fn fails_with_pay(w: &mut Executors) {
+    let error = w.failed().await;
+    assert_eq!(error.code, None);
+    assert_eq!(error.message, "pay failed");
+    let step = error.step.expect("a step");
+    assert_eq!((step.position, step.name.as_str()), (2, "pay"));
+}
+
+#[then("the run fails with an error that names the limit")]
+async fn fails_at_limit(w: &mut Executors) {
+    let error = w.failed().await;
+    assert!(error.message.contains("524288"), "{error:?}");
+}
+
+#[then(regex = r#"^the run fails with "([^"]+)" and step (\d+) "([^"]+)"$"#)]
+async fn fails_with_code(w: &mut Executors, code: String, position: u32, name: String) {
+    let error = w.failed().await;
+    assert_eq!(error.code.as_deref(), Some(code.as_str()), "{error:?}");
+    let step = error.step.expect("a step");
+    assert_eq!((step.position, step.name), (position, name));
+}
+
+#[then("it reports a conflict, performs no further step and claims again")]
+async fn stops_when_it_wakes(w: &mut Executors) {
+    until("a conflict, then a claim", || {
+        let log = w.log(0);
+        let conflict = log.find("executor: conflict")?;
+        log[conflict..].contains("executor: claiming").then_some(())
+    })
+    .await;
+    assert_eq!(w.count("notify"), 1, "{:?}", w.lines());
+}
+
+/// `"a", "b" and "c", once each`, `"a" once, "b" twice and no "c"`: each name with the count after
+/// it, or `no` before it; unnamed lines are not counted.
+#[then(regex = r"^the file holds (.+)$")]
+fn holds(w: &mut Executors, text: String) {
+    let lines = w.lines();
+    let known = ["reserve", "pay", "notify"];
+    assert!(
+        lines.iter().all(|l| known.contains(&l.as_str())),
+        "{lines:?}"
+    );
+    let mut pending: Vec<String> = Vec::new();
+    let mut none = false;
+    let words = text.replace(',', " ");
+    for word in words.split_whitespace() {
+        let count = match word {
+            "once" => Some(1),
+            "twice" => Some(2),
+            "no" => {
+                none = true;
+                None
+            }
+            "and" | "each" => None,
+            quoted => {
+                let name = quoted.trim_matches('"').to_owned();
+                assert!(known.contains(&name.as_str()), "{quoted}");
+                if std::mem::take(&mut none) {
+                    assert_eq!(w.count(&name), 0, "{name}: {lines:?}");
+                } else {
+                    pending.push(name);
+                }
+                None
+            }
+        };
+        if let Some(count) = count {
+            for name in pending.drain(..) {
+                assert_eq!(w.count(&name), count, "{name}: {lines:?}");
+            }
+        }
+    }
+    assert!(pending.is_empty(), "no count for {pending:?}");
+}
+
+/// Runs `executors.feature` with one executor: whether a scenario failed, and how many passed.
+pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) {
+    let writer = Executors::cucumber::<&str>()
+        .max_concurrent_scenarios(super::adapter::BINARIES)
+        .with_parser(parser)
+        .before(move |_, _, _, world| {
+            world.language = language;
+            Box::pin(async {})
+        })
+        .after(|_, _, _, _, world| {
+            if let Some(world) = world {
+                world.finish();
+            }
+            Box::pin(async {})
+        })
+        .fail_on_skipped()
+        .run(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/behaviors/executors.feature"
+        ))
+        .await;
+    let passed = writer.scenarios_stats().passed;
+    (writer.execution_has_failed(), passed)
+}

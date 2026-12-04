@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo fmt --all --check
-      - run: ci/comment-width.sh crates ci/*.sh
+      - run: ci/comment-width.sh crates ci/*.sh examples
       - name: comment-width rejects its fixture and passes the exempt cases
         run: |
           ci/must-reject.sh \
@@ -65,12 +65,19 @@ jobs:
       # CLI's `--json` visitor as text, and a Value takes an object for a number.
       - run: cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 
-  # The vendored copies of foundation's files match foundation at the pinned commit.
+  # The vendored copies of foundation's files match foundation at the pinned commit, and the
+  # reference executors are the files ironflow#42 merged (OPR-9).
   vendored:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: ci/vendored.sh
+      - run: ci/executors.sh
+      - name: executors rejects changed executors
+        run: |
+          ci/must-reject.sh "executors: ci/fixtures/executors/executor.sh differs" \
+            "executors: ci/fixtures/executors/executor.py differs" -- \
+            ci/executors.sh ci/fixtures/executors
       - name: vendored rejects a changed copy
         run: |
           printf 'changed\n' >>vendor/foundation/docs/behaviors/events.feature
@@ -110,7 +117,7 @@ jobs:
       # install-action has no actionlint manifest; go install checks the module against sum.golang.org.
       - run: go install "github.com/rhysd/actionlint/cmd/actionlint@v$ACTIONLINT"
       - run: '"$(go env GOPATH)/bin/actionlint"'
-      - run: shellcheck -x ci/*.sh
+      - run: shellcheck -x ci/*.sh examples/*.sh
 
   # Outside contributions are refused: a PR must come from a branch of this repository, which only
   # those with write access, and Dependabot, can push. author_association is not used: the event

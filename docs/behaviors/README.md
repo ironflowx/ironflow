@@ -7,6 +7,7 @@ What a client of the binary observes. Invariants that no single example can show
 | File | Scenarios | IDs |
 |---|---|---|
 | [`cli.feature`](cli.feature) | 14 | Calling CLI-001–002, CLI-013–014 · keys CLI-006–007 · errors CLI-003–004, CLI-015 · describe CLI-008–010 · seeds, version CLI-012, CLI-016 |
+| [`executors.feature`](executors.feature) | 10 | The reference executors, once each: a run to its end XTR-001 · crashes XTR-002–003, XTR-010 · retries XTR-004–005 · leases XTR-006–008 · a refused output XTR-009 |
 | [`serve.feature`](serve.feature) | 26 | First start and the bootstrap key HOST-001–005, HOST-017–019, HOST-030 · health HOST-006 · starting, stopping, refusing HOST-009–013, HOST-016 · settings HOST-014–015 · the wire HOST-021–027, HOST-029 |
 | [`events.feature`](../../vendor/foundation/docs/behaviors/events.feature), foundation's | 49 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · lookup by key and by name EVT-073–077 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
 | [`tenancy.feature`](../../vendor/foundation/docs/behaviors/tenancy.feature), foundation's | 40 | Bootstrap and open ACC-001–018 · authentication ACC-020–024 · scopes ACC-030–032 · creating and listing keys ACC-040–047 · revoking and expiry ACC-050–054 · who emitted ACC-060–061 |
@@ -27,6 +28,7 @@ The steps call `Operations`, never a URL or a status code, but for `/health` and
 |---|---|---|
 | Proto client (`Client`) | The `ironflowx` binary, built once at the suite's start with `cargo build -p ironflowx-bin --locked` (Cargo gives a test a binary's path only within its own package), started by each scenario on a fresh data directory and `127.0.0.1:0` | `events.feature` and `tenancy.feature`, but for what is `@local`; `serve.feature`, but for the calls that name a protocol |
 | The CLI | The same binary, each command a process of its own with the scenario's variables, calling an engine the scenario serves | `cli.feature` |
+| A reference executor | `examples/executor.sh`, then `examples/executor.py`, each a process group of its own with the built binary first on `PATH` and an `execute` key, performing the function in `crates/ironflowx-behaviors/tests/behaviors/executors/`; the steps set up, start and read runs through `Client` | `executors.feature`, once with each executor |
 
 Against the binary, "a fresh environment" and "a fresh engine directory" are a binary started on a fresh data directory; "the bootstrap key" is the key in `admin.key`; and "now", "in one hour" and "an hour ago" are the machine's clock, read once per scenario, so ACC-010's creation time is checked to lie between that and the answer. "A client" and "another client" call through the scenario's one `Client`. `Client` refuses EVT-016's two rows that are not UTF-8 itself, and HOST-025 sends such bytes raw.
 
@@ -48,10 +50,11 @@ The serve, events and tenancy runners share a limit of eight concurrent binary s
 
 ## Conventions
 
-- Tags: a stable `@EVT-nnn`, `@ACC-nnn`, `@HOST-nnn` or `@CLI-nnn` ID and the release that added it, as `@release-0.1`; `@door:cli` on every scenario of `cli.feature`. IDs are never reused.
+- Tags: a stable `@EVT-nnn`, `@ACC-nnn`, `@HOST-nnn`, `@CLI-nnn` or `@XTR-nnn` ID and the release that added it, as `@release-0.1`; `@door:cli` on every scenario of `cli.feature`. IDs are never reused.
 - A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent.
 - `@local`: the scenario needs a fixture only foundation's in-process adapter has (the clock, a second incarnation, the data directory, what `open` returns), so it does not run here.
 - In `serve.feature`, "served" is `ironflowx serve` on the scenario's data directory, on `127.0.0.1:0` unless an address is named; "becomes ready" is `/ready` answering 200. "Over Connect", "over gRPC" and so on use a client for that protocol generated from the proto, not `Client`. A data cell is the JSON itself, unquoted, or `built:` and a description.
+- In `executors.feature`, the function writes each step's name as a line of a file the scenario reads; "waits" is until the scenario lets it go, and a scenario that waits in "pay" has started the run. SIGSTOP and SIGCONT go to the executor's process group, the step it is running included; SIGKILL and SIGTERM go to the executor alone, so what it started must stop without it. XTR-006 also checks that the claim's lease is 10 seconds. "Claims again" and "reports a conflict" are the lines the executor logs.
 - In `cli.feature`, an envelope is the one line of stderr, with nothing on stdout; "exits with code N" is the process's status; single quotes in a command are the shell's, and `sh` runs it, in the scenario's directory; a key with scopes is one the CLI creates with the bootstrap key; a printed cell is the JSON itself, unquoted.
