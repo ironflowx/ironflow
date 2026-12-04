@@ -78,7 +78,13 @@ rm -rf "$https_work"
 mkdir -p "$https_work"
 python3 ci/release-https.py "$CARGO_TARGET_DIR/debug/ironflowx" "$https_work"
 ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx"
-ci/must-reject.sh "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" \
+# The rejected trial keeps its logs, here, under the target directory, removed once it is rejected.
+trial_work=$CARGO_TARGET_DIR/trial-fixture
+rm -rf "$trial_work"
+mkdir -p "$trial_work"
+TMPDIR=$trial_work ci/must-reject.sh \
+  "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" \
   -- ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx" ci/fixtures/clean-machine-trial
+rm -rf "$trial_work"
 cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 echo "conformance: the suite passes against $foundation"

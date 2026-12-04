@@ -29,9 +29,6 @@ root=$(mktemp -d)
 mkdir "$root/bin"
 ln -s "$bin" "$root/bin/ironflowx"
 export PATH="$root/bin:$PATH"
-# Job control: each background job leads a process group of its own, so that cleanup reaches what
-# a killed executor left behind, as the behaviors harness does.
-set -m
 groups=()
 stop_all() {
   local group
@@ -41,6 +38,7 @@ stop_all() {
 }
 finish() {
   local status=$?
+  trap '' INT TERM
   stop_all
   if [ "$status" -eq 0 ]; then
     rm -rf "$root"
@@ -55,14 +53,18 @@ signals() {
 }
 signals
 
-# Starts its command in the background, in a group of its own, as `last`; a signal that arrives
+# Starts its command in the background, in a group of its own led by `last`, a shell that stays
+# until the group is killed, so that the group's ID is never another's; a signal that arrives
 # before the group is in `groups` is acted on after, so that cleanup reaches it.
 launch() {
   local pending=
   trap 'pending=130' INT
   trap 'pending=143' TERM
-  "$@" &
+  # Job control for the fork alone: it makes the group; on, it would report each kill.
+  set -m
+  bash -c '"$@" & while :; do sleep 1; done' launch "$@" &
   last=$!
+  set +m
   groups+=("$last")
   signals
   [ -z "$pending" ] || exit "$pending"
@@ -123,6 +125,7 @@ trial() {
   pay=
   [ "$2" = nothing ] || pay="wait"
   mkdir "$dir"
+  : >"$dir/lines"
   serve 127.0.0.1:0
   until_ok "listening line" 20 listening
   until_ok "ready engine" 20 ready
@@ -144,7 +147,7 @@ trial() {
     ;;
   engine)
     until_ok "step 2" 30 written
-    kill -KILL "$serve_pid"
+    kill -KILL -- "-$serve_pid"
     wait "$serve_pid" 2>/dev/null || true
     groups=("$executor_pid")
     serve "${url#http://}"

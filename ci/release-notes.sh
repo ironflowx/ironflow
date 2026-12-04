@@ -17,7 +17,12 @@ awk -v h="## $version " '
   on && /^## / { exit }
   on { print; if (/[^[:space:]]/) body = 1 }
   !on && index($0, h) == 1 && substr($0, length(h) + 1) ~ /[^[:space:]]/ { on = 1 }
-  END { exit !body }' <"$changelog" || {
+  END { exit body ? 0 : 3 }' <"$changelog" || status=$?
+case ${status:-0} in
+0) ;;
+3)
   echo "release-notes: no section '## $version <title>' in $changelog" >&2
   exit 1
-}
+  ;;
+*) exit "$status" ;;
+esac
