@@ -4,25 +4,24 @@ members = ["crates/*"]
 
 # The binary carries foundation's release number until 1.0.0.
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 
-# Foundation at one commit: CI tests this pin. A sibling checkout can stand in for it through a
-# gitignored .cargo/config.toml (README.md, "Working on foundation too"). When foundation 0.4.0 is
-# on crates.io, these become its versions.
+# Foundation 0.5.0 from crates.io. A sibling checkout can stand in for it through a gitignored
+# .cargo/config.toml (README.md, "Working on foundation too").
 [workspace.dependencies]
-ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-doors = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-execution = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
-ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-authz = "0.5.0"
+ironflowx-cell = "0.5.0"
+ironflowx-codegen = "0.5.0"
+ironflowx-core = "0.5.0"
+ironflowx-doors = "0.5.0"
+ironflowx-events = "0.5.0"
+ironflowx-execution = "0.5.0"
+ironflowx-operations = "0.5.0"
+ironflowx-proto = "0.5.0"
+ironflowx-store = "0.5.0"
 # Event rules parse JSON with a visitor (foundation D12); no derive, no preserve_order.
 serde_core = { version = "1.0.229", default-features = false, features = ["std"] }
 # Exact, as foundation pins it: the 127-depth rule relies on serde_json's internal recursion limit.

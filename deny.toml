@@ -20,7 +20,3 @@ allow = [
   # borrow-or-share: under jsonschema, which checks the proto's examples as ironflowx-cli builds.
   "MIT-0",
 ]
-
-[sources]
-# Foundation, pinned to one commit in Cargo.toml until its 0.4.0 is on crates.io.
-allow-git = ["https://github.com/ironflowx/foundation"]

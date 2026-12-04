@@ -79,6 +79,9 @@ ci/must-reject.sh \
   "host-engine-deps/Cargo.toml: direct engine dependency: 'ironflowx-store'" -- \
   ci/no-host-engine-deps.sh ci/fixtures/host-engine-deps/Cargo.toml
 
+# Conformance refuses a run whose foundation crates are not all from the checkout it was given.
+ci/must-reject.sh "patched: ironflowx-core " -- ci/patched.sh ci/fixtures
+
 # TEN-3: built with clap's tracing, the binary reads no argument.
 CARGO_TARGET_DIR=target/clap-debug cargo build -q --locked -p ironflowx-bin --features clap/debug
 ci/clap-trace.sh target/clap-debug/debug/ironflowx

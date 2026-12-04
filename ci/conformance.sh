@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Usage: ci/conformance.sh <path-to-foundation>
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
-# checkout at <path>, in place of the commit Cargo.toml pins, through a [patch] in a temporary
-# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored test helpers
-# and run steps (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so
-# they build against <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the
-# vendored files are restored on exit. The build goes to target/conformance, unless
-# CARGO_TARGET_DIR is set.
+# checkout at <path>, in place of the crates.io version Cargo.toml pins, through a [patch.crates-io]
+# in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored
+# test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten with
+# <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
+# pin. Cargo.lock and the vendored files are restored on exit. The build goes to
+# target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
@@ -59,16 +59,22 @@ while IFS= read -r file; do
   }
   cp "$foundation/$path" "$file"
 done < <(find vendor/foundation -type f -name '*.rs' | sort)
+# Every foundation crate Cargo.lock names, so none is left at the pin.
+crates=()
+while read -r crate; do
+  [ -d "crates/$crate" ] || crates+=("$crate")
+done < <(sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u)
 {
-  echo '[patch."https://github.com/ironflowx/foundation"]'
-  # Every foundation crate Cargo.lock names, so none is left at the pin.
-  sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u | while read -r crate; do
-    [ -d "crates/$crate" ] || echo "$crate = { path = \"$foundation/crates/$crate\" }"
+  echo '[patch.crates-io]'
+  for crate in "${crates[@]}"; do
+    echo "$crate = { path = \"$foundation/crates/$crate\" }"
   done
 } >.cargo/config.toml
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/conformance}
-# Resolve once with the patch, so the suite's --locked calls take the patched graph.
-cargo metadata --format-version 1 >/dev/null
+# Take the patched crates into the lock, at the checkout's version even where it differs from the
+# pin's, so the suite's --locked calls build them; then refuse a run that would test the pin.
+cargo update "${crates[@]/#/--package=}"
+ci/patched.sh "$foundation"
 cargo test --workspace --locked
 ci/serve-lifecycle.sh
 ci/server-crash.sh
@@ -77,5 +83,14 @@ https_work=$CARGO_TARGET_DIR/release-https
 rm -rf "$https_work"
 mkdir -p "$https_work"
 python3 ci/release-https.py "$CARGO_TARGET_DIR/debug/ironflowx" "$https_work"
+ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx"
+# The rejected trial keeps its logs, here, under the target directory, removed once it is rejected.
+trial_work=$CARGO_TARGET_DIR/trial-fixture
+rm -rf "$trial_work"
+mkdir -p "$trial_work"
+TMPDIR=$trial_work ci/must-reject.sh \
+  "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" \
+  -- ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx" ci/fixtures/clean-machine-trial
+rm -rf "$trial_work"
 cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 echo "conformance: the suite passes against $foundation"

@@ -13,7 +13,7 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-# The toolchain comes from rust-toolchain.toml. Foundation comes from the commit Cargo.toml pins.
+# The toolchain comes from rust-toolchain.toml. Foundation comes from crates.io, as Cargo.lock pins.
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -61,11 +61,17 @@ jobs:
       - run: ci/server-crash.sh
       # The release workflow's HTTPS check, against the debug binary the tests built.
       - run: python3 ci/release-https.py target/debug/ironflowx "$(mktemp -d)"
+      # The release's clean-machine trial, against the debug binary, and its fixture.
+      - run: ci/clean-machine-trial.sh target/debug/ironflowx
+      - name: clean-machine-trial rejects a replay that repeats a step's work
+        run: |
+          ci/must-reject.sh "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" -- \
+            ci/clean-machine-trial.sh target/debug/ironflowx ci/fixtures/clean-machine-trial
       # Feature unification can switch arbitrary_precision on in any build; numbers then reach the
       # CLI's `--json` visitor as text, and a Value takes an object for a number.
       - run: cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 
-  # The vendored copies of foundation's files match foundation at the pinned commit, and the
+  # The vendored copies of foundation's files match foundation at the pinned version's tag, and the
   # reference executors are the files ironflow#42 merged (OPR-9).
   vendored:
     runs-on: ubuntu-latest
@@ -118,6 +124,10 @@ jobs:
       - run: go install "github.com/rhysd/actionlint/cmd/actionlint@v$ACTIONLINT"
       - run: '"$(go env GOPATH)/bin/actionlint"'
       - run: shellcheck -x ci/*.sh examples/*.sh
+      - name: release-notes rejects a CHANGELOG without the version's section
+        run: |
+          ci/must-reject.sh "release-notes: no section" -- \
+            ci/release-notes.sh ci/fixtures/release-notes/CHANGELOG.md 0.5.0
 
   # Outside contributions are refused: a PR must come from a branch of this repository, which only
   # those with write access, and Dependabot, can push. author_association is not used: the event
