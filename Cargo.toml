@@ -13,15 +13,15 @@ license = "MIT"
 # gitignored .cargo/config.toml (README.md, "Working on foundation too"). When foundation 0.4.0 is
 # on crates.io, these become its versions.
 [workspace.dependencies]
-ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-doors = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
-ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "56a40ef458aeef3a8e442bd758300ff82e37ea25" }
+ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-doors = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
+ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "d64502a80aeab3e11c9420e3e9fa46400ae004cb" }
 # Event rules parse JSON with a visitor (foundation D12); no derive, no preserve_order.
 serde_core = { version = "1.0.229", default-features = false, features = ["std"] }
 # Exact, as foundation pins it: the 127-depth rule relies on serde_json's internal recursion limit.
