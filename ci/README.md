@@ -22,6 +22,8 @@ The fixtures in `fixtures/engine-dep/` depend on foundation at the pinned versio
 
 ## Releases
 
+A release is `ci/release.sh X.Y.Z` (`--dry-run` first): from a clean `main` that matches `origin/main` with green CI, it checks the version and changelog section below, then tags and pushes `vX.Y.Z`. After the release is published, run [the clean-machine trial](#the-clean-machine-trial) on it.
+
 A `vX.Y.Z` tag, matching the root `Cargo.toml`'s version and with a `## X.Y.Z <title>` section in `CHANGELOG.md`, starts `.github/workflows/release.yml`. It builds the three archives and creates the GitHub release with their checksums and that version's changelog section (`ci/release-notes.sh`). For a failed archive build, rerun the failed jobs in the tag's workflow run. To rehearse, `gh workflow run release.yml --ref <branch>`: a manual run checks the changelog section and uploads the archives and their SHA-256 files as workflow artifacts, and only a tag push creates a release.
 
 The archive matrix builds on native Linux x86-64 and AArch64 runners with `musl-tools` and on a native Apple silicon runner. Each job checks the archive files and checksum, runs the extracted binary to verify its version, checkout commit and protocol, and calls a fresh engine over loopback HTTPS with a test trust root (`release-https.py`). Linux jobs also check the extracted binary for an ELF interpreter or dynamic library dependencies (D81). Each Linux job builds two rejecting ELF fixtures, one for each violation, and accepts a static ELF as a control. The Apple silicon job exercises rejecting fixtures for the shared checks: checksum corruption or the wrong digest algorithm, archive members, licence, version and HTTPS.
