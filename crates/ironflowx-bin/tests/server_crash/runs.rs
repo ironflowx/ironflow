@@ -273,7 +273,10 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
                 ..
             } => {
                 assert!(
-                    (*position, *execution) == begun && *position == recorded + 1,
+                    holds
+                        && *execution == last
+                        && (*position, *execution) == begun
+                        && *position == recorded + 1,
                     "{run}: {kind:?}"
                 );
                 recorded = *position;
@@ -363,14 +366,15 @@ async fn finish(client: &Client, auth: &Call, lease: Lease, tag: &str) {
     expect_answer(client.complete_run(auth, request).await, "complete run");
 }
 
-/// The run a journal adds up to, in the fields this workload moves, against `GetRun` (OPR-1).
-/// Foundation's model test compares every field.
+/// The run a journal adds up to against `GetRun` (OPR-1), by foundation's `replay` rules, in
+/// every field but the lease's deadline, the body failures and the error, which this workload
+/// never moves.
 fn replays(journal: &[JournalEntry], run: &Run) {
     let mut code = None;
     let mut status = RunStatus::Queued;
     let (mut execution, mut steps, mut open) = (0, 0, None);
     let (mut output, mut forked_from, mut created_at, mut ended_at) = (None, None, None, None);
-    let mut input = None;
+    let (mut input, mut created_by, mut due_at, mut lost_leases) = (None, None, None, 0);
     for entry in journal {
         match &entry.kind {
             JournalKind::Created {
@@ -378,7 +382,8 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             } => {
                 code = Some(c.clone());
                 input = i.clone();
-                created_at = Some(entry.at);
+                (created_at, created_by, due_at) =
+                    (Some(entry.at), Some(&entry.by), Some(entry.at));
             }
             JournalKind::ForkFrom {
                 code: c,
@@ -389,28 +394,37 @@ fn replays(journal: &[JournalEntry], run: &Run) {
                 code = Some(c.clone());
                 input = i.clone();
                 forked_from = Some(*source);
-                created_at = Some(entry.at);
+                (created_at, created_by, due_at) =
+                    (Some(entry.at), Some(&entry.by), Some(entry.at));
             }
             JournalKind::Carried { position, .. } => steps = steps.max(*position),
             JournalKind::StepBegan { position, name, .. } => {
                 steps = steps.max(*position);
                 open = Some(name.clone());
             }
-            JournalKind::Claimed { execution: e, .. } => {
-                execution = *e;
-                status = RunStatus::Running;
+            JournalKind::Claimed {
+                execution: e,
+                lost_leases: lost,
+                ..
+            } => {
+                (execution, status, due_at) = (*e, RunStatus::Running, None);
+                lost_leases = lost.unwrap_or(lost_leases);
             }
-            JournalKind::Released { .. } => status = RunStatus::Queued,
-            JournalKind::Relabelled { to, .. } => {
-                code = Some(to.clone());
-                status = RunStatus::Queued;
+            JournalKind::Released { due_at: due, .. } => {
+                (status, due_at) = (RunStatus::Queued, Some(*due));
+            }
+            JournalKind::Relabelled { to, execution, .. } => {
+                (code, lost_leases) = (Some(to.clone()), 0);
+                if execution.is_some() {
+                    (status, due_at) = (RunStatus::Queued, Some(entry.at));
+                }
             }
             JournalKind::Completed { output: o, .. } => {
                 output = Some(o.clone());
                 status = RunStatus::Completed;
                 ended_at = Some(entry.at);
             }
-            JournalKind::StepCompleted { .. } => open = None,
+            JournalKind::StepCompleted { .. } => (open, lost_leases) = (None, 0),
             JournalKind::ForkTo { .. } => {}
             kind @ (JournalKind::StepFailed { .. }
             | JournalKind::BodyFailed { .. }
@@ -443,6 +457,12 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             run.ended_at
         ),
         "the journal of {} replays to its run",
+        run.run_id
+    );
+    assert_eq!(
+        (created_by, due_at, lost_leases),
+        (Some(&run.created_by), run.due_at, run.lost_leases),
+        "the journal of {} replays to its run's attribution, due time and lost leases",
         run.run_id
     );
 }
@@ -497,7 +517,14 @@ fn work(path: &Path) -> (BTreeMap<StepKey, usize>, BTreeSet<StepKey>) {
             .map_or((rest, None), |(p, m)| (p, Some(m)));
         let key = (tag.to_owned(), position.parse().expect("a step position"));
         match marker {
-            None => *counts.entry(key).or_default() += 1,
+            None => {
+                // RUN-17: an outcome the code was told is never worked again.
+                assert!(
+                    !told.contains(&key),
+                    "{key:?} ran after its outcome was told"
+                );
+                *counts.entry(key).or_default() += 1;
+            }
             Some("told") => _ = told.insert(key),
             Some(other) => panic!("a work line's marker: {other}"),
         }
@@ -609,7 +636,7 @@ async fn executor_random_kill() {
     let (before, _) = work(&data.work());
     let executors = Executors::start(&data, &host.url(), &execute, 1);
     all_completed(&observer, auth).await;
-    drop(executors);
+    // Kept until the checks end, so a failing one prints their logs.
     let (after, _) = work(&data.work());
 
     for (tag, &run) in &started {
@@ -637,6 +664,7 @@ async fn executor_random_kill() {
         }
         finished(&journal, &get_run(&observer, auth, run).await, tag);
     }
+    drop(executors);
     host.stop().check_secrets([&data.seed, &execute]);
 }
 
@@ -726,6 +754,7 @@ async fn step_outcome_whole_or_none() {
         step(&client, auth, lease, 3).await;
         finish(&client, auth, lease, "outcome").await;
         let done = journal(&client, auth, run).await;
+        assert!(done.starts_with(&after), "{}", point.name());
         finished(&done, &get_run(&client, auth, run).await, "outcome");
         host.stop().check_secrets([&data.seed]);
     }

@@ -1,6 +1,7 @@
-"""The crash test's function, for examples/executor.py: three steps, each appending "<tag> <position>"
-to $CRASH_WORK, outside the engine, as its work, and "<tag> <position> told" once the engine has
-told the code the step's outcome. The parent counts what really ran, and what was acknowledged."""
+"""The crash test's function, for examples/executor.py: three steps, each appending
+"<tag> <position>" to $CRASH_WORK, outside the engine, as its work, and "<tag> <position> told" once
+the engine has told the code the step's outcome. The parent counts what really ran, and what was
+acknowledged."""
 
 import os
 
