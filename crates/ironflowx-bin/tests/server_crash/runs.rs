@@ -195,7 +195,8 @@ async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> 
     loop {
         let request = GetRunJournalRequest {
             run_id: run.to_string(),
-            // Pages of 4, so that every journal here spans several and each `next` is followed.
+            // At most 4 entries a page, so that most journals here span several, each `next`
+            // followed.
             limit: NonZeroU32::new(4),
             cursor,
             ..Default::default()
@@ -205,18 +206,19 @@ async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> 
             !page.entries.is_empty() || page.next.is_none(),
             "{run}: an empty page with a next"
         );
-        entries.extend(page.entries);
+        // As each page comes, so that a page repeated with its cursor fails at once.
+        for entry in page.entries {
+            assert_eq!(
+                entry.number as usize,
+                entries.len() + 1,
+                "{run}: journal numbers are dense from 1"
+            );
+            entries.push(entry);
+        }
         match page.next {
             Some(next) => cursor = Some(next),
             None => break,
         }
-    }
-    for (i, entry) in entries.iter().enumerate() {
-        assert_eq!(
-            entry.number as usize,
-            i + 1,
-            "journal numbers are dense from 1"
-        );
     }
     well_formed(&entries, run);
     entries

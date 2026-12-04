@@ -59,16 +59,22 @@ while IFS= read -r file; do
   }
   cp "$foundation/$path" "$file"
 done < <(find vendor/foundation -type f -name '*.rs' | sort)
+# Every foundation crate Cargo.lock names, so none is left at the pin.
+crates=()
+while read -r crate; do
+  [ -d "crates/$crate" ] || crates+=("$crate")
+done < <(sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u)
 {
   echo '[patch.crates-io]'
-  # Every foundation crate Cargo.lock names, so none is left at the pin.
-  sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u | while read -r crate; do
-    [ -d "crates/$crate" ] || echo "$crate = { path = \"$foundation/crates/$crate\" }"
+  for crate in "${crates[@]}"; do
+    echo "$crate = { path = \"$foundation/crates/$crate\" }"
   done
 } >.cargo/config.toml
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/conformance}
-# Resolve once with the patch, so the suite's --locked calls take the patched graph.
-cargo metadata --format-version 1 >/dev/null
+# Take the patched crates into the lock, at the checkout's version even where it differs from the
+# pin's, so the suite's --locked calls build them; then refuse a run that would test the pin.
+cargo update "${crates[@]/#/--package=}"
+ci/patched.sh "$foundation"
 cargo test --workspace --locked
 ci/serve-lifecycle.sh
 ci/server-crash.sh
