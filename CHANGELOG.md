@@ -2,6 +2,10 @@
 
 Each release lists what it adds and changes. The binary carries foundation's release number until 1.0.0. Releases up to 0.3.0 were built in foundation; their notes are in [foundation's changelog](https://github.com/ironflowx/foundation/blob/main/CHANGELOG.md).
 
+## Unreleased
+
+- **Release script**: `ci/release.sh VERSION [--dry-run]` tags and pushes `vVERSION` only from a clean `main` that matches `origin/main` with green CI, whose `Cargo.toml` says that version and whose CHANGELOG has its notes, so a wrong tag is refused before it is public.
+
 ## 0.5.0 - Runs
 
 The first release built in this repository, and the first with Runs: functions, runs and the step protocol, with two reference executors. It is built on foundation 0.5.0 from crates.io. The app skips a 0.4.0 release ([#35](https://github.com/ironflowx/ironflow/issues/35)); every change since foundation's 0.3.0 is below. A data directory written by 0.3 is refused at start. The archives are checked by `ci/release-archive.sh`, and `ci/clean-machine-trial.sh` runs the released binary with each executor through an executor crash and an engine crash ([#47](https://github.com/ironflowx/ironflow/issues/47)).
