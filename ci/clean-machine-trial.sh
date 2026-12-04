@@ -24,7 +24,11 @@ for tool in bash jq python3 ps pgrep; do
 done
 # Only this trial's settings reach the binary and the executors.
 for name in "${!IRONFLOWX_@}"; do unset "$name"; done
-root=$(mktemp -d)
+# An exported SHELLOPTS would carry `set -m` into the supervisors, whose jobs would then leave
+# the group cleanup kills.
+export -n SHELLOPTS
+# A template, so that macOS's mktemp also honors TMPDIR.
+root=$(mktemp -d "${TMPDIR:-/tmp}/ironflow-trial.XXXXXXXX")
 # The bash executor runs `ironflowx` from PATH: this one, not another installed copy.
 mkdir "$root/bin"
 ln -s "$bin" "$root/bin/ironflowx"
@@ -104,8 +108,9 @@ executor() {
   py) cmd=(python3 "$repo/examples/executor.py" order@v1 "$functions/order.py") ;;
   esac
   # 10-second leases: a killed executor's run is claimed again 10 seconds on.
-  launch env IRONFLOWX_URL="$url" IRONFLOWX_KEY="$key" XTR_DIR="$dir" XTR_PAY="$pay" \
-    TMPDIR="$dir" "${cmd[@]}" 10 </dev/null >>"$dir/executor.log" 2>&1
+  # In the environment, not on the supervisor's command line, where ps would show the key.
+  IRONFLOWX_URL=$url IRONFLOWX_KEY=$key XTR_DIR=$dir XTR_PAY=$pay TMPDIR=$dir \
+    launch "${cmd[@]}" 10 </dev/null >>"$dir/executor.log" 2>&1
   executor_pid=$last
 }
 

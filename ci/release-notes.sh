@@ -13,12 +13,13 @@ version=${2:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}
   exit 2
 }
 # The first heading with a title, up to the next heading; the section fails without a body.
+status=0
 awk -v h="## $version " '
   on && /^## / { exit }
   on { print; if (/[^[:space:]]/) body = 1 }
   !on && index($0, h) == 1 && substr($0, length(h) + 1) ~ /[^[:space:]]/ { on = 1 }
   END { exit body ? 0 : 3 }' <"$changelog" || status=$?
-case ${status:-0} in
+case $status in
 0) ;;
 3)
   echo "release-notes: no section '## $version <title>' in $changelog" >&2
