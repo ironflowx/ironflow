@@ -18,8 +18,12 @@ use std::sync::Arc;
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
 use ironflowx_proto::{
-    CreateKeyRequest, EmitBatchRequest, EmitRequest, Event, EventPage, GetEventRequest,
-    ListEventsRequest, ListKeysRequest, OpError, RevokeKeyRequest, Whoami,
+    BeginStepRequest, ClaimRunRequest, CompleteRunRequest, CompleteStepRequest, CreateKeyRequest,
+    EmitBatchRequest, EmitRequest, Event, EventPage, ExplainRunRequest, FailRunRequest,
+    FailStepRequest, GetEventRequest, GetFunctionRequest, GetRunJournalRequest, GetRunRequest,
+    HeartbeatRequest, ListEventsRequest, ListFunctionsRequest, ListKeysRequest, ListRunsRequest,
+    OpError, PutFunctionRequest, RelabelRunRequest, ReleaseRunRequest, RevokeKeyRequest,
+    StartRunRequest, Whoami,
 };
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
@@ -149,7 +153,7 @@ fn every_field_that_is_not_optional_is_printed() {
 }
 
 /// Each generated command: the answer on stdout, the new key of `keys create` there alone (TEN-3),
-/// and the request no flag gives.
+/// and the request no flag gives, for the commands of functions, runs and executions too.
 #[test]
 fn each_command_prints_its_operations_answer() {
     let served = Served::answering(Ok(whoami()));
@@ -242,6 +246,109 @@ fn each_command_prints_its_operations_answer() {
         assert_eq!(stdout(&out), format!("{answer}\n"));
         assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
         assert_eq!(served.operations.take_requests(), [request]);
+        assert_eq!(served.operations.take(), [Some(KEY.to_owned())]);
+    }
+    // The commands of functions, runs and executions, given no flag: each sends its request type's
+    // default, built so that it holds as foundation adds fields (D132), and prints one JSON object.
+    // shortcut: ForkRunRequest has no Default at the pin and gains a field after it
+    // (foundation#329), so its fields at the pin are a prefix; use Default at the 0.5.0 pin.
+    const FORK: &str = r#"ForkRunRequest { run_id: "", from_step: 0, code: None"#;
+    let explained = common::explained().run_id.to_string();
+    let runs = [
+        (
+            &["functions", "put"][..],
+            format!("{:?}", PutFunctionRequest::default()),
+        ),
+        (
+            &["functions", "get"],
+            format!("{:?}", GetFunctionRequest::default()),
+        ),
+        (
+            &["functions", "list"],
+            format!("{:?}", ListFunctionsRequest::default()),
+        ),
+        (
+            &["runs", "start"],
+            format!("{:?}", StartRunRequest::default()),
+        ),
+        (&["runs", "get"], format!("{:?}", GetRunRequest::default())),
+        (
+            &["runs", "list"],
+            format!("{:?}", ListRunsRequest::default()),
+        ),
+        (&["runs", "fork"], FORK.to_owned()),
+        (
+            &["runs", "journal"],
+            format!("{:?}", GetRunJournalRequest::default()),
+        ),
+        (
+            &["runs", "relabel"],
+            format!("{:?}", RelabelRunRequest::default()),
+        ),
+        (
+            // The client refuses an explanation of another run than the one it asked of.
+            &["runs", "explain", "--run-id", &explained],
+            format!(
+                "{:?}",
+                ExplainRunRequest {
+                    run_id: explained.clone()
+                }
+            ),
+        ),
+        (
+            &["executions", "claim"],
+            format!("{:?}", ClaimRunRequest::default()),
+        ),
+        (
+            &["executions", "begin-step"],
+            format!("{:?}", BeginStepRequest::default()),
+        ),
+        (
+            &["executions", "complete-step"],
+            format!("{:?}", CompleteStepRequest::default()),
+        ),
+        (
+            &["executions", "fail-step"],
+            format!("{:?}", FailStepRequest::default()),
+        ),
+        (
+            &["executions", "complete"],
+            format!("{:?}", CompleteRunRequest::default()),
+        ),
+        (
+            &["executions", "fail"],
+            format!("{:?}", FailRunRequest::default()),
+        ),
+        (
+            // The client refuses an answer without one result per lease.
+            &["executions", "heartbeat", "--leases", "a", "--leases", "b"],
+            format!(
+                "{:?}",
+                HeartbeatRequest {
+                    leases: vec!["a".into(), "b".into()]
+                }
+            ),
+        ),
+        (
+            &["executions", "release"],
+            format!("{:?}", ReleaseRunRequest::default()),
+        ),
+    ];
+    for (args, request) in runs {
+        let mut command = command(args);
+        command.env("IRONFLOWX_URL", &served.url);
+        let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+        assert_eq!(
+            (out.status.code(), &*out.stderr),
+            (Some(0), &[][..]),
+            "{args:?}"
+        );
+        assert_eq!(stdout(&out).lines().count(), 1, "{args:?}");
+        let answer: Value = serde_json::from_str(stdout(&out)).unwrap();
+        assert!(answer.is_object(), "{args:?}: {answer}");
+        let sent = served.operations.take_requests();
+        let fork = request == FORK && sent.len() == 1 && sent[0].starts_with(FORK);
+        assert!(fork || sent == [request], "{args:?}: {sent:?}");
         assert_eq!(served.operations.take(), [Some(KEY.to_owned())]);
     }
 }

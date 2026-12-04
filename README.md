@@ -120,6 +120,7 @@ ironflowx-codegen = { path = "../foundation/crates/ironflowx-codegen" }
 ironflowx-core = { path = "../foundation/crates/ironflowx-core" }
 ironflowx-doors = { path = "../foundation/crates/ironflowx-doors" }
 ironflowx-events = { path = "../foundation/crates/ironflowx-events" }
+ironflowx-execution = { path = "../foundation/crates/ironflowx-execution" }
 ironflowx-operations = { path = "../foundation/crates/ironflowx-operations" }
 ironflowx-proto = { path = "../foundation/crates/ironflowx-proto" }
 ironflowx-store = { path = "../foundation/crates/ironflowx-store" }

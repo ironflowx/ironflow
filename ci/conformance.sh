@@ -3,7 +3,7 @@
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
 # checkout at <path>, in place of the commit Cargo.toml pins, through a [patch] in a temporary
 # .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored test helpers
-# (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so they build
+# and run steps (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so they build
 # against <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the vendored
 # files are restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail

@@ -1,16 +1,22 @@
-//! The behavior scenarios in `docs/behaviors/`, and foundation's `events.feature` and
-//! `tenancy.feature`, vendored, each file on its own World: the `ironflowx` binary on a temporary
-//! directory (D20). Steps call `Operations` or the CLI, never a URL, but for the binary's `/health`
+//! The behavior scenarios in `docs/behaviors/`, and foundation's feature files, vendored, each file
+//! on its own World: the `ironflowx` binary on a temporary directory (D20). Steps call `Operations` or the CLI, never a URL, but for the binary's `/health`
 //! and `/ready`.
 
 #[path = "behaviors/adapter.rs"]
 mod adapter;
+// Foundation's steps for its run files, vendored with them, and the helper they call.
+#[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/support/claim.rs"]
+mod claim;
 #[path = "behaviors/cli.rs"]
 mod cli;
 #[path = "behaviors/executors.rs"]
 mod executors;
+#[path = "../../../vendor/foundation/crates/ironflowx-behaviors/tests/behaviors/fork_world.rs"]
+mod fork_world;
 #[path = "behaviors/output.rs"]
 mod output;
+#[path = "../../../vendor/foundation/crates/ironflowx-behaviors/tests/behaviors/runs.rs"]
+mod runs;
 #[path = "behaviors/serve.rs"]
 mod serve;
 #[path = "behaviors/tenancy.rs"]
@@ -954,8 +960,56 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("executors.feature", 10),
     ("serve.feature", 26),
     ("tenancy.feature", 40),
+    ("functions.feature", 19),
+    ("execution.feature", 51),
+    ("journal.feature", 19),
+    ("fork.feature", 21),
+    ("relabel.feature", 14),
+    ("explain.feature", 24),
 ];
 
+/// Foundation's count of cases on the engine and through its door.
+type Counts = (usize, usize);
+
+/// Foundation's run files: foundation's count of the cases that pass through its door, an outline
+/// once per example, and of the `@pending` ones, which must not pass, and how many of the first
+/// need the scenario's clock (`adapter::CLOCK`), so do not run here. Pending, for foundation after
+/// the pin: in `journal.feature` reading by position (foundation#325), in `fork.feature` fork keys
+/// (foundation#329), in `explain.feature` a failed run's reason and fork (foundation#331).
+const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
+    (
+        "functions.feature",
+        runs::FUNCTION_RUNS,
+        runs::FUNCTION_PENDING,
+        1,
+    ),
+    (
+        "execution.feature",
+        runs::EXECUTION_RUNS,
+        runs::EXECUTION_PENDING,
+        13,
+    ),
+    (
+        "journal.feature",
+        runs::JOURNAL_RUNS,
+        runs::JOURNAL_PENDING,
+        4,
+    ),
+    // Foundation's runner writes the fork counts in place.
+    ("fork.feature", (19, 19), (4, 4), 4),
+    (
+        "relabel.feature",
+        runs::RELABEL_RUNS,
+        runs::RELABEL_PENDING,
+        5,
+    ),
+    (
+        "explain.feature",
+        runs::EXPLAIN_RUNS,
+        runs::EXPLAIN_PENDING,
+        6,
+    ),
+];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
 
 /// Foundation's feature files at the pinned commit, vendored: `ci/vendored.sh` checks the copies.
@@ -990,7 +1044,7 @@ async fn events(remote: bool) -> (bool, usize) {
         .after(move |_, _, _, _, world| {
             Box::pin(async move {
                 if let Some(ops) = world.and_then(|w| w.ops.take()) {
-                    assert_eq!(matches!(ops, Adapter::Binary(..)), remote, "the adapter");
+                    assert_eq!(matches!(ops, Adapter::Door(..)), remote, "the adapter");
                     ops.close().await;
                 }
             })
@@ -1014,8 +1068,9 @@ async fn main() {
     output::fixtures();
     discover();
     serve::build();
-    // Foundation runs these two files on the engine; this repository, against the binary. The
-    // steps keep foundation's engine branch, so the runner stays a copy of foundation's.
+    // Foundation runs its files on the engine and through its door; this repository, against the
+    // binary. The steps keep foundation's engine branch, so the runner stays a copy of
+    // foundation's; those of the run files are foundation's own, vendored.
     let mut runs = vec![
         (
             "events.feature".to_owned(),
@@ -1032,6 +1087,22 @@ async fn main() {
     runs.push(("serve.feature".to_owned(), serve, serve::RUNS));
     let cli = cli::run(Unescaped).await;
     runs.push(("cli.feature".to_owned(), cli, cli::RUNS));
+    let left_out: usize = RUN_FILES.iter().map(|(.., clock)| clock).sum();
+    assert_eq!(
+        left_out,
+        adapter::CLOCK.len(),
+        "each CLOCK entry is one case"
+    );
+    for &(file, (_, door), (_, pending), clock) in RUN_FILES {
+        let path = String::leak(format!("{FOUNDATION}/{file}"));
+        let (failed, passed, not_built) = if file == "fork.feature" {
+            runs::run::<fork_world::ForkWorld>(path, true).await
+        } else {
+            runs::run::<runs::Runs>(path, true).await
+        };
+        assert_eq!(not_built, pending, "{file}: cases pending");
+        runs.push((file.to_owned(), (failed, passed), door - clock));
+    }
     for language in [executors::Language::Bash, executors::Language::Python] {
         let ran = executors::run(Unescaped, language).await;
         runs.push((

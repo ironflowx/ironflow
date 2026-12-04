@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: ci/vendored.sh
 # vendor/foundation/ holds foundation's files that this repository runs but Cargo does not hand it:
-# events.feature and tenancy.feature, and the test helpers the binary's tests include. Each must
+# its feature files, the steps of its run files, and the test helpers the tests include. Each must
 # match, byte for byte, the file at the same path in foundation at the commit Cargo.lock pins.
 set -euo pipefail
 cd "$(dirname "$0")/.."

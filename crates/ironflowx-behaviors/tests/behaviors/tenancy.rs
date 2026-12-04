@@ -1474,7 +1474,7 @@ pub async fn run(parser: super::Unescaped, remote: bool) -> (bool, usize) {
             Box::pin(async move {
                 if let Some(w) = world {
                     if let Some(engine) = w.engine.take() {
-                        assert_eq!(matches!(engine, Adapter::Binary(..)), remote, "the adapter");
+                        assert_eq!(matches!(engine, Adapter::Door(..)), remote, "the adapter");
                         engine.close().await;
                     }
                     if let Some((engine, _dir)) = w.other.take() {
