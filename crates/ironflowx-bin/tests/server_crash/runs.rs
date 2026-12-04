@@ -5,7 +5,7 @@
 // default (D132); on the pinned commit some requests have no other field.
 #![allow(clippy::needless_update)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -94,14 +94,16 @@ impl Data {
     }
 }
 
-/// Reference executors, killed when dropped.
-struct Executors(Vec<Child>);
+/// Reference executors, killed when dropped; their logs go to stderr if the test is failing.
+struct Executors(Vec<Child>, Vec<PathBuf>);
 
 impl Executors {
     fn start(data: &Data, url: &str, key: &Secret, round: usize) -> Self {
-        let spawn = |n| {
-            let log = fs::File::create(data.dir.path().join(format!("executor-{round}-{n}.log")))
-                .unwrap();
+        let logs: Vec<_> = (0..2)
+            .map(|n| data.dir.path().join(format!("executor-{round}-{n}.log")))
+            .collect();
+        let spawn = |log: &PathBuf| {
+            let log = fs::File::create(log).unwrap();
             Command::new("python3")
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -119,7 +121,7 @@ impl Executors {
                 .spawn()
                 .expect("spawn python3 with the reference executor")
         };
-        Self((0..2).map(spawn).collect())
+        Self(logs.iter().map(spawn).collect(), logs)
     }
 }
 
@@ -128,6 +130,12 @@ impl Drop for Executors {
         for child in &mut self.0 {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if std::thread::panicking() {
+            for log in &self.1 {
+                let text = fs::read_to_string(log).unwrap_or_default();
+                eprintln!("{}:\n{text}", log.display());
+            }
         }
     }
 }
@@ -210,8 +218,9 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
         ),
         "{run}: the journal begins with the run's creation"
     );
-    // The step last begun, and by which execution; the execution that holds the run.
-    let (mut recorded, mut begun, mut holder) = (0, (0, 0), 0);
+    // The step last begun, and by which execution; the last execution, and whether it holds the
+    // run.
+    let (mut recorded, mut begun, mut last, mut holds) = (0, (0, 0), 0, false);
     let mut ended = false;
     for kind in kinds {
         // A fork of an ended run is the one entry it gains after its end (RUN-2 extended).
@@ -227,7 +236,22 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
                 assert!(*position == recorded + 1 && begun.0 == 0, "{run}: {kind:?}");
                 recorded = *position;
             }
-            JournalKind::Claimed { execution, .. } => holder = *execution,
+            JournalKind::Claimed { execution, .. } => {
+                assert_eq!(
+                    *execution,
+                    last + 1,
+                    "{run}: claims number executions from 1"
+                );
+                (last, holds) = (*execution, true);
+            }
+            JournalKind::Released { execution, .. }
+            | JournalKind::Relabelled {
+                execution: Some(execution),
+                ..
+            } => {
+                assert!(holds && *execution == last, "{run}: {kind:?}");
+                holds = false;
+            }
             // Only a later execution begins an open step again.
             JournalKind::StepBegan {
                 position,
@@ -236,11 +260,12 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
             } => {
                 assert!(
                     *position == recorded + 1
-                        && *execution == holder
-                        && begun != (*position, holder),
+                        && holds
+                        && *execution == last
+                        && begun != (*position, last),
                     "{run}: {kind:?}"
                 );
-                begun = (*position, holder);
+                begun = (*position, last);
             }
             JournalKind::StepCompleted {
                 position,
@@ -345,16 +370,24 @@ fn replays(journal: &[JournalEntry], run: &Run) {
     let mut status = RunStatus::Queued;
     let (mut execution, mut steps, mut open) = (0, 0, None);
     let (mut output, mut forked_from, mut created_at, mut ended_at) = (None, None, None, None);
+    let mut input = None;
     for entry in journal {
         match &entry.kind {
-            JournalKind::Created { code: c, .. } => {
+            JournalKind::Created {
+                code: c, input: i, ..
+            } => {
                 code = Some(c.clone());
+                input = i.clone();
                 created_at = Some(entry.at);
             }
             JournalKind::ForkFrom {
-                code: c, source, ..
+                code: c,
+                source,
+                input: i,
+                ..
             } => {
                 code = Some(c.clone());
+                input = i.clone();
                 forked_from = Some(*source);
                 created_at = Some(entry.at);
             }
@@ -391,6 +424,7 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             execution,
             steps,
             open.as_deref(),
+            input.as_ref(),
             output.as_ref(),
             forked_from,
             created_at,
@@ -402,6 +436,7 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             run.execution,
             run.steps,
             run.step.as_deref(),
+            run.input.as_ref(),
             run.output.as_ref(),
             run.forked_from,
             Some(run.created_at),
@@ -443,20 +478,31 @@ fn finished(journal: &[JournalEntry], run: &Run, tag: &str) {
     replays(journal, run);
 }
 
-/// The work the function's steps did, by run tag and position.
-fn work(path: &Path) -> BTreeMap<(String, u32), usize> {
+/// A run's tag and a step's position.
+type StepKey = (String, u32);
+
+/// The work the function's steps did, by run tag and position, and the steps whose outcome the
+/// engine told the code.
+fn work(path: &Path) -> (BTreeMap<StepKey, usize>, BTreeSet<StepKey>) {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => panic!("cannot read the work file: {e}"),
     };
-    let mut counts = BTreeMap::new();
+    let (mut counts, mut told) = (BTreeMap::new(), BTreeSet::new());
     for line in text.lines() {
-        let (tag, position) = line.split_once(' ').expect("a work line");
+        let (tag, rest) = line.split_once(' ').expect("a work line");
+        let (position, marker) = rest
+            .split_once(' ')
+            .map_or((rest, None), |(p, m)| (p, Some(m)));
         let key = (tag.to_owned(), position.parse().expect("a step position"));
-        *counts.entry(key).or_default() += 1;
+        match marker {
+            None => *counts.entry(key).or_default() += 1,
+            Some("told") => _ = told.insert(key),
+            Some(other) => panic!("a work line's marker: {other}"),
+        }
     }
-    counts
+    (counts, told)
 }
 
 async fn all_completed(client: &Client, auth: &Call) {
@@ -533,6 +579,7 @@ async fn executor_random_kill() {
     };
     host.kill().check_secrets([&data.seed, &execute]);
     drop(executors);
+    let (_, told) = work(&data.work());
     if rebuild {
         data.drop_read_store();
     }
@@ -551,11 +598,19 @@ async fn executor_random_kill() {
     for (tag, &run) in &started {
         replays(&reopened[tag], &get_run(&observer, auth, run).await);
     }
-    let before = work(&data.work());
+    // An outcome the engine told an executor before the kill is still recorded.
+    for (tag, position) in &told {
+        assert!(
+            reopened[tag].iter().any(|entry| matches!(entry.kind,
+                JournalKind::StepCompleted { position: p, .. } if p == *position)),
+            "{tag}: step {position}'s acknowledged outcome survives the kill"
+        );
+    }
+    let (before, _) = work(&data.work());
     let executors = Executors::start(&data, &host.url(), &execute, 1);
     all_completed(&observer, auth).await;
     drop(executors);
-    let after = work(&data.work());
+    let (after, _) = work(&data.work());
 
     for (tag, &run) in &started {
         let journal = journal(&observer, auth, run).await;
