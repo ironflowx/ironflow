@@ -49,8 +49,24 @@ finish() {
   fi
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+signals
+
+# Starts its command in the background, in a group of its own, as `last`; a signal that arrives
+# before the group is in `groups` is acted on after, so that cleanup reaches it.
+launch() {
+  local pending=
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
+  "$@" &
+  last=$!
+  groups+=("$last")
+  signals
+  [ -z "$pending" ] || exit "$pending"
+}
 
 # Calls its command every 0.1 s until it succeeds, for $2 seconds; a call already under way when
 # they pass ends within the CLI's 30-second deadline.
@@ -67,9 +83,8 @@ until_ok() {
 }
 
 serve() {
-  "$bin" serve --listen "$1" --data-dir "$dir/data" 2>>"$dir/serve.log" &
-  serve_pid=$!
-  groups+=("$serve_pid")
+  launch "$bin" serve --listen "$1" --data-dir "$dir/data" 2>>"$dir/serve.log"
+  serve_pid=$last
 }
 
 listening() {
@@ -87,10 +102,9 @@ executor() {
   py) cmd=(python3 "$repo/examples/executor.py" order@v1 "$functions/order.py") ;;
   esac
   # 10-second leases: a killed executor's run is claimed again 10 seconds on.
-  IRONFLOWX_URL=$url IRONFLOWX_KEY=$key XTR_DIR=$dir XTR_PAY=$pay TMPDIR=$dir \
-    "${cmd[@]}" 10 </dev/null >>"$dir/executor.log" 2>&1 &
-  executor_pid=$!
-  groups+=("$executor_pid")
+  launch env IRONFLOWX_URL="$url" IRONFLOWX_KEY="$key" XTR_DIR="$dir" XTR_PAY="$pay" \
+    TMPDIR="$dir" "${cmd[@]}" 10 </dev/null >>"$dir/executor.log" 2>&1
+  executor_pid=$last
 }
 
 written() { grep -qx pay "$dir/lines"; }
@@ -120,9 +134,11 @@ trial() {
   case $2 in
   executor)
     until_ok "step 2" 30 written
-    # The executor alone: its group, with the step it started, stays for cleanup.
-    kill -KILL "$executor_pid"
+    # The executor's whole group, the step it was running too, as a crash of its machine would;
+    # once reaped, the group is out of `groups`, whose IDs cleanup kills.
+    kill -KILL -- "-$executor_pid"
     wait "$executor_pid" 2>/dev/null || true
+    groups=("$serve_pid")
     touch "$dir/go"
     executor
     ;;

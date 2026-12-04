@@ -28,7 +28,7 @@ The archive matrix builds on native Linux x86-64 and AArch64 runners with `musl-
 
 ### The clean-machine trial
 
-After a release is published, the maintainer runs `ci/clean-machine-trial.sh` on a fresh machine with nothing but the released binary, `bash`, `jq` and `python3` (and `ps`, `pgrep`, `tar` and `shasum` or `sha256sum`, which come with the system). It checks what [#35](https://github.com/ironflowx/ironflow/issues/35) promises for the release: with each reference executor, a three-step function runs to its end; then, in separate trials, the executor and then the engine are killed with SIGKILL during step 2. Each run must complete with the function's output, and no step with a recorded outcome may run again: after the executor's kill only step 2, which had none, runs twice. It uses a fresh data directory for each trial on a loopback port the engine picks, and keeps the logs only when a trial fails.
+After a release is published, the maintainer runs `ci/clean-machine-trial.sh` on a fresh machine with nothing but the released binary, `bash`, `jq` and `python3` (and `ps`, `pgrep`, `tar` and `shasum` or `sha256sum`, which come with the system). It checks what [#35](https://github.com/ironflowx/ironflow/issues/35) promises for the release: with each reference executor, a three-step function runs to its end; then, in separate trials, the executor (its process group, with the step it was running) and then the engine are killed with SIGKILL during step 2. Each run must complete with the function's output, and no step with a recorded outcome may run again: after the executor's kill only step 2, which had none, runs twice. It uses a fresh data directory for each trial on a loopback port the engine picks, and keeps the logs only when a trial fails.
 
 ```sh
 # The archive for the platform and the tag's source, from the release page; sha256sum -c also works.
@@ -38,7 +38,7 @@ tar -xzf ironflow-0.5.0.tar.gz
 ironflow-0.5.0/ci/clean-machine-trial.sh ./ironflowx
 ```
 
-It ends with `trial: passed`, after one line for each of the six trials. A failure names the trial, the run's status and output, and the steps in the order their work ran. CI runs it against the debug binary in the `test` job.
+It ends with `trial: passed`, after one line for each of the six trials. A failure names the trial and what went wrong: a wait that ran out (`no ready engine`, `no end of run <id>`), a run that did not complete with the function's output, or the steps' work in the order it ran against the order expected. The script then prints the directory it kept, with each trial's `serve.log`, `executor.log` and `lines`. CI runs it against the debug binary in the `test` job.
 
 ## Tools
 

@@ -127,7 +127,7 @@ jobs:
       - name: release-notes rejects a CHANGELOG without the version's section
         run: |
           ci/must-reject.sh "release-notes: no section" -- \
-            ci/release-notes.sh ci/fixtures/release-notes/CHANGELOG.md
+            ci/release-notes.sh ci/fixtures/release-notes/CHANGELOG.md 0.5.0
 
   # Outside contributions are refused: a PR must come from a branch of this repository, which only
   # those with write access, and Dependabot, can push. author_association is not used: the event
