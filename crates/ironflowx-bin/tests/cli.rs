@@ -388,6 +388,7 @@ fn each_command_prints_its_operations_answer() {
             (Some(0), &[][..]),
             "{args:?}"
         );
+        assert!(stdout(&out).ends_with('\n'), "{args:?}");
         assert_eq!(stdout(&out).lines().count(), 1, "{args:?}");
         let printed: Value = serde_json::from_str(stdout(&out)).unwrap();
         let answer: Value = serde_json::from_str(answer).unwrap();

@@ -71,9 +71,11 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("XPL-002", ""),
     ("XPL-004", ""),
     ("XPL-006", ""),
+    ("XPL-010", ""),
     // Not measured: it asserts a retry delay of about a second still holds, which a pause on the
     // machine's clock can outlast, as XPL-004 does.
     ("XPL-017", ""),
+    ("XPL-013", "the run of XPL-010"),
     ("XPL-013", "the run of XPL-018"),
     ("XPL-018", ""),
     ("XPL-021", "to be retried, and the run was relabelled"),

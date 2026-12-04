@@ -965,7 +965,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("journal.feature", 19),
     ("fork.feature", 21),
     ("relabel.feature", 14),
-    ("explain.feature", 24),
+    ("explain.feature", 25),
 ];
 
 /// Foundation's count of cases on the engine and through its door.
@@ -973,9 +973,8 @@ type Counts = (usize, usize);
 
 /// Foundation's run files: foundation's count of the cases that pass through its door, an outline
 /// once per example, and of the `@pending` ones, which must not pass, and how many of the first
-/// need the scenario's clock (`adapter::CLOCK`), so do not run here. Pending, for foundation after
-/// the pin: in `journal.feature` reading by position (foundation#325), in `fork.feature` fork keys
-/// (foundation#329), in `explain.feature` a failed run's reason and fork (foundation#331).
+/// need the scenario's clock (`adapter::CLOCK`), so do not run here. At foundation 0.5.0 none is
+/// pending.
 const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
     (
         "functions.feature",
@@ -996,7 +995,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         4,
     ),
     // Foundation's runner writes the fork counts in place.
-    ("fork.feature", (19, 19), (4, 4), 4),
+    ("fork.feature", (23, 23), (0, 0), 4),
     (
         "relabel.feature",
         runs::RELABEL_RUNS,
@@ -1007,7 +1006,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         "explain.feature",
         runs::EXPLAIN_RUNS,
         runs::EXPLAIN_PENDING,
-        7,
+        9,
     ),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
