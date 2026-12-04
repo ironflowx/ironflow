@@ -5,11 +5,14 @@
 mod leak;
 #[path = "server_crash/process.rs"]
 mod process;
+#[path = "server_crash/runs.rs"]
+mod runs;
 #[path = "server_crash/workload.rs"]
 mod workload;
 
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
 use ironflowx_core::{ErrorKind, FaultPoint, KeyId, KeyOrigin, Scope, Secret};
 use ironflowx_operations::key_id;
@@ -296,4 +299,22 @@ fn assert_file_key(key: &Secret, expected: &Told) {
         key.expose() == expected.key.expose(),
         "admin.key holds the exact key"
     );
+}
+
+/// `SERVER_CRASH_SEED`, or the clock, and its SplitMix64 mix, which also disperses adjacent seeds
+/// and accepts zero.
+fn seeded() -> (u64, u64) {
+    let seed = std::env::var("SERVER_CRASH_SEED").ok().map_or_else(
+        || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        },
+        |seed| seed.parse().expect("numeric SERVER_CRASH_SEED"),
+    );
+    let mixed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (seed, mixed ^ (mixed >> 31))
 }
