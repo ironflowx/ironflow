@@ -24,13 +24,24 @@ for tool in bash jq python3 ps pgrep; do
 done
 # Only this trial's settings reach the binary and the executors.
 for name in "${!IRONFLOWX_@}"; do unset "$name"; done
-export PATH="$bin_dir:$PATH"
 root=$(mktemp -d)
-pids=()
+# The bash executor runs `ironflowx` from PATH: this one, not another installed copy.
+mkdir "$root/bin"
+ln -s "$bin" "$root/bin/ironflowx"
+export PATH="$root/bin:$PATH"
+# Job control: each background job leads a process group of its own, so that cleanup reaches what
+# a killed executor left behind, as the behaviors harness does.
+set -m
+groups=()
+stop_all() {
+  local group
+  for group in ${groups[@]+"${groups[@]}"}; do kill -KILL -- "-$group" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  groups=()
+}
 finish() {
   local status=$?
-  for pid in ${pids[@]+"${pids[@]}"}; do kill -KILL "$pid" 2>/dev/null || true; done
-  wait 2>/dev/null || true
+  stop_all
   if [ "$status" -eq 0 ]; then
     rm -rf "$root"
   else
@@ -38,14 +49,16 @@ finish() {
   fi
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Calls its command every 0.1 s until it succeeds, for at most $2 seconds.
+# Calls its command every 0.1 s until it succeeds, for $2 seconds; a call already under way when
+# they pass ends within the CLI's 30-second deadline.
 until_ok() {
-  local what=$1 tenths=$(($2 * 10))
+  local what=$1 end=$((SECONDS + $2))
   shift 2
   while ! "$@" >/dev/null 2>&1; do
-    tenths=$((tenths - 1))
-    if [ "$tenths" -le 0 ]; then
+    if [ "$SECONDS" -ge "$end" ]; then
       echo "trial: $label: no $what"
       return 1
     fi
@@ -54,9 +67,9 @@ until_ok() {
 }
 
 serve() {
-  ironflowx serve --listen "$1" --data-dir "$dir/data" 2>>"$dir/serve.log" &
+  "$bin" serve --listen "$1" --data-dir "$dir/data" 2>>"$dir/serve.log" &
   serve_pid=$!
-  pids+=("$serve_pid")
+  groups+=("$serve_pid")
 }
 
 listening() {
@@ -65,7 +78,7 @@ listening() {
   [ -n "$url" ]
 }
 
-ready() { ironflowx whoami --url "$url" --key-file "$dir/data/admin.key"; }
+ready() { "$bin" whoami --url "$url" --key-file "$dir/data/admin.key"; }
 
 executor() {
   local cmd
@@ -77,13 +90,13 @@ executor() {
   IRONFLOWX_URL=$url IRONFLOWX_KEY=$key XTR_DIR=$dir XTR_PAY=$pay TMPDIR=$dir \
     "${cmd[@]}" 10 </dev/null >>"$dir/executor.log" 2>&1 &
   executor_pid=$!
-  pids+=("$executor_pid")
+  groups+=("$executor_pid")
 }
 
 written() { grep -qx pay "$dir/lines"; }
 
 ended() {
-  answer=$(ironflowx runs get --url "$url" --key-file "$dir/data/admin.key" --run-id "$run")
+  answer=$("$bin" runs get --url "$url" --key-file "$dir/data/admin.key" --run-id "$run")
   status=$(jq -r .status <<<"$answer")
   [ "$status" = completed ] || [ "$status" = failed ]
 }
@@ -100,13 +113,14 @@ trial() {
   until_ok "listening line" 20 listening
   until_ok "ready engine" 20 ready
   admin=(--url "$url" --key-file "$dir/data/admin.key")
-  ironflowx functions put "${admin[@]}" --name order --code v1 >/dev/null
-  key=$(ironflowx keys create "${admin[@]}" --scopes execute | jq -r .key)
-  run=$(ironflowx runs start "${admin[@]}" --function order --input '{"id": 7}' | jq -r .run_id)
+  "$bin" functions put "${admin[@]}" --name order --code v1 >/dev/null
+  key=$("$bin" keys create "${admin[@]}" --scopes execute | jq -r .key)
+  run=$("$bin" runs start "${admin[@]}" --function order --input '{"id": 7}' | jq -r .run_id)
   executor
   case $2 in
   executor)
     until_ok "step 2" 30 written
+    # The executor alone: its group, with the step it started, stays for cleanup.
     kill -KILL "$executor_pid"
     wait "$executor_pid" 2>/dev/null || true
     touch "$dir/go"
@@ -116,24 +130,27 @@ trial() {
     until_ok "step 2" 30 written
     kill -KILL "$serve_pid"
     wait "$serve_pid" 2>/dev/null || true
+    groups=("$executor_pid")
     serve "${url#http://}"
     until_ok "ready engine after the kill" 20 ready
     touch "$dir/go"
     ;;
   esac
   until_ok "end of run $run" 90 ended
-  local lines output done='{"id":7,"done":true}' want="reserve pay notify"
+  local lines output want="reserve pay notify"
   [ "$2" != executor ] || want="reserve pay pay notify"
   lines=$(paste -sd' ' "$dir/lines")
   output=$(jq -c .output <<<"$answer")
-  if [ "$status" != completed ] || [ "$lines" != "$want" ] || [ "$output" != "$done" ]; then
-    echo "trial: $label: run $run $status with $output, steps '$lines';" \
-      "want completed with $done, '$want'"
+  if [ "$status" != completed ] || ! jq -e '.output == {"id": 7, "done": true}' \
+    <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run $status with $output, not completed with {\"id\":7,\"done\":true}"
     return 1
   fi
-  for pid in ${pids[@]+"${pids[@]}"}; do kill -KILL "$pid" 2>/dev/null || true; done
-  wait 2>/dev/null || true
-  pids=()
+  if [ "$lines" != "$want" ]; then
+    echo "trial: $label: steps' work ran as '$lines', not '$want'"
+    return 1
+  fi
+  stop_all
   echo "trial: $label: run $run completed with $output, steps '$lines'"
 }
 

@@ -7,10 +7,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 changelog=${1:-CHANGELOG.md}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-notes=$(awk -v v="## $version " 'index($0, v) == 1 { on = 1; next } /^## / { on = 0 } on' \
-  "$changelog")
-if [ -z "${notes//[[:space:]]/}" ]; then
+# The first heading with a title, up to the next heading; the section fails without a body.
+awk -v h="## $version " '
+  on && /^## / { exit }
+  on { print; if (/[^[:space:]]/) body = 1 }
+  !on && index($0, h) == 1 && substr($0, length(h) + 1) ~ /[^[:space:]]/ { on = 1 }
+  END { exit !body }' "$changelog" || {
   echo "release-notes: no section '## $version <title>' in $changelog" >&2
   exit 1
-fi
-printf '%s\n' "$notes"
+}

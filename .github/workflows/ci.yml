@@ -65,7 +65,7 @@ jobs:
       - run: ci/clean-machine-trial.sh target/debug/ironflowx
       - name: clean-machine-trial rejects a replay that repeats a step's work
         run: |
-          ci/must-reject.sh "trial: sh, executor killed: run" -- \
+          ci/must-reject.sh "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" -- \
             ci/clean-machine-trial.sh target/debug/ironflowx ci/fixtures/clean-machine-trial
       # Feature unification can switch arbitrary_precision on in any build; numbers then reach the
       # CLI's `--json` visitor as text, and a Value takes an object for a number.

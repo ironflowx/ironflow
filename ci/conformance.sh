@@ -78,5 +78,7 @@ rm -rf "$https_work"
 mkdir -p "$https_work"
 python3 ci/release-https.py "$CARGO_TARGET_DIR/debug/ironflowx" "$https_work"
 ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx"
+ci/must-reject.sh "trial: sh, executor killed: steps' work ran as 'reserve pay reserve pay notify'" \
+  -- ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx" ci/fixtures/clean-machine-trial
 cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 echo "conformance: the suite passes against $foundation"

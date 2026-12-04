@@ -6,7 +6,13 @@
 
 ## 0.5.0
 
-- Its heading has no title after the version, so it is not the section.
+- No title after the version, so this is not the section.
+
+## 0.5.0   
+
+- A blank title, so this is not the section either.
+
+## 0.5.0 - Empty
 
 ## 0.4.0 - Earlier
 
