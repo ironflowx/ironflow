@@ -340,8 +340,8 @@ fn each_command_prints_its_operations_answer() {
         (
             &["executions", "complete-step"],
             format!("{:?}", CompleteStepRequest::default()),
-            "/completed/output/a",
-            r#"-0"#,
+            "/completed/output/z",
+            r#""\u007f\u2028😀\ud83d\ude00\/""#,
         ),
         (
             &["executions", "fail-step"],
