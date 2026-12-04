@@ -1226,7 +1226,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-authz"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9146ac13de92918e40a08d130a6f6628aa61f3bb28e98948ab6424f1cc7e59f"
 dependencies = [
  "base64 0.23.1",
  "ironflowx-core",
@@ -1288,7 +1289,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-cell"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5dfa91f5c6368c1b117948981b54121dd463fcdc7b6ac8f59293d98d46342228"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-core",
@@ -1316,7 +1318,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-codegen"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8725d21ddc2e703f26690fb60dc7a6509299da2036772479d0b1a6fdeba8dbbb"
 dependencies = [
  "jsonschema",
  "prost-reflect",
@@ -1326,7 +1329,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-core"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc3c7f882f8300d6089d26d1d187cab7cd4e38c231f876d2552cafaf50cdf139"
 dependencies = [
  "uuid",
  "zeroize",
@@ -1335,7 +1339,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-doors"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ab81f1569525c1b6b84d5fa5fb5d7b36934113e005756e6363377c5fb71ad4a"
 dependencies = [
  "axum",
  "connectrpc",
@@ -1348,7 +1353,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-events"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7eeed9b8c34ef445ee55833b904d411d5b4b6a24186d2153d794fc1977681e8"
 dependencies = [
  "ironflowx-core",
  "serde_core",
@@ -1358,7 +1364,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-execution"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "526513253377af168f38c7567f689aeef05de2e0c24f1303f8167141270641d2"
 dependencies = [
  "ironflowx-core",
  "ironflowx-events",
@@ -1367,7 +1374,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-operations"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5deb6292301d0c2df21b1dd7847e3c1ae4fc2c86ad68c513e4a0645679a96ad7"
 dependencies = [
  "getrandom 0.4.3",
  "ironflowx-authz",
@@ -1384,7 +1392,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-proto"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9061532835419326c094918b693a07a902bb625d1da59c31bdb9e29d9c7996a1"
 dependencies = [
  "base64 0.22.1",
  "buffa",
@@ -1404,7 +1413,8 @@ dependencies = [
 [[package]]
 name = "ironflowx-store"
 version = "0.5.0"
-source = "git+https://github.com/ironflowx/foundation?rev=d64502a80aeab3e11c9420e3e9fa46400ae004cb#d64502a80aeab3e11c9420e3e9fa46400ae004cb"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17f2d08401b51644a51bc673a65802ea2ee9e496d33fbe22058393b97ad8a7d1"
 dependencies = [
  "ironflowx-authz",
  "ironflowx-core",

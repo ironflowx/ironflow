@@ -3,14 +3,14 @@
 resolver = "3"
 members = ["direct", "renamed", "optional", "target-only", "at-build", "through", "facade", "generator", "allowed"]
 
-# Foundation at the commit the root Cargo.toml pins.
+# Foundation at the version the root Cargo.toml pins.
 [workspace.dependencies]
-ironflowx = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-authz = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-cell = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-codegen = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-core = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-events = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-operations = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-proto = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
-ironflowx-store = { git = "https://github.com/ironflowx/foundation", rev = "432970045beff6f19a6985a1ae07ee0cc1a0941c" }
+ironflowx = "0.5.0"
+ironflowx-authz = "0.5.0"
+ironflowx-cell = "0.5.0"
+ironflowx-codegen = "0.5.0"
+ironflowx-core = "0.5.0"
+ironflowx-events = "0.5.0"
+ironflowx-operations = "0.5.0"
+ironflowx-proto = "0.5.0"
+ironflowx-store = "0.5.0"

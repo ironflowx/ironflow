@@ -2,15 +2,23 @@
 # Usage: ci/vendored.sh
 # vendor/foundation/ holds foundation's files that this repository runs but Cargo does not hand it:
 # its feature files, the steps of its run files, and the test helpers the tests include. Each must
-# match, byte for byte, the file at the same path in foundation at the commit Cargo.lock pins.
+# match, byte for byte, the file at the same path in foundation at the tag of the version
+# Cargo.lock pins, `v<version>`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pin='^source = "git+https://github.com/ironflowx/foundation?rev=[0-9a-f]*#\([0-9a-f]*\)"$'
-rev=$(sed -n "s|$pin|\1|p" Cargo.lock | sort -u)
-if [ -z "$rev" ] || [ "$(wc -l <<<"$rev")" -ne 1 ]; then
-  echo "vendored: Cargo.lock pins foundation at '${rev//$'\n'/ }', not at one commit"
+# The version of each foundation crate Cargo.lock takes from crates.io; this workspace's own have
+# no source.
+versions=$(awk '
+  /^\[\[package\]\]/ { name = ""; version = "" }
+  /^name = "ironflowx/ { name = $3 }
+  /^version = / { version = $3 }
+  /^source = "registry\+/ && name != "" { gsub(/"/, "", version); print version }
+' Cargo.lock | sort -u)
+if [ -z "$versions" ] || [ "$(wc -l <<<"$versions")" -ne 1 ]; then
+  echo "vendored: Cargo.lock pins foundation at '${versions//$'\n'/ }', not at one version"
   exit 1
 fi
+rev=v$versions
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 status=0

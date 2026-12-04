@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Usage: ci/conformance.sh <path-to-foundation>
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
-# checkout at <path>, in place of the commit Cargo.toml pins, through a [patch] in a temporary
-# .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored test helpers
-# and run steps (the *.rs files under vendor/foundation/) are overwritten with <path>'s copies, so
-# they build against <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the
-# vendored files are restored on exit. The build goes to target/conformance, unless
-# CARGO_TARGET_DIR is set.
+# checkout at <path>, in place of the crates.io version Cargo.toml pins, through a [patch.crates-io]
+# in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored
+# test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten with
+# <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
+# pin. Cargo.lock and the vendored files are restored on exit. The build goes to
+# target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
@@ -60,7 +60,7 @@ while IFS= read -r file; do
   cp "$foundation/$path" "$file"
 done < <(find vendor/foundation -type f -name '*.rs' | sort)
 {
-  echo '[patch."https://github.com/ironflowx/foundation"]'
+  echo '[patch.crates-io]'
   # Every foundation crate Cargo.lock names, so none is left at the pin.
   sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u | while read -r crate; do
     [ -d "crates/$crate" ] || echo "$crate = { path = \"$foundation/crates/$crate\" }"

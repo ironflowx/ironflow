@@ -16,9 +16,10 @@ use ironflowx_core::{ErrorKind, FaultPoint, Lease, RunId, Scope, Secret};
 use ironflowx_operations::generate_seed;
 use ironflowx_proto::{
     BeginStepRequest, BeginStepResponse, Call, ClaimRunRequest, Client, CompleteRunRequest,
-    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, ForkSource, GetRunJournalRequest,
-    GetRunRequest, JournalEntry, JournalKind, ListRunsRequest, OpError, Operations as _,
-    PutFunctionRequest, RelabelRunRequest, Run, RunStatus, RunSummary, StartRunRequest,
+    CompleteStepRequest, CompleteStepResponse, CreateKeyRequest, ForkRunRequest, ForkRunResponse,
+    ForkSource, GetRunJournalRequest, GetRunRequest, JournalEntry, JournalKind, ListRunsRequest,
+    OpError, Operations as _, PutFunctionRequest, RelabelRunRequest, Run, RunStatus, RunSummary,
+    StartRunRequest,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -186,15 +187,30 @@ async fn runs(client: &Client, auth: &Call, status: Option<RunStatus>) -> Vec<Ru
     page.runs
 }
 
-/// A run's journal, numbered densely from 1 and well formed (OPR-2).
+/// A run's whole journal, page by page through `next`, numbered densely from 1 and well formed
+/// (OPR-2).
 async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> {
-    let request = GetRunJournalRequest {
-        run_id: run.to_string(),
-        ..Default::default()
-    };
-    let entries = expect_answer(client.get_run_journal(auth, request).await, "journal").entries;
-    // shortcut: these journals fit the first page of 20; follow `next` for longer ones.
-    assert!(entries.len() < 20, "the first page holds the whole journal");
+    let mut entries = Vec::new();
+    let mut cursor = None;
+    loop {
+        let request = GetRunJournalRequest {
+            run_id: run.to_string(),
+            // Pages of 4, so that every journal here spans several and each `next` is followed.
+            limit: NonZeroU32::new(4),
+            cursor,
+            ..Default::default()
+        };
+        let page = expect_answer(client.get_run_journal(auth, request).await, "journal");
+        assert!(
+            !page.entries.is_empty() || page.next.is_none(),
+            "{run}: an empty page with a next"
+        );
+        entries.extend(page.entries);
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
     for (i, entry) in entries.iter().enumerate() {
         assert_eq!(
             entry.number as usize,
@@ -864,11 +880,24 @@ async fn relabel_whole_or_none() {
     }
 }
 
+/// `fork_whole_or_none`'s fork sent directly, with its idempotency key.
+async fn keyed_fork(client: &Client, auth: &Call, source: RunId) -> ForkRunResponse {
+    let request = ForkRunRequest {
+        run_id: source.to_string(),
+        from_step: 3,
+        idempotency_key: Some(FORK_KEY.into()),
+        ..Default::default()
+    };
+    expect_answer(client.fork_run(auth, request).await, "keyed fork")
+}
+
+/// The idempotency key of `fork_whole_or_none`'s fork.
+const FORK_KEY: &str = "crash-fork";
+
 /// A completed run forked from step 3 through the CLI, with the writer killed at each point:
-/// afterwards the fork does not exist, or exists whole and finishes.
-///
-/// Not yet here, though the pin has foundation#329: a fork sent again with the same idempotency
-/// key after the restart answers the run the first one made.
+/// afterwards the fork does not exist, or exists whole and finishes. The same fork sent again
+/// after the restart, keyed alike, makes the fork when none exists and otherwise answers the run
+/// the first one made, appending nothing (foundation#329).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_whole_or_none() {
     for point in POINTS {
@@ -892,7 +921,14 @@ async fn fork_whole_or_none() {
         host.ready().await;
         let mut cli = Process::command();
         cli.args(["runs", "fork", "--run-id", &source.to_string()]);
-        cli.args(["--from-step", "3", "--url", &host.url()]);
+        cli.args([
+            "--from-step",
+            "3",
+            "--idempotency-key",
+            FORK_KEY,
+            "--url",
+            &host.url(),
+        ]);
         cli.arg("--key-file").arg(data.seed_file());
         let cli = Process::start(cli, None);
         host.at(point);
@@ -926,6 +962,14 @@ async fn fork_whole_or_none() {
             assert_eq!(listed.len(), 1, "no fork exists");
             assert_eq!(source_journal, ended_journal);
             assert!(claim(&client, auth, "v1").await.is_none());
+            let retried = keyed_fork(&client, auth, source).await;
+            assert!(
+                !retried.duplicate,
+                "the retry makes the fork the lost one did not"
+            );
+            let again = keyed_fork(&client, auth, source).await;
+            assert_eq!((again.run_id, again.duplicate), (retried.run_id, true));
+            assert_eq!(runs(&client, auth, None).await.len(), 2, "one fork exists");
             host.stop().check_secrets([&data.seed]);
             continue;
         }
@@ -945,6 +989,23 @@ async fn fork_whole_or_none() {
                 cli_lost(status, &output);
             }
         }
+        let retried = keyed_fork(&client, auth, source).await;
+        assert_eq!(
+            (retried.run_id, retried.duplicate),
+            (fork, true),
+            "{}: the keyed retry answers the fork the first one made",
+            point.name()
+        );
+        assert_eq!(
+            runs(&client, auth, None).await,
+            listed,
+            "the retry made no run"
+        );
+        assert_eq!(
+            journal(&client, auth, source).await,
+            source_journal,
+            "the retry appended nothing"
+        );
         let [kept @ .., last] = source_journal.as_slice() else {
             panic!("an empty journal");
         };

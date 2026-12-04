@@ -104,16 +104,16 @@ All three are unpublished. The design is in [`docs/architecture.md`](docs/archit
 
 ## How it depends on foundation
 
-Foundation is a git dependency pinned to one commit in the root `Cargo.toml`, and CI tests that pin. When foundation 0.5.0 is on crates.io, a release here depends on crates.io versions only. The binary carries foundation's release number until 1.0.0; the next release here is `v0.5.0`, built on foundation 0.5.0; the app skips 0.4.0 ([#35](https://github.com/ironflowx/ironflow/issues/35)).
+Foundation comes from crates.io, at the version the root `Cargo.toml` names and `Cargo.lock` pins, and CI tests that pin; a release here depends on crates.io versions only. The binary carries foundation's release number until 1.0.0: `v0.5.0` is built on foundation 0.5.0, and the app skips 0.4.0 ([#35](https://github.com/ironflowx/ironflow/issues/35)).
 
-A change that touches both repositories lands as two PRs: first foundation, then the pin bump here. To bump the pin, replace the commit in the root `Cargo.toml`, `ci/fixtures/engine-dep/Cargo.toml` and `ci/fixtures/engine-dep/renamed/Cargo.toml`, and run `cargo update -p ironflowx-core` (any one foundation crate; they move together) at the root and in `ci/fixtures/engine-dep/`. Refresh `vendor/foundation/` from foundation at the new commit, and run `ci/vendored.sh`. Leave the links in `docs/` alone: they name the commit the docs were copied from. The exception is the links to foundation's Errors section, which name the commit that last changed the error kinds: move them when the kinds change.
+A change that touches both repositories lands as two PRs: first foundation, then, once foundation publishes it, the pin bump here. To bump the pin, replace the version in the root `Cargo.toml`, `ci/fixtures/engine-dep/Cargo.toml` and `ci/fixtures/engine-dep/renamed/Cargo.toml`, and run `cargo update -p ironflowx-core` (any one foundation crate; they move together) at the root and in `ci/fixtures/engine-dep/`. Refresh `vendor/foundation/` from foundation's `v<version>` tag, which `ci/vendored.sh` checks against. Until it publishes, a change can be built against a foundation checkout, below. Leave the links in `docs/` alone: they name the commit the docs were copied from. The exception is the links to foundation's Errors section, which name the commit that last changed the error kinds: move them when the kinds change.
 
 ### Working on foundation too
 
 To build against a sibling checkout of foundation, create `.cargo/config.toml`, which `.gitignore` keeps out of commits:
 
 ```toml
-[patch."https://github.com/ironflowx/foundation"]
+[patch.crates-io]
 ironflowx-authz = { path = "../foundation/crates/ironflowx-authz" }
 ironflowx-cell = { path = "../foundation/crates/ironflowx-cell" }
 ironflowx-codegen = { path = "../foundation/crates/ironflowx-codegen" }
@@ -126,7 +126,7 @@ ironflowx-proto = { path = "../foundation/crates/ironflowx-proto" }
 ironflowx-store = { path = "../foundation/crates/ironflowx-store" }
 ```
 
-Cargo then rewrites `Cargo.lock` for the patched sources, so `--locked` refuses until you run one command without it; do not commit that `Cargo.lock`. The patch also reaches the fixture workspace `ci/purity.sh` runs Cargo in, so move the file aside before running that script, or `ci/fixtures/engine-dep/Cargo.lock` changes too.
+A patch takes effect only while the checkout's version matches the one `Cargo.toml` names, 0.5.x; Cargo warns of an unused patch otherwise. Cargo then rewrites `Cargo.lock` for the patched sources, so `--locked` refuses until you run one command without it; do not commit that `Cargo.lock`. The patch also reaches the fixture workspace `ci/purity.sh` runs Cargo in, so move the file aside before running that script, or `ci/fixtures/engine-dep/Cargo.lock` changes too.
 
 `ci/conformance.sh <path-to-foundation>` runs this repository's suite against a foundation checkout through the same `[patch]`, written for the run and removed after it. It builds the vendored test helpers (`vendor/foundation/**/*.rs`) from the checkout too, keeps the vendored feature files at the pin, and restores the helpers and `Cargo.lock` after. Foundation's CI runs it for each foundation PR.
 

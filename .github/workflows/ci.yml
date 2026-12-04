@@ -13,7 +13,7 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-# The toolchain comes from rust-toolchain.toml. Foundation comes from the commit Cargo.toml pins.
+# The toolchain comes from rust-toolchain.toml. Foundation comes from crates.io, as Cargo.lock pins.
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -71,7 +71,7 @@ jobs:
       # CLI's `--json` visitor as text, and a Value takes an object for a number.
       - run: cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 
-  # The vendored copies of foundation's files match foundation at the pinned commit, and the
+  # The vendored copies of foundation's files match foundation at the pinned version's tag, and the
   # reference executors are the files ironflow#42 merged (OPR-9).
   vendored:
     runs-on: ubuntu-latest
