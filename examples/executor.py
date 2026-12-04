@@ -10,8 +10,9 @@ FILE is Python that defines main(input, step), the function's code. `input` is t
 an event's data or a started run's input, and what main returns is the run's output.
 step(name, fn, once=False) performs one step: it returns what fn() returns, the step's output, or
 raises StepFailed with the step's error. When main lets a StepFailed out, the run fails with that
-step's error. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and
-the key, as for the CLI.
+step's error. SIGTERM raises Stopping wherever the turn is, in a step too: a step that starts
+processes should end them in a `finally`. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the
+`execute` scope, name the engine and the key, as for the CLI.
 """
 
 import http.client
@@ -116,6 +117,33 @@ def on_lost(signum, frame):
         raise Over
 
 
+def well_formed(method, answer):
+    """One of the method's outcomes, as an object, or a heartbeat's one result; a claim's answer
+    may be empty, no claim."""
+    if not isinstance(answer, dict):
+        return False
+    if method not in ANSWERS:
+        return method == "ClaimRun" and isinstance(answer.get("claim", {}), dict)
+    held = ANSWERS[method] & answer.keys()
+    if len(held) != 1:
+        return False
+    value = answer[held.pop()]
+    if method == "Heartbeat":
+        return isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict)
+    return isinstance(value, str if method == "ReleaseRun" else dict)
+
+
+def engines(error, status):
+    """Whether an error body is the engine's: it carries the engine's ErrorInfo, or it is a
+    refusal the Connect library makes of the request itself, under that code's HTTP status."""
+    details = error.get("details") or []
+    if any(isinstance(d, dict) and d.get("type") == "ironflowx.v1.ErrorInfo" for d in details):
+        return True
+    return error["code"] in ("invalid_argument", "resource_exhausted") and (
+        STATUS.get(error["code"]) == status
+    )
+
+
 def call(method, request):
     """Calls an ExecutionService method. While the engine is unavailable, or its answer was lost,
     it sends the call again: an execution call sent again repeats no work, and the run of a claim
@@ -130,14 +158,13 @@ def call(method, request):
             # A claim waits up to 20 seconds.
             with OPENER.open(urllib.request.Request(url, body, headers), timeout=60) as r:
                 answer = json.load(r)
-            expected = ANSWERS.get(method)  # a claim's answer may be empty: no claim
-            if isinstance(answer, dict) and (expected is None or expected & answer.keys()):
+            if well_formed(method, answer):
                 return answer
             log("unavailable: an answer that is not the engine's")
         except urllib.error.HTTPError as e:
             try:
                 error = json.load(e)
-                code = error["code"] if STATUS.get(error["code"]) == e.code else None
+                code = error["code"] if engines(error, e.code) else None
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 code = None
             # Otherwise not the engine's answer: the call may or may not have landed.

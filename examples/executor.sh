@@ -8,10 +8,11 @@
 # an event's data or a started run's input, and prints the run's output as JSON. In it,
 # `step [--once] NAME COMMAND...` performs one step: COMMAND prints the step's output as JSON and
 # exits 0, or exits nonzero with the failure's message as its last line of stderr. `step` sets
-# REPLY to the step's output, or to its error and returns 75. When `main` returns that 75, as
-# `step ... || return` does, the run fails with that step's error; another nonzero status is a
-# failure of the body. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the
-# engine and the key, as for the CLI.
+# REPLY to the step's output, or to its error and returns 75. When `main` returns 75, as
+# `step ... || return` does, the run fails with the last failed step's error; another nonzero
+# status is a failure of the body. A step that starts processes should end them on SIGTERM.
+# IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
+# for the CLI. Besides bash and jq it needs ps and pgrep.
 set -u
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
@@ -89,15 +90,30 @@ ended() {
   exit 0
 }
 
-# Stops a process and every process under it, each frozen first so that it starts no other.
+# Stops a process and every process under it, each frozen first so that it starts no other, and
+# adds each to `stopped`.
 stop_tree() {
   local child
   kill -STOP "$1" 2>/dev/null || return 0
+  stopped="$stopped $1"
   for child in $(pgrep -P "$1"); do
     stop_tree "$child"
   done
   kill -TERM "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null
+}
+
+# Stops the turn, then waits until none of its processes is left, a step's shutdown handler
+# included, so that no work goes on once the run is given back.
+stop_turn() {
+  local pid
+  stopped=
+  stop_tree "$1"
+  wait "$1"
+  for pid in $stopped; do
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  done
+  exit 143
 }
 
 step() {
@@ -109,10 +125,10 @@ step() {
   name=$1
   shift
   position=$((position + 1))
-  failed_step=
   must executions begin-step --lease "$lease" --position "$position" --name="$name" ${once:+--once}
   if jq -e .run >/dev/null <<<"$answer"; then
-    "$@" >"$tmp/step" 2>"$tmp/stderr"
+    # A subshell, so that a step that calls `exit` still has its outcome recorded.
+    ("$@") >"$tmp/step" 2>"$tmp/stderr"
     code=$?
     if [ "$code" -eq 0 ]; then
       [ -s "$tmp/step" ] || echo null >"$tmp/step"
@@ -164,14 +180,10 @@ turn() {
 # turn runs in the background, so that SIGTERM stops it, and whatever it runs, wherever it is.
 perform() {
   local pid='' stop=''
-  trap 'stop=1; [ -z "$pid" ] || { stop_tree "$pid"; wait "$pid"; exit 143; }' TERM
+  trap 'stop=1; [ -z "$pid" ] || stop_turn "$pid"' TERM
   turn "$1" &
   pid=$!
-  if [ -n "$stop" ]; then
-    stop_tree "$pid"
-    wait "$pid"
-    exit 143
-  fi
+  [ -z "$stop" ] || stop_turn "$pid"
   wait "$pid"
 }
 
