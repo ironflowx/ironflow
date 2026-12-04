@@ -195,7 +195,10 @@ impl Executors {
 
     async fn journal(&self) -> Vec<JournalEntry> {
         let run_id = self.run.clone().expect("a run");
-        let request = GetRunJournalRequest { run_id };
+        let request = GetRunJournalRequest {
+            run_id,
+            ..Default::default()
+        };
         let journal = self.client().get_run_journal(&self.admin(), request).await;
         journal.unwrap().entries
     }
