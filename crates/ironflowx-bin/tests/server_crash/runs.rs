@@ -2,7 +2,7 @@
 //! reference executor, performs `steps.py`, whose steps write their work to a file outside the
 //! engine; the fork and relabel cases drive the protocol from the parent.
 // Each request ends in `..Default::default()`, so a field a later foundation adds takes its
-// default (D132); on the pinned commit some requests have no other field.
+// default (D132); some requests have no other field.
 #![allow(clippy::needless_update)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -193,7 +193,7 @@ async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> 
         ..Default::default()
     };
     let entries = expect_answer(client.get_run_journal(auth, request).await, "journal").entries;
-    // shortcut: these journals fit the first page of 20; follow `next` once the pin has paging.
+    // shortcut: these journals fit the first page of 20; follow `next` for longer ones.
     assert!(entries.len() < 20, "the first page holds the whole journal");
     for (i, entry) in entries.iter().enumerate() {
         assert_eq!(
@@ -867,7 +867,7 @@ async fn relabel_whole_or_none() {
 /// A completed run forked from step 3 through the CLI, with the writer killed at each point:
 /// afterwards the fork does not exist, or exists whole and finishes.
 ///
-/// Pending foundation#329, after the pinned commit: a fork sent again with the same idempotency
+/// Not yet here, though the pin has foundation#329: a fork sent again with the same idempotency
 /// key after the restart answers the run the first one made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_whole_or_none() {
@@ -887,8 +887,7 @@ async fn fork_whole_or_none() {
         let ended_journal = journal(&client, auth, source).await;
         host.stop().check_secrets([&data.seed]);
 
-        // Through the CLI: the pinned `ForkRunRequest` has no `Default`, and the CLI follows the
-        // request as it gains fields.
+        // Through the CLI, which follows foundation's request as it gains fields.
         let mut host = data.serve(Some((point, 1)));
         host.ready().await;
         let mut cli = Process::command();
