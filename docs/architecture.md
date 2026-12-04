@@ -18,7 +18,7 @@ The `ironflowx` binary: `ironflowx serve`, the first host, which serves a founda
 | `ironflowx-cli` | The CLI: the generated commands, `describe` and `version` | From foundation `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1, `ci/no-engine-deps.sh`); at build time, `ironflowx-codegen`, which generates the commands from the proto (D52) |
 | `ironflowx-behaviors` | Runs the behavior scenarios against the binary (D20) | Dev-dependencies only |
 
-All three are unpublished. Foundation comes in as a git dependency pinned to one commit in the root `Cargo.toml`, until its 0.4.0 is on crates.io. The binary carries foundation's release number until 1.0.0.
+All three are unpublished. Foundation comes in as a git dependency pinned to one commit in the root `Cargo.toml`, until its 0.5.0 is on crates.io. The binary carries foundation's release number until 1.0.0.
 
 ## Modules and seams
 

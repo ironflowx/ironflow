@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-behaviors"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "connectrpc",
  "cucumber",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-bin"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "ironflowx-cli"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "ironflowx-codegen",

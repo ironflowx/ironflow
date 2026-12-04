@@ -77,5 +77,6 @@ https_work=$CARGO_TARGET_DIR/release-https
 rm -rf "$https_work"
 mkdir -p "$https_work"
 python3 ci/release-https.py "$CARGO_TARGET_DIR/debug/ironflowx" "$https_work"
+ci/clean-machine-trial.sh "$CARGO_TARGET_DIR/debug/ironflowx"
 cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 echo "conformance: the suite passes against $foundation"

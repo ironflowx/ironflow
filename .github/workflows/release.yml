@@ -49,9 +49,19 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The version's CHANGELOG section, which the release job publishes, on a manual run too.
+  notes:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: ci/release-notes.sh
+
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: archives
+    needs: [archives, notes]
     permissions:
       contents: write
     timeout-minutes: 10
@@ -65,10 +75,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version" >&2; exit 1; }
       - name: Notes
-        run: |
-          # The notes are the CHANGELOG section of this version, up to the next "## " heading.
-          awk -v v="## ${GITHUB_REF_NAME#v} " 'index($0, v) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md >notes.md
-          test -s notes.md || { echo "no CHANGELOG section for $GITHUB_REF_NAME" >&2; exit 1; }
+        run: ci/release-notes.sh >notes.md
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
