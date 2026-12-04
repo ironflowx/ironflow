@@ -1,6 +1,6 @@
 //! The behavior scenarios in `docs/behaviors/`, and foundation's feature files, vendored, each file
-//! on its own World: the `ironflowx` binary on a temporary directory (D20). Steps call `Operations` or the CLI, never a URL, but for the binary's `/health`
-//! and `/ready`.
+//! on its own World: the `ironflowx` binary on a temporary directory (D20). Steps call
+//! `Operations` or the CLI, never a URL, but for the binary's `/health` and `/ready`.
 
 #[path = "behaviors/adapter.rs"]
 mod adapter;

@@ -1,5 +1,5 @@
 //! What the steps of foundation's feature files call: an engine in the test's process, or the
-//! `ironflowx` binary through the proto client, which foundation's vendored run steps call the door.
+//! `ironflowx` binary through the proto client, the door to foundation's vendored run steps.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
