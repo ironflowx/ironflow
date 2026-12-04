@@ -2,7 +2,7 @@
 # Usage: ci/release.sh VERSION [--dry-run]   (pushing the tag needs `gh auth login`)
 # Tags and pushes vVERSION, which starts release.yml (ci/README.md, "Releases"). A pushed tag is
 # public at once, and release.yml checks the version only after the push, so this refuses first:
-# the tree must be exactly 's main with green CI, Cargo.toml must say VERSION, CHANGELOG.md
+# the tree must be exactly ironflowx/ironflow's main with green CI, Cargo.toml must say VERSION, CHANGELOG.md
 # must have its section, and no vVERSION may exist on another commit. --dry-run runs every check
 # and prints the tag operations. A rerun after a failed push is safe. Then run the clean-machine
 # trial on the released binary (ci/README.md, "The clean-machine trial").
