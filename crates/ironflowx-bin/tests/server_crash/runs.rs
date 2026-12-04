@@ -178,7 +178,7 @@ async fn runs(client: &Client, auth: &Call, status: Option<RunStatus>) -> Vec<Ru
     page.runs
 }
 
-/// A run's journal, numbered densely from 1 (OPR-2).
+/// A run's journal, numbered densely from 1 and well formed (OPR-2).
 async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> {
     let request = GetRunJournalRequest {
         run_id: run.to_string(),
@@ -194,7 +194,54 @@ async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> 
             "journal numbers are dense from 1"
         );
     }
+    well_formed(&entries, run);
     entries
+}
+
+/// One creation, first; carried steps from 1 right after a fork's; a begin only once the step
+/// before has its outcome; an outcome only for a step begun and without one; nothing after the
+/// end but a fork of the run.
+fn well_formed(journal: &[JournalEntry], run: RunId) {
+    let mut kinds = journal.iter().map(|entry| &entry.kind);
+    assert!(
+        matches!(
+            kinds.next(),
+            Some(JournalKind::Created { .. } | JournalKind::ForkFrom { .. })
+        ),
+        "{run}: the journal begins with the run's creation"
+    );
+    let (mut recorded, mut begun) = (0, 0);
+    let mut ended = false;
+    for kind in kinds {
+        // A fork of an ended run is the one entry it gains after its end (RUN-2 extended).
+        assert!(
+            !ended || matches!(kind, JournalKind::ForkTo { .. }),
+            "{run}: {kind:?} after the end"
+        );
+        match kind {
+            JournalKind::Created { .. } | JournalKind::ForkFrom { .. } => {
+                panic!("{run}: a second creation")
+            }
+            JournalKind::Carried { position, .. } => {
+                assert!(*position == recorded + 1 && begun == 0, "{run}: {kind:?}");
+                recorded = *position;
+            }
+            // A later execution begins an open step again.
+            JournalKind::StepBegan { position, .. } => {
+                assert!(*position == recorded + 1, "{run}: {kind:?}");
+                begun = *position;
+            }
+            JournalKind::StepCompleted { position, .. } => {
+                assert!(
+                    *position == begun && *position == recorded + 1,
+                    "{run}: {kind:?}"
+                );
+                recorded = *position;
+            }
+            JournalKind::Completed { .. } | JournalKind::Failed { .. } => ended = true,
+            _ => {}
+        }
+    }
 }
 
 async fn journals(
@@ -239,19 +286,31 @@ async fn begin(
 async fn step(client: &Client, auth: &Call, lease: Lease, position: u32) {
     let begun = expect_answer(begin(client, auth, lease, position).await, "begin");
     assert!(matches!(begun, BeginStepResponse::Run { .. }), "{begun:?}");
-    let request = CompleteStepRequest {
-        lease: lease.to_string(),
-        position,
-        output: Some(step_output(position)),
-        ..Default::default()
-    };
-    let done = expect_answer(client.complete_step(auth, request).await, "complete step");
+    let done = expect_answer(
+        complete(client, auth, lease, position).await,
+        "complete step",
+    );
     assert_eq!(
         done,
         CompleteStepResponse::Completed {
             output: step_output(position)
         }
     );
+}
+
+async fn complete(
+    client: &Client,
+    auth: &Call,
+    lease: Lease,
+    position: u32,
+) -> Result<CompleteStepResponse, OpError> {
+    let request = CompleteStepRequest {
+        lease: lease.to_string(),
+        position,
+        output: Some(step_output(position)),
+        ..Default::default()
+    };
+    client.complete_step(auth, request).await
 }
 
 async fn finish(client: &Client, auth: &Call, lease: Lease, tag: &str) {
@@ -388,29 +447,24 @@ async fn all_completed(client: &Client, auth: &Call) {
     }
 }
 
-/// A call whose host died under it: its outcome is unknown, or it never arrived.
+/// A call that reached the writer, whose host died under it: its outcome is unknown, never
+/// `unavailable`, which would say a retry is safe.
 fn lost<T: std::fmt::Debug>(reply: Result<T, OpError>) {
     let kind = reply.expect_err("no answer from a killed host").kind;
-    assert!(
-        matches!(kind, ErrorKind::Unknown | ErrorKind::Unavailable),
-        "{kind:?}"
-    );
+    assert_eq!(kind, ErrorKind::Unknown);
 }
 
-/// SRV-11: a CLI call whose host died exits with the code of the kind its final stderr line,
-/// the refusal envelope, names.
+/// SRV-11: a CLI call that reached the writer, whose host died under it, exits 6, the code of
+/// `unknown`, which its final stderr line, the refusal envelope, names.
 fn cli_lost(status: ExitStatus, output: &Output) {
     let last = output
         .stderr
         .split(|&b| b == b'\n')
         .rfind(|l| !l.is_empty());
     let envelope: Value = serde_json::from_slice(last.expect("a refusal envelope")).unwrap();
-    let kind = match envelope["code"].as_str() {
-        Some("unknown") => ErrorKind::Unknown,
-        Some("unavailable") => ErrorKind::Unavailable,
-        code => panic!("a lost fork's envelope: {code:?}"),
-    };
-    assert_eq!(status.code(), Some(kind.exit_code().into()), "{envelope}");
+    assert!(envelope["code"] == "unknown", "{envelope}");
+    let code = ErrorKind::Unknown.exit_code();
+    assert_eq!(status.code(), Some(code.into()), "{envelope}");
 }
 
 /// Four runs under two executors, killed at a seeded writer crossing, with the read store deleted
@@ -449,7 +503,8 @@ async fn executor_random_kill() {
     let mut host = data.serve(Some((point, crossing)));
     let observer = host.ready().await;
     let executors = Executors::start(&data, &host.url(), &execute, 0);
-    host.at(point);
+    // Two Python startups and up to 32 records in a row, on a shared runner.
+    host.at_within(point, Duration::from_secs(60));
     // Before the parked record's head is published, a read does not wait for its fold.
     let live = if matches!(point, FaultPoint::BeforeAppend | FaultPoint::AfterFsync) {
         Some(journals(&observer, auth, &started).await)
@@ -472,6 +527,9 @@ async fn executor_random_kill() {
                 "{tag}: every entry read before the kill survives it"
             );
         }
+    }
+    for (tag, &run) in &started {
+        replays(&reopened[tag], &get_run(&observer, auth, run).await);
     }
     let before = work(&data.work());
     let executors = Executors::start(&data, &host.url(), &execute, 1);
@@ -505,6 +563,92 @@ async fn executor_random_kill() {
         finished(&journal, &get_run(&observer, auth, run).await, tag);
     }
     host.stop().check_secrets([&data.seed, &execute]);
+}
+
+/// Step 1's outcome reported with the writer killed at each point: afterwards it is absent and
+/// the step runs again, or recorded, and the step never runs again; an acknowledged outcome is
+/// always recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_outcome_whole_or_none() {
+    for point in POINTS {
+        let data = Data::new();
+        let auth = &data.auth;
+        let mut host = data.serve(None);
+        let client = host.ready().await;
+        put(&client, auth).await;
+        let run = start(&client, auth, "outcome").await;
+        let lease = claim(&client, auth, "v1").await.expect("the run is due");
+        let begun = expect_answer(begin(&client, auth, lease, 1).await, "begin");
+        assert!(matches!(begun, BeginStepResponse::Run { .. }));
+        let open = journal(&client, auth, run).await;
+        host.stop().check_secrets([&data.seed]);
+
+        let mut host = data.serve(Some((point, 1)));
+        host.ready().await;
+        let reporter = Client::new(&host.url()).unwrap().with_timeout(WAIT);
+        let report_auth = call(&data.seed);
+        let report = tokio::spawn(async move { complete(&reporter, &report_auth, lease, 1).await });
+        host.at(point);
+        let acknowledged = matches!(point, FaultPoint::AfterAck | FaultPoint::MidFold);
+        let reply = if acknowledged {
+            let reply = report.await.unwrap();
+            host.kill().check_secrets([&data.seed]);
+            reply
+        } else {
+            host.kill().check_secrets([&data.seed]);
+            report.await.unwrap()
+        };
+
+        let mut host = data.serve(None);
+        let client = host.ready().await;
+        let after = journal(&client, auth, run).await;
+        let again = expect_answer(begin(&client, auth, lease, 1).await, "begin again");
+        let recorded = CompleteStepResponse::Completed {
+            output: step_output(1),
+        };
+        if point == FaultPoint::BeforeAppend {
+            lost(reply);
+            assert_eq!(after, open, "the outcome is absent");
+            assert!(matches!(again, BeginStepResponse::Run { .. }), "{again:?}");
+            let done = expect_answer(complete(&client, auth, lease, 1).await, "complete step");
+            assert_eq!(done, recorded);
+        } else {
+            if acknowledged {
+                assert_eq!(expect_answer(reply, "the acknowledged outcome"), recorded);
+            } else {
+                lost(reply);
+            }
+            let [kept @ .., last] = after.as_slice() else {
+                panic!("an empty journal");
+            };
+            assert_eq!(kept, open, "{}", point.name());
+            let expected = JournalKind::StepCompleted {
+                execution: 1,
+                position: 1,
+                output: step_output(1),
+            };
+            assert_eq!(
+                last.kind,
+                expected,
+                "{}: the outcome is recorded",
+                point.name()
+            );
+            assert_eq!(
+                again,
+                BeginStepResponse::Completed {
+                    output: step_output(1)
+                },
+                "{}: the recorded step does not run again",
+                point.name()
+            );
+        }
+        step(&client, auth, lease, 2).await;
+        step(&client, auth, lease, 3).await;
+        finish(&client, auth, lease, "outcome").await;
+        let done = journal(&client, auth, run).await;
+        finished(&done, &get_run(&client, auth, run).await, "outcome");
+        host.stop().check_secrets([&data.seed]);
+    }
 }
 
 /// A running run with step 1 recorded, relabelled from `v1` to `v2` with the writer killed at each
@@ -582,6 +726,8 @@ async fn relabel_whole_or_none() {
             // The execution the relabel ended changes nothing, and the old pair takes nothing.
             let refused = begin(&client, auth, lease, 2).await.map_err(|e| e.kind);
             assert_eq!(refused, Err(ErrorKind::Conflict), "{}", point.name());
+            assert_eq!(get_run(&client, auth, run).await, after, "{}", point.name());
+            assert_eq!(journal(&client, auth, run).await, after_journal);
             assert!(claim(&client, auth, "v1").await.is_none());
             let lease = claim(&client, auth, "v2")
                 .await

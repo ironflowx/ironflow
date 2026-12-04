@@ -95,8 +95,13 @@ impl Capture {
         }
     }
 
-    fn until<T>(&self, description: &str, mut pick: impl FnMut(&[u8]) -> Option<T>) -> T {
-        let deadline = Instant::now() + WAIT;
+    fn until<T>(
+        &self,
+        description: &str,
+        wait: Duration,
+        mut pick: impl FnMut(&[u8]) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + wait;
         loop {
             let line = self
                 .lines
@@ -173,8 +178,12 @@ impl Process {
     }
 
     pub fn at(&self, point: FaultPoint) {
+        self.at_within(point, WAIT);
+    }
+
+    pub fn at_within(&self, point: FaultPoint, wait: Duration) {
         let expected = format!("at {}\n", point.name());
-        self.stdout.until(point.name(), |line| {
+        self.stdout.until(point.name(), wait, |line| {
             (line == expected.as_bytes()).then_some(())
         });
     }
@@ -186,7 +195,7 @@ impl Process {
     }
 
     pub fn log(&self, message: &str) -> Value {
-        self.stderr.until(message, |line| {
+        self.stderr.until(message, WAIT, |line| {
             let row = serde_json::from_slice::<Value>(line).ok()?;
             (row["fields"]["message"] == message).then(|| row["fields"].clone())
         })
