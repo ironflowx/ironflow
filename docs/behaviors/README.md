@@ -16,7 +16,7 @@ What a client of the binary observes. Invariants that no single example can show
 | [`journal.feature`](../../vendor/foundation/docs/behaviors/journal.feature), foundation's | 19 | What a journal holds JRN-001–009 · reading it JRN-010–017 |
 | [`fork.feature`](../../vendor/foundation/docs/behaviors/fork.feature), foundation's | 21 | Fork creation, replay, attribution and refusal FRK-001–021 |
 | [`relabel.feature`](../../vendor/foundation/docs/behaviors/relabel.feature), foundation's | 14 | Relabel FRK-030–043 |
-| [`explain.feature`](../../vendor/foundation/docs/behaviors/explain.feature), foundation's | 24 | Why a run waits, a failed run, every explanation XPL-001–021 |
+| [`explain.feature`](../../vendor/foundation/docs/behaviors/explain.feature), foundation's | 25 | Why a run waits, a failed run, every explanation XPL-001–021 |
 | [`sleep.feature`](../../vendor/foundation/docs/behaviors/sleep.feature), foundation's | 12 | A run sleeps TMR-001–010 · a sleeping run explained XPL-022, XPL-026 |
 
 IDs missing from these ranges are unassigned (CLI-005 too), except EVT-005, HOST-028 and CLI-011, which are retired.
@@ -33,7 +33,7 @@ The steps call `Operations`, never a URL or a status code, but for `/health` and
 
 | Adapter | Drives | Runs |
 |---|---|---|
-| Proto client (`Client`) | The `ironflowx` binary, built once at the suite's start with `cargo build -p ironflowx-bin --locked` (Cargo gives a test a binary's path only within its own package), started by each scenario on a fresh data directory and `127.0.0.1:0` | Foundation's files, but for what is `@local` and, in the six run files, the cases that need the scenario's clock (below); `serve.feature`, but for the calls that name a protocol |
+| Proto client (`Client`) | The `ironflowx` binary, built once at the suite's start with `cargo build -p ironflowx-bin --locked` (Cargo gives a test a binary's path only within its own package), started by each scenario on a fresh data directory and `127.0.0.1:0` | Foundation's files, but for what is `@local` and, in the seven run files, the cases that need the scenario's clock (below); `serve.feature`, but for the calls that name a protocol |
 | The CLI | The same binary, each command a process of its own with the scenario's variables, calling an engine the scenario serves | `cli.feature` |
 | A reference executor | `examples/executor.sh`, then `examples/executor.py`, each a process group of its own with the built binary first on `PATH` and an `execute` key, performing the function in `crates/ironflowx-behaviors/tests/behaviors/executors/`; the steps set up, start and read runs through `Client` | `executors.feature`, once with each executor |
 

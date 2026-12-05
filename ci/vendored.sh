@@ -15,7 +15,8 @@ versions=$(awk '
   /^version = / { version = $3 }
   /^source = "registry\+/ && name != "" { gsub(/"/, "", version); print version }
 ' Cargo.lock | sort -u)
-pin='^source = "git+https://github.com/ironflowx/foundation?rev=[0-9a-f]*#\([0-9a-f]*\)"$'
+# The commit of each foundation git source, whatever it names (rev, tag, branch or none).
+pin='^source = "git+https://github.com/ironflowx/foundation[^#"]*#\([0-9a-f]*\)"$'
 commits=$(sed -n "s|$pin|\1|p" Cargo.lock | sort -u)
 if [ -n "$commits" ] && [ -z "$versions" ] && [ "$(wc -l <<<"$commits")" -eq 1 ]; then
   rev=$commits
