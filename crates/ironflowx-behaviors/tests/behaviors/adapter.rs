@@ -38,8 +38,9 @@ pub const SERVED: usize = BINARIES;
 /// The cases of foundation's run files that need the scenario's `ManualClock` to be the engine's
 /// clock: they move it, or check a time against it. Foundation's door opens its engine on that
 /// clock; the binary keeps the machine's, which no test moves. Each is an ID and, for an outline,
-/// text of its example's first step. At the pin, through foundation's door opened on the
-/// machine's clock instead, each of these but XPL-017 failed and every other case passed.
+/// text of one of its example's steps. At the pin, through foundation's door opened on the
+/// machine's clock instead, each of these but XPL-017 failed and every other case passed. TMR-006's
+/// row is the exception the comment on it gives: it passes against the binary until 2027-01-16.
 pub const CLOCK: &[(&str, &str)] = &[
     ("FUN-014", ""),
     ("EXE-002", ""),
@@ -84,7 +85,12 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-001", ""),
     ("TMR-002", ""),
     ("TMR-003", ""),
+    ("TMR-004", ""),
     ("TMR-005", ""),
+    // 367 days ahead of the scenario's clock, which starts at 2027-01-15: once the machine's clock
+    // passes 2027-01-16, the binary takes it as within its 366 days, and the refusal fails.
+    ("TMR-006", "sleep_until 367 days ahead"),
+    ("TMR-007", ""),
     ("TMR-009", ""),
     ("TMR-010", ""),
     ("XPL-022", ""),
@@ -99,13 +105,13 @@ pub const CLOCK: &[(&str, &str)] = &[
 /// `CLOCK`. Foundation's runner calls it, with `remote` always true here.
 pub fn selected(scenario: &Scenario, remote: bool) -> bool {
     assert!(remote, "foundation's run files run against the binary only");
-    let first = scenario
-        .steps
-        .first()
-        .map_or("", |step| step.value.as_str());
-    let clock = CLOCK
-        .iter()
-        .any(|(id, example)| scenario.tags.iter().any(|tag| tag == id) && first.contains(example));
+    let clock = CLOCK.iter().any(|(id, example)| {
+        scenario.tags.iter().any(|tag| tag == id)
+            && scenario
+                .steps
+                .iter()
+                .any(|step| step.value.contains(example))
+    });
     runs_remotely(scenario) && !clock
 }
 

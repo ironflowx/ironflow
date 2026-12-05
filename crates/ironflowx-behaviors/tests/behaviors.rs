@@ -1010,7 +1010,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         runs::EXPLAIN_PENDING,
         9,
     ),
-    ("sleep.feature", runs::SLEEP_RUNS, runs::SLEEP_PENDING, 8),
+    ("sleep.feature", runs::SLEEP_RUNS, runs::SLEEP_PENDING, 11),
     (
         "timeouts.feature",
         runs::TIMEOUT_RUNS,
