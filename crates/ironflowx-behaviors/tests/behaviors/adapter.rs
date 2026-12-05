@@ -89,6 +89,10 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-010", ""),
     ("XPL-022", ""),
     ("XPL-026", ""),
+    // timeouts.feature: each built case that moves the clock to a deadline and fires; the binary's
+    // clock does not move, and the test holds no engine of the binary's to fire.
+    ("TMR-030", ""),
+    ("TMR-031", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
@@ -171,6 +175,15 @@ impl Adapter {
     /// need the scenario's clock do not run (`CLOCK`).
     pub async fn served_on(data_dir: &Path, _clock: impl Clock) -> (Self, String) {
         Self::served(data_dir).await
+    }
+
+    /// The engine the test holds, to call what no door reaches, as `fire_due`. The binary's engine
+    /// is not the test's: a case that fires is in `CLOCK`, so never runs against it.
+    pub fn engine(&self) -> &Engine {
+        match self {
+            Self::Engine(engine) => engine,
+            Self::Door(_) => unreachable!("a case that fires its timers is in CLOCK"),
+        }
     }
 
     /// `close`, not a drop, of an engine: dropping joins the writer thread on the runtime.

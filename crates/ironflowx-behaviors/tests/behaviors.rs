@@ -967,6 +967,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("relabel.feature", 14),
     ("explain.feature", 25),
     ("sleep.feature", 12),
+    ("timeouts.feature", 23),
 ];
 
 /// Foundation's count of cases on the engine and through its door.
@@ -1010,6 +1011,12 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         9,
     ),
     ("sleep.feature", runs::SLEEP_RUNS, runs::SLEEP_PENDING, 8),
+    (
+        "timeouts.feature",
+        runs::TIMEOUT_RUNS,
+        runs::TIMEOUT_PENDING,
+        2,
+    ),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
 
