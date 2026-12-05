@@ -3,7 +3,8 @@
 # vendor/foundation/ holds foundation's files that this repository runs but Cargo does not hand it:
 # its feature files, the steps of its run files, and the test helpers the tests include. Each must
 # match, byte for byte, the file at the same path in foundation at the tag of the version
-# Cargo.lock pins, `v<version>`.
+# Cargo.lock pins, `v<version>`, or at the commit it pins while an app pair waits for foundation to
+# publish (foundation's ci/README.md, "A change the app must follow").
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The version of each foundation crate Cargo.lock takes from crates.io; this workspace's own have
@@ -14,11 +15,17 @@ versions=$(awk '
   /^version = / { version = $3 }
   /^source = "registry\+/ && name != "" { gsub(/"/, "", version); print version }
 ' Cargo.lock | sort -u)
-if [ -z "$versions" ] || [ "$(wc -l <<<"$versions")" -ne 1 ]; then
-  echo "vendored: Cargo.lock pins foundation at '${versions//$'\n'/ }', not at one version"
+pin='^source = "git+https://github.com/ironflowx/foundation?rev=[0-9a-f]*#\([0-9a-f]*\)"$'
+commits=$(sed -n "s|$pin|\1|p" Cargo.lock | sort -u)
+if [ -n "$commits" ] && [ -z "$versions" ] && [ "$(wc -l <<<"$commits")" -eq 1 ]; then
+  rev=$commits
+elif [ -z "$commits" ] && [ -n "$versions" ] && [ "$(wc -l <<<"$versions")" -eq 1 ]; then
+  rev=v$versions
+else
+  pins="${versions//$'\n'/ } ${commits//$'\n'/ }"
+  echo "vendored: Cargo.lock pins foundation at '${pins# }', not at one version or one commit"
   exit 1
 fi
-rev=v$versions
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 status=0
