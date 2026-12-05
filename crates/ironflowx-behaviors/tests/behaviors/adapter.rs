@@ -80,8 +80,8 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("XPL-013", "the run of XPL-018"),
     ("XPL-018", ""),
     ("XPL-021", "to be retried, and the run was relabelled"),
-    // sleep.feature: each case that runs through the door moves the clock to a due time or checks
-    // one against it; against the binary, each failed.
+    // sleep.feature: each whole case here moves the clock to a due time or checks one against it;
+    // against the binary, each failed.
     ("TMR-001", ""),
     ("TMR-002", ""),
     ("TMR-003", ""),

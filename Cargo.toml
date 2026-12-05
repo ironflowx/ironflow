@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 
-# Foundation at foundation#358's merge commit (foundation#372), as an app pair before
+# Foundation at foundation#356's head, as an app pair before
 # foundation publishes (foundation's ci/README.md, "A change the app must follow"); 0.5.0 from
 # crates.io before #355. A sibling checkout can stand in for it through a gitignored
 # .cargo/config.toml (README.md, "Working on foundation too").
