@@ -121,6 +121,10 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-036", ""),
     ("XPL-024", ""),
     ("XPL-025", ""),
+    // A final step timeout: each fires the step's last attempt against the scenario's clock
+    // (foundation#362).
+    ("TMR-024", ""),
+    ("TMR-025", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in

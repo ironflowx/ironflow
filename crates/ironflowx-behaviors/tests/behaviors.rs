@@ -1015,7 +1015,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         "timeouts.feature",
         runs::TIMEOUT_RUNS,
         runs::TIMEOUT_PENDING,
-        18,
+        20,
     ),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
