@@ -975,8 +975,8 @@ type Counts = (usize, usize);
 
 /// Foundation's run files: foundation's count of the cases that pass through its door, an outline
 /// once per example, and of the `@pending` ones, which must not pass, and how many of the first
-/// need the scenario's clock (`adapter::CLOCK`), so do not run here. From foundation
-/// 0.6 some are pending.
+/// `adapter::CLOCK` leaves out, so do not run here: those that need the scenario's clock, and
+/// TMR-038, which needs a timer driver the binary does not run yet.
 const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
     (
         "functions.feature",
