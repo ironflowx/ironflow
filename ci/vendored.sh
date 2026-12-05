@@ -7,24 +7,30 @@
 # publish (foundation's ci/README.md, "A change the app must follow").
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# The version of each foundation crate Cargo.lock takes from crates.io; this workspace's own have
-# no source.
-versions=$(awk '
+# Where Cargo.lock takes each foundation crate from (this workspace's own have no source): a
+# crates.io version as its tag, or a commit of foundation's repository, whatever the git source
+# names (rev, tag, branch or none). Any other source is refused, as are two pins.
+pins=$(awk '
   /^\[\[package\]\]/ { name = ""; version = "" }
   /^name = "ironflowx/ { name = $3 }
-  /^version = / { version = $3 }
-  /^source = "registry\+/ && name != "" { gsub(/"/, "", version); print version }
+  /^version = / { version = $3; gsub(/"/, "", version) }
+  /^source = / && name != "" {
+    source = $3
+    gsub(/"/, "", source)
+    if (source ~ /^registry\+/) {
+      print "v" version
+    } else if (source ~ /^git\+https:\/\/github\.com\/ironflowx\/foundation(\?[^#]*)?#[0-9a-f]+$/) {
+      sub(/.*#/, "", source)
+      print source
+    } else {
+      print "unsupported " source
+    }
+  }
 ' Cargo.lock | sort -u)
-# The commit of each foundation git source, whatever it names (rev, tag, branch or none).
-pin='^source = "git+https://github.com/ironflowx/foundation[^#"]*#\([0-9a-f]*\)"$'
-commits=$(sed -n "s|$pin|\1|p" Cargo.lock | sort -u)
-if [ -n "$commits" ] && [ -z "$versions" ] && [ "$(wc -l <<<"$commits")" -eq 1 ]; then
-  rev=$commits
-elif [ -z "$commits" ] && [ -n "$versions" ] && [ "$(wc -l <<<"$versions")" -eq 1 ]; then
-  rev=v$versions
+if [ -n "$pins" ] && [ "$(wc -l <<<"$pins")" -eq 1 ] && [[ $pins != unsupported* ]]; then
+  rev=$pins
 else
-  pins="${versions//$'\n'/ } ${commits//$'\n'/ }"
-  echo "vendored: Cargo.lock pins foundation at '${pins# }', not at one version or one commit"
+  echo "vendored: Cargo.lock pins foundation at '${pins//$'\n'/, }', not at one version or one commit"
   exit 1
 fi
 work=$(mktemp -d)

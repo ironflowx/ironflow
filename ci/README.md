@@ -18,7 +18,7 @@
 
 `ci/no-host-engine-deps.sh crates/ironflowx-bin/Cargo.toml`: the binary reaches the ledger, control plane, event rules and credentials through the engine. The check reads the binary's direct normal dependencies from Cargo metadata, including renamed, optional and target-specific entries. Build, dev and transitive dependencies are outside the check. `ci/no-release-fault-points.sh` checks `release.yml` and the build graph of `ironflowx-bin` with its ordinary features on all targets, with fixtures for the explicit feature, all features, a workspace build and an enabled default or opt-in feature.
 
-The fixtures in `fixtures/engine-dep/` depend on foundation at the pinned version: a pin bump updates their `Cargo.toml` and `Cargo.lock` too.
+The fixtures in `fixtures/engine-dep/` depend on foundation at the pinned version: a bump of the crates.io version updates their `Cargo.toml` and `Cargo.lock` too. An app pair's commit pin leaves them at the last version, since the checks read only crate names.
 
 ## Releases
 
