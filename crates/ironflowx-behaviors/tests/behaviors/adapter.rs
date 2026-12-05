@@ -112,6 +112,14 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-029", ""),
     ("TMR-034", ""),
     ("XPL-023", ""),
+    // The rest of the run timeout: each fires, or reads a deadline against the scenario's clock
+    // (foundation#359). XPL-025 checks its explanation before the fire with the clock past the
+    // deadline, which the binary's clock never reaches.
+    ("TMR-032", ""),
+    ("TMR-035", ""),
+    ("TMR-036", ""),
+    ("XPL-024", ""),
+    ("XPL-025", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
