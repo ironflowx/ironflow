@@ -40,7 +40,7 @@ pub const SERVED: usize = BINARIES;
 /// clock; the binary keeps the machine's, which no test moves. Each is an ID and, for an outline,
 /// text of one of its example's steps. At the pin, through foundation's door opened on the
 /// machine's clock instead, each of these but XPL-017 failed and every other case passed. TMR-006's
-/// row is the exception the comment on it gives: it passes against the binary until 2027-01-16.
+/// row and XPL-025 both passed against the binary in a review's run, as the comments on them say.
 pub const CLOCK: &[(&str, &str)] = &[
     ("FUN-014", ""),
     ("EXE-002", ""),
@@ -112,6 +112,15 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-029", ""),
     ("TMR-034", ""),
     ("XPL-023", ""),
+    // The rest of the run timeout: each fires, or reads a deadline against the scenario's clock
+    // (foundation#359). XPL-025 passed against the binary: it still answers the queued status, the
+    // reason and the exact deadline, but its clock is a minute short of the deadline, so an
+    // explanation past it goes untested there (run).
+    ("TMR-032", ""),
+    ("TMR-035", ""),
+    ("TMR-036", ""),
+    ("XPL-024", ""),
+    ("XPL-025", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
