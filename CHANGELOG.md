@@ -4,6 +4,7 @@ Each release lists what it adds and changes. The binary carries foundation's rel
 
 ## Unreleased
 
+- **A run sleeps** ([foundation#355](https://github.com/ironflowx/foundation/issues/355), [#52](https://github.com/ironflowx/ironflow/issues/52)): foundation pinned at `c2e1c9c18d26`, #355's merge commit (foundation#371), an app pair before foundation publishes. `executions begin-step` takes `--sleep-seconds`, generated from foundation's new `BeginStepRequest.sleep_seconds`, and answers `sleeping` with its due time: the run is queued until then with no lease, and the step completes with `null` when the run wakes. `runs explain` gains the `sleeping` reason. `ci/vendored.sh` checks `vendor/foundation/` against the pinned commit, and `ci/conformance.sh` patches the source the lock pins, the commit or crates.io. Foundation's `sleep.feature` is vendored and run: its 8 cases that pass through foundation's door all need the scenario's clock, so none runs against the binary (`adapter::CLOCK`), and its 8 `@pending` cases must not pass. No other binary or CLI change.
 - **Release script**: `ci/release.sh VERSION [--dry-run]` tags and pushes `vVERSION` only from a clean `main` that matches `origin/main` with green CI, whose `Cargo.toml` says that version and whose CHANGELOG has its notes, so a wrong tag is refused before it is public.
 
 ## 0.5.0 - Runs

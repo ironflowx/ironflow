@@ -3,22 +3,36 @@
 # vendor/foundation/ holds foundation's files that this repository runs but Cargo does not hand it:
 # its feature files, the steps of its run files, and the test helpers the tests include. Each must
 # match, byte for byte, the file at the same path in foundation at the tag of the version
-# Cargo.lock pins, `v<version>`.
+# Cargo.lock pins, `v<version>`, or at the commit it pins while an app pair waits for foundation to
+# publish (foundation's ci/README.md, "A change the app must follow").
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# The version of each foundation crate Cargo.lock takes from crates.io; this workspace's own have
-# no source.
-versions=$(awk '
+# Where Cargo.lock takes each foundation crate from (this workspace's own have no source): a
+# crates.io version as its tag, or a commit of foundation's repository, whatever the git source
+# names (rev, tag, branch or none). Any other source is refused, as are two pins.
+pins=$(awk '
   /^\[\[package\]\]/ { name = ""; version = "" }
   /^name = "ironflowx/ { name = $3 }
-  /^version = / { version = $3 }
-  /^source = "registry\+/ && name != "" { gsub(/"/, "", version); print version }
+  /^version = / { version = $3; gsub(/"/, "", version) }
+  /^source = / && name != "" {
+    source = $3
+    gsub(/"/, "", source)
+    if (source ~ /^registry\+/) {
+      print "v" version
+    } else if (source ~ /^git\+https:\/\/github\.com\/ironflowx\/foundation(\?[^#]*)?#[0-9a-f]+$/) {
+      sub(/.*#/, "", source)
+      print source
+    } else {
+      print "unsupported " source
+    }
+  }
 ' Cargo.lock | sort -u)
-if [ -z "$versions" ] || [ "$(wc -l <<<"$versions")" -ne 1 ]; then
-  echo "vendored: Cargo.lock pins foundation at '${versions//$'\n'/ }', not at one version"
+if [ -n "$pins" ] && [ "$(wc -l <<<"$pins")" -eq 1 ] && [[ $pins != unsupported* ]]; then
+  rev=$pins
+else
+  echo "vendored: Cargo.lock pins foundation at '${pins//$'\n'/, }', not at one version or one commit"
   exit 1
 fi
-rev=v$versions
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 status=0

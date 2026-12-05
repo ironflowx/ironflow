@@ -79,6 +79,16 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("XPL-013", "the run of XPL-018"),
     ("XPL-018", ""),
     ("XPL-021", "to be retried, and the run was relabelled"),
+    // sleep.feature: each case that runs through the door moves the clock to a due time or checks
+    // one against it; against the binary, each failed.
+    ("TMR-001", ""),
+    ("TMR-002", ""),
+    ("TMR-003", ""),
+    ("TMR-005", ""),
+    ("TMR-009", ""),
+    ("TMR-010", ""),
+    ("XPL-022", ""),
+    ("XPL-026", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
