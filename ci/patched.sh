@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: ci/patched.sh <path-to-foundation>
 # Checks that every foundation crate Cargo resolves for this workspace is built from the checkout
-# at <path>, as ci/conformance.sh's [patch.crates-io] means it to be: a checkout whose version the
+# at <path>, as ci/conformance.sh's [patch] means it to be: a checkout whose version the
 # lock cannot take would otherwise leave the published crates in its place, unnoticed.
 set -euo pipefail
 cd "$(dirname "$0")/.."

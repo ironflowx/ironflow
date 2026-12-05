@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Usage: ci/conformance.sh <path-to-foundation>
 # Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
-# checkout at <path>, in place of the crates.io version Cargo.toml pins, through a [patch.crates-io]
-# in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored
+# checkout at <path>, in place of the crates.io version Cargo.toml pins (or the foundation commit,
+# while an app pair waits for foundation to publish), through a [patch] of that source in a
+# temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored
 # test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten with
 # <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
 # pin. Cargo.lock and the vendored files are restored on exit. The build goes to
@@ -64,8 +65,13 @@ crates=()
 while read -r crate; do
   [ -d "crates/$crate" ] || crates+=("$crate")
 done < <(sed -n 's/^name = "\(ironflowx[a-z-]*\)"$/\1/p' Cargo.lock | sort -u)
+# The source Cargo.lock takes foundation from: a git commit during an app pair, else crates.io.
+source="crates-io"
+if grep -q '^source = "git+https://github.com/ironflowx/foundation?' Cargo.lock; then
+  source='"https://github.com/ironflowx/foundation"'
+fi
 {
-  echo '[patch.crates-io]'
+  echo "[patch.$source]"
   for crate in "${crates[@]}"; do
     echo "$crate = { path = \"$foundation/crates/$crate\" }"
   done

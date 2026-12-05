@@ -966,6 +966,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("fork.feature", 21),
     ("relabel.feature", 14),
     ("explain.feature", 25),
+    ("sleep.feature", 12),
 ];
 
 /// Foundation's count of cases on the engine and through its door.
@@ -973,8 +974,8 @@ type Counts = (usize, usize);
 
 /// Foundation's run files: foundation's count of the cases that pass through its door, an outline
 /// once per example, and of the `@pending` ones, which must not pass, and how many of the first
-/// need the scenario's clock (`adapter::CLOCK`), so do not run here. At foundation 0.5.0 none is
-/// pending.
+/// need the scenario's clock (`adapter::CLOCK`), so do not run here. From foundation
+/// 0.6 some are pending.
 const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
     (
         "functions.feature",
@@ -1008,6 +1009,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         runs::EXPLAIN_PENDING,
         9,
     ),
+    ("sleep.feature", runs::SLEEP_RUNS, runs::SLEEP_PENDING, 8),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");
 

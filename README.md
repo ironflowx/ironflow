@@ -106,6 +106,8 @@ All three are unpublished. The design is in [`docs/architecture.md`](docs/archit
 
 Foundation comes from crates.io, at the version the root `Cargo.toml` names and `Cargo.lock` pins, and CI tests that pin; a release here depends on crates.io versions only. The binary carries foundation's release number until 1.0.0: `v0.5.0` is built on foundation 0.5.0, and the app skips 0.4.0 ([#35](https://github.com/ironflowx/ironflow/issues/35)).
 
+While an app pair waits for foundation to publish (foundation's D122), `Cargo.toml` pins a foundation commit instead, by `git` and `rev`, and `ci/vendored.sh` checks `vendor/foundation/` against that commit. A sibling checkout then stands in through `[patch."https://github.com/ironflowx/foundation"]` rather than `[patch.crates-io]`. The pin returns to crates.io when foundation publishes; no release is made from a commit pin.
+
 A change that touches both repositories lands as two PRs: first foundation, then, once foundation publishes it, the pin bump here. To bump the pin, replace the version in the root `Cargo.toml`, `ci/fixtures/engine-dep/Cargo.toml` and `ci/fixtures/engine-dep/renamed/Cargo.toml`, and run `cargo update -p ironflowx-core` (any one foundation crate; they move together) at the root and in `ci/fixtures/engine-dep/`. Refresh `vendor/foundation/` from foundation's `v<version>` tag, which `ci/vendored.sh` checks against. Until it publishes, a change can be built against a foundation checkout, below. Leave the links in `docs/` alone: they name the commit the docs were copied from. The exception is the links to foundation's Errors section, which name the commit that last changed the error kinds: move them when the kinds change.
 
 ### Working on foundation too
