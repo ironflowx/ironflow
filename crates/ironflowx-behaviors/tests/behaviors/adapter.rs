@@ -99,6 +99,19 @@ pub const CLOCK: &[(&str, &str)] = &[
     // clock does not move, and the test holds no engine of the binary's to fire.
     ("TMR-030", ""),
     ("TMR-031", ""),
+    // Each step timeout case that fires, or checks a `timeout_at` against the scenario's clock;
+    // against the binary, each failed (foundation#361).
+    ("TMR-020", ""),
+    ("TMR-021", ""),
+    ("TMR-022", ""),
+    ("TMR-023", ""),
+    ("TMR-026", "timeout_at 10 seconds after the begin"),
+    ("TMR-026", "timeout_at 30 seconds after the begin"),
+    ("TMR-026", "timeout_at 60 seconds after the begin"),
+    ("TMR-027", ""),
+    ("TMR-029", ""),
+    ("TMR-034", ""),
+    ("XPL-023", ""),
 ];
 
 /// Whether a case of foundation's run files runs against the binary: not `@local`, and not in

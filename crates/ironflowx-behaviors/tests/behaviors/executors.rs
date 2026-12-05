@@ -175,6 +175,7 @@ impl Executors {
             first_delay_seconds: None,
             max_delay_seconds: None,
             run_timeout_seconds: None,
+            step_timeout_seconds: None,
         };
         self.client()
             .put_function(&self.admin(), request)
