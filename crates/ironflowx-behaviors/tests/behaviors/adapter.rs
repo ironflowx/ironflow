@@ -40,7 +40,7 @@ pub const SERVED: usize = BINARIES;
 /// clock; the binary keeps the machine's, which no test moves. Each is an ID and, for an outline,
 /// text of one of its example's steps. At the pin, through foundation's door opened on the
 /// machine's clock instead, each of these but XPL-017 failed and every other case passed. TMR-006's
-/// row is the exception the comment on it gives: it passes against the binary until 2027-01-16.
+/// row and XPL-025 are the exceptions the comments on them give: each passes against the binary.
 pub const CLOCK: &[(&str, &str)] = &[
     ("FUN-014", ""),
     ("EXE-002", ""),
@@ -113,8 +113,8 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-034", ""),
     ("XPL-023", ""),
     // The rest of the run timeout: each fires, or reads a deadline against the scenario's clock
-    // (foundation#359). XPL-025 checks its explanation before the fire with the clock past the
-    // deadline, which the binary's clock never reaches.
+    // (foundation#359). XPL-025 passes against the binary, but proves nothing there: it explains a
+    // run meant to be past its deadline, and the binary's clock is a minute short of it (run).
     ("TMR-032", ""),
     ("TMR-035", ""),
     ("TMR-036", ""),
