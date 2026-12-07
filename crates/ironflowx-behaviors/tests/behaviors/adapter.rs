@@ -62,6 +62,9 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("JRN-003", ""),
     ("JRN-004", ""),
     ("JRN-012", ""),
+    // Its read is sent once the scenario's clock signals the read's admissions, which the binary's
+    // engine, on the machine's clock in another process, never does (foundation#384).
+    ("JRN-021", ""),
     ("FRK-001", ""),
     ("FRK-010", ""),
     ("FRK-014", ""),

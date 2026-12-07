@@ -948,9 +948,15 @@ async fn fork_whole_or_none() {
         let mut host = data.serve(None);
         let client = host.ready().await;
         let listed = runs(&client, auth, None).await;
+        // As it was, but for the one `forked` entry a fork appends to its journal (foundation#384).
+        let forked = u32::from(point != FaultPoint::BeforeAppend);
+        let journal_length = ended.journal_length + forked;
         assert_eq!(
             get_run(&client, auth, source).await,
-            ended,
+            Run {
+                journal_length,
+                ..ended.clone()
+            },
             "{}: the source is as it was (OPR-6)",
             point.name()
         );

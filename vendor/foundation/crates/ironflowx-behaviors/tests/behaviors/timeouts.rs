@@ -97,8 +97,10 @@ impl Runs {
     }
 
     /// Moves the clock a millisecond past the begin's deadline, the effective one with a lease no
-    /// longer than the timeout, begun after the open, and fires: the step is retried, which a
-    /// deadline the lease still protects would fail.
+    /// longer than the timeout, begun after the open, and fires: the attempt fails with
+    /// `ironflowx.step_timed_out` and the run is queued, retried while attempts remain, or due now
+    /// with the failure recorded for a final timeout (a `once` step, or one on its last attempt);
+    /// a deadline the lease still protects would leave the run running.
     async fn times_out(&mut self) {
         let deadline = self.timeouts.timeout_at.expect("a deadline");
         self.clock
@@ -136,6 +138,7 @@ impl Runs {
         for run_id in runs {
             let req = GetRunRequest {
                 run_id: run_id.clone(),
+                ..GetRunRequest::default()
             };
             let run = self.ops().get_run(&bootstrap, req).await.unwrap();
             read.push((run.status, run.error.and_then(|e| e.code)));
@@ -729,6 +732,7 @@ async fn fork_deadline(w: &mut Runs, seconds: i64) {
     let operator = w.builder().await;
     let req = GetRunRequest {
         run_id: fork.clone(),
+        ..GetRunRequest::default()
     };
     let run = w.ops().get_run(&operator, req).await.unwrap();
     assert_eq!(
