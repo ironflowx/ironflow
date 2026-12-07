@@ -62,6 +62,10 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("JRN-003", ""),
     ("JRN-004", ""),
     ("JRN-012", ""),
+    // Its waiting read is sent first, and the step's outcome only once the scenario's clock has
+    // signalled two admissions of that read, which the binary's engine, on the machine's clock in
+    // another process, never does (foundation#384).
+    ("JRN-021", ""),
     ("FRK-001", ""),
     ("FRK-010", ""),
     ("FRK-014", ""),

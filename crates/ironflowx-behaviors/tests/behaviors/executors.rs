@@ -207,7 +207,10 @@ impl Executors {
 
     async fn get_run(&self) -> Run {
         let run_id = self.run.clone().expect("a run");
-        let request = GetRunRequest { run_id };
+        let request = GetRunRequest {
+            run_id,
+            ..GetRunRequest::default()
+        };
         self.client().get_run(&self.admin(), request).await.unwrap()
     }
 

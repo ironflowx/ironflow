@@ -962,7 +962,7 @@ const SCENARIOS: &[(&str, usize)] = &[
     ("tenancy.feature", 40),
     ("functions.feature", 19),
     ("execution.feature", 51),
-    ("journal.feature", 19),
+    ("journal.feature", 25),
     ("fork.feature", 21),
     ("relabel.feature", 14),
     ("explain.feature", 25),
@@ -994,7 +994,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         "journal.feature",
         runs::JOURNAL_RUNS,
         runs::JOURNAL_PENDING,
-        4,
+        5,
     ),
     // Foundation's runner writes the fork counts in place.
     ("fork.feature", (23, 23), (0, 0), 4),

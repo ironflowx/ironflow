@@ -483,6 +483,12 @@ fn replays(journal: &[JournalEntry], run: &Run) {
         "the journal of {} replays to its run's attribution, due time and lost leases",
         run.run_id
     );
+    assert_eq!(
+        run.journal_length,
+        journal.last().map_or(0, |entry| entry.number),
+        "the journal length of {} is its last entry's number",
+        run.run_id
+    );
 }
 
 /// A finished run: complete, each of its three steps recorded once and in order, its output the
@@ -948,14 +954,21 @@ async fn fork_whole_or_none() {
         let mut host = data.serve(None);
         let client = host.ready().await;
         let listed = runs(&client, auth, None).await;
+        // As it was, but for the one `forked` entry a fork appends to its journal (foundation#384).
+        let forked = u32::from(point != FaultPoint::BeforeAppend);
+        let journal_length = ended.journal_length + forked;
+        let recovered = get_run(&client, auth, source).await;
         assert_eq!(
-            get_run(&client, auth, source).await,
-            ended,
-            "{}: the source is as it was (OPR-6)",
+            recovered,
+            Run {
+                journal_length,
+                ..ended.clone()
+            },
+            "{}: the source is as it was, but for a made fork's entry in its journal (OPR-6)",
             point.name()
         );
         let source_journal = journal(&client, auth, source).await;
-        replays(&source_journal, &ended);
+        replays(&source_journal, &recovered);
         if point == FaultPoint::BeforeAppend {
             let Err(cli) = answered else { unreachable!() };
             let (status, output) = cli.finish();
