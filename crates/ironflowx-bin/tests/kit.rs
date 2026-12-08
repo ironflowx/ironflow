@@ -1,0 +1,284 @@
+//! The executor test kit: `ironflowx kit` against `tests/kit/subject.py`, which follows the
+//! protocol, and against the same subject with `--broken`, which breaks one rule per scenario.
+
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use serde_json::Value;
+
+/// Each scenario, in the kit's order, with the `docs/protocol.md` anchor it checks and how what
+/// the kit observes of the broken subject begins: the flaw the scenario is there to catch.
+const SCENARIOS: [(&str, &str, &str); 12] = [
+    (
+        "crash",
+        "#begin-completed",
+        "execution 2 reported step 1 again, though its BeginStep answered completed",
+    ),
+    (
+        "once",
+        "#steps",
+        "BeginStep of the script's once step did not send once",
+    ),
+    (
+        "lost-lease",
+        "#conflict-lease",
+        "after Conflict the subject sent CompleteRun on its lease",
+    ),
+    (
+        "long-step",
+        "#lease",
+        "no Heartbeat that renews the lease while the step works within 10 s",
+    ),
+    (
+        "retry",
+        "#fail-step-retry",
+        "after retry the subject sent BeginStep on its lease",
+    ),
+    (
+        "final-failure",
+        "#fail-step-failed",
+        "the run ended completed with {\"done\": \"b\"} with 2 steps begun, not failed by step 1's",
+    ),
+    (
+        "sleep",
+        "#begin-sleeping",
+        "after sleeping the subject sent ReleaseRun on its lease",
+    ),
+    (
+        "relabel",
+        "#conflict-lease",
+        "after Conflict the subject sent BeginStep on its lease",
+    ),
+    (
+        "step-timeout",
+        "#conflict-lease",
+        "after Conflict the subject sent BeginStep on its lease",
+    ),
+    ("drain", "#unavailable-drain", "the subject claimed again "),
+    (
+        "lost-answer",
+        "#lost-answer",
+        "no call of the subject on its lease after the answer it lost within 20 s",
+    ),
+    (
+        "label",
+        "#claim",
+        "a ClaimRun named kit@v1,kit@v2, when IRONFLOWX_FUNCTIONS is kit@v1",
+    ),
+];
+
+struct Kit {
+    code: Option<i32>,
+    stdout: String,
+    lines: Vec<Value>,
+    stderr: String,
+}
+
+impl Kit {
+    /// The `(scenario, result, rule)` of each line.
+    fn results(&self) -> Vec<(&str, &str, &str)> {
+        let lines = self.lines.iter();
+        lines
+            .map(|l| (text(l, "scenario"), text(l, "result"), text(l, "rule")))
+            .collect()
+    }
+}
+
+fn text<'a>(line: &'a Value, field: &str) -> &'a str {
+    line[field].as_str().expect("a string")
+}
+
+fn kit(options: &[&str], subject: &[&str]) -> Kit {
+    let mut arguments = vec!["kit"];
+    arguments.extend(options);
+    arguments.push("--");
+    arguments.extend(subject);
+    ironflowx(&arguments)
+}
+
+fn ironflowx(arguments: &[&str]) -> Kit {
+    let output = Command::new(env!("CARGO_BIN_EXE_ironflowx"))
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    Kit {
+        code: output.status.code(),
+        lines: stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect(),
+        stdout,
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+const SUBJECT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/subject.py");
+
+/// One run of the whole kit against each subject, shared by the tests that read it.
+static FOLLOWS: LazyLock<Kit> = LazyLock::new(|| kit(&[], &["python3", SUBJECT]));
+static BROKEN: LazyLock<Kit> = LazyLock::new(|| kit(&[], &["python3", SUBJECT, "--broken"]));
+
+#[test]
+fn a_subject_that_follows_the_protocol_passes_every_scenario() {
+    let expected: Vec<_> = SCENARIOS
+        .iter()
+        .map(|(s, rule, _)| (*s, "pass", *rule))
+        .collect();
+    assert_eq!(FOLLOWS.results(), expected, "{}", FOLLOWS.stderr);
+    assert_eq!(FOLLOWS.code, Some(0), "{}", FOLLOWS.stderr);
+}
+
+#[test]
+fn a_broken_subject_fails_every_scenario_and_each_names_its_rule() {
+    let expected: Vec<_> = SCENARIOS
+        .iter()
+        .map(|(s, rule, _)| (*s, "fail", *rule))
+        .collect();
+    assert_eq!(BROKEN.results(), expected, "{}", BROKEN.stderr);
+    // Each fails by the flaw it is there to catch, not by a subject that only went away.
+    for (line, (scenario, _, flaw)) in BROKEN.lines.iter().zip(SCENARIOS) {
+        let observed = text(line, "observed");
+        assert!(observed.starts_with(flaw), "{scenario}: {observed}");
+    }
+    assert_eq!(BROKEN.code, Some(1), "{}", BROKEN.stderr);
+}
+
+#[test]
+fn a_line_holds_its_five_fields_in_order_and_a_failure_what_was_observed() {
+    for line in BROKEN.stdout.lines() {
+        let at = |field: &str| line.find(&format!("\"{field}\":")).expect(field);
+        let order = ["scenario", "result", "expected", "observed", "rule"].map(at);
+        assert!(order.is_sorted() && order[0] == 1, "{line}");
+    }
+    let fields = |kit: &'static Kit, field| kit.lines.iter().map(move |line| text(line, field));
+    assert!(fields(&BROKEN, "expected").eq(fields(&FOLLOWS, "expected")));
+    assert!(fields(&BROKEN, "expected").all(|expected| !expected.is_empty()));
+    let once = &BROKEN.lines[1];
+    let observed = "BeginStep of the script's once step did not send once";
+    assert_eq!(text(once, "observed"), observed);
+    // The summary for people says the same, and where the rules are.
+    let summary = format!("kit: once: FAIL #steps: {observed}\n");
+    assert!(BROKEN.stderr.contains(&summary), "{}", BROKEN.stderr);
+    assert!(
+        BROKEN
+            .stderr
+            .contains("kit: 0 of 12 scenarios passed; the rules are in https://")
+    );
+    assert!(
+        FOLLOWS
+            .stderr
+            .contains("kit: 12 of 12 scenarios passed; the rules are in https://")
+    );
+}
+
+/// The subject here exits at once, so each scenario that runs fails as soon as it looks.
+#[test]
+fn protocol_skips_the_scenarios_of_later_releases() {
+    let kit = kit(&["--protocol", "0.5"], &["true"]);
+    let results: Vec<_> = kit
+        .results()
+        .iter()
+        .map(|(s, result, _)| (*s, *result))
+        .collect();
+    let expected: Vec<_> = SCENARIOS
+        .iter()
+        .map(|(s, _, _)| match *s {
+            "sleep" | "step-timeout" => (*s, "skipped"),
+            _ => (*s, "fail"),
+        })
+        .collect();
+    assert_eq!(results, expected, "{}", kit.stderr);
+    let sleep = &kit.lines[6];
+    let skipped = "skipped: it tests the protocol of 0.6, after --protocol 0.5";
+    assert_eq!(text(sleep, "observed"), skipped);
+    let relabel = text(&kit.lines[7], "observed");
+    assert!(
+        relabel.starts_with("the subject exited (exit status: 0) before "),
+        "{relabel}"
+    );
+    assert_eq!(kit.code, Some(1));
+    assert!(
+        kit.stderr.contains("kit: 0 of 10 scenarios passed"),
+        "{}",
+        kit.stderr
+    );
+}
+
+fn envelope(kit: &Kit) -> Value {
+    let last = kit.stderr.lines().last().expect("an envelope");
+    serde_json::from_str(last).expect("the envelope")
+}
+
+#[test]
+fn a_subject_that_cannot_start_and_a_bad_command_line_are_usage_errors() {
+    let missing = kit(&[], &["/nonexistent/kit-subject"]);
+    assert_eq!((missing.code, missing.stdout.as_str()), (Some(2), ""));
+    let message = text(&envelope(&missing), "message").to_owned();
+    assert!(
+        message.starts_with("cannot start the subject, /nonexistent/kit-subject: "),
+        "{message}"
+    );
+
+    let early = kit(&["--protocol", "0.3"], &["true"]);
+    assert_eq!((early.code, early.stdout.as_str()), (Some(2), ""));
+    let message = text(&envelope(&early), "message").to_owned();
+    assert!(
+        message.contains("the step protocol began in release 0.4"),
+        "{message}"
+    );
+
+    for arguments in [&["kit"][..], &["kit", "--"], &["kit", "true"]] {
+        let no_subject = ironflowx(arguments);
+        assert_eq!(
+            (no_subject.code, no_subject.stdout.as_str()),
+            (Some(2), ""),
+            "{arguments:?}"
+        );
+        assert_eq!(envelope(&no_subject)["code"], "invalid", "{arguments:?}");
+    }
+}
+
+/// A subject is the leader of its own process group, so a signal to the kit's does not reach
+/// it: the kit ends it.
+#[test]
+fn a_signal_to_the_kit_ends_its_subject_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    // A subject that says which process it is, then never claims.
+    let subject = r#"echo $$ >"$0.tmp" && mv "$0.tmp" "$0" && exec sleep 600"#;
+    // Its output goes to files: a subject that outlived the kit would hold a pipe open.
+    let (out, err) = (dir.path().join("out"), dir.path().join("err"));
+    let mut kit = Command::new(env!("CARGO_BIN_EXE_ironflowx"))
+        .args(["kit", "--", "sh", "-c", subject])
+        .arg(&pid_file)
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let late = Instant::now() + Duration::from_secs(10);
+    let subject = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            break Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        }
+        assert!(Instant::now() < late, "the subject did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    kill_process(Pid::from_child(&kit), Signal::TERM).unwrap();
+    let status = kit.wait().unwrap();
+    let outlived = test_kill_process(subject).is_ok();
+    if outlived {
+        kill_process(subject, Signal::KILL).unwrap();
+    }
+    assert!(!outlived, "the subject outlived the kit");
+    let stderr = std::fs::read_to_string(&err).unwrap();
+    assert_eq!(status.code(), Some(8), "{stderr}");
+    let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    let message = "a signal stopped the kit before every scenario ran";
+    assert_eq!(envelope["message"], message, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+}

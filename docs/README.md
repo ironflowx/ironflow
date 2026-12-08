@@ -6,6 +6,6 @@ The binary and the CLI as they are now. Each PR that changes them updates these 
 |---|---|
 | [`architecture.md`](architecture.md) | The crates here, the call path in front of the engine, the host and the CLI |
 | [`decisions.md`](decisions.md) | The decisions behind them, with their foundation numbers |
-| [`executors.md`](executors.md) | The executor loop and its rules, and the two reference executors in `examples/` |
+| [`executors.md`](executors.md) | The executor loop and its rules, the two reference executors in `examples/`, and the executor test kit, `ironflowx kit`, with its kit subject contract |
 | [`invariants.md`](invariants.md) | Serving properties and their proofs, including the server crash test |
 | [`behaviors/`](behaviors/README.md) | The executable scenarios and how they run against the binary |

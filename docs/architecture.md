@@ -14,7 +14,7 @@ The `ironflowx` binary: `ironflowx serve`, the first host, which serves a founda
 
 | Crate | Is | Depends on |
 |---|---|---|
-| `ironflowx-bin` | The `ironflowx` binary and its host | `ironflowx-cli`; from foundation `ironflowx-doors` (`http`), `ironflowx-operations`, `ironflowx-proto` and `ironflowx-core`. The host reaches the ledger, control plane, event rules and credentials through the engine (`ci/no-host-engine-deps.sh`) |
+| `ironflowx-bin` | The `ironflowx` binary, its host and the [executor test kit](#executor-test-kit) | `ironflowx-cli`; from foundation `ironflowx-doors` (`http`), `ironflowx-operations`, `ironflowx-proto` and `ironflowx-core`. The host reaches the ledger, control plane, event rules and credentials through the engine (`ci/no-host-engine-deps.sh`) |
 | `ironflowx-cli` | The CLI: the generated commands, `describe` and `version` | From foundation `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1, `ci/no-engine-deps.sh`); at build time, `ironflowx-codegen`, which generates the commands from the proto (D52) |
 | `ironflowx-behaviors` | Runs the behavior scenarios against the binary (D20) | Dev-dependencies only |
 
@@ -133,11 +133,11 @@ Host errors use the same table as the CLI, from `ErrorKind::exit_code()`.
 
 | Exit | Kind | Host outcome |
 |---|---|---|
-| 0 | Success | Stopped by a signal |
-| 1 | `internal` | Engine or ledger format, orphaned engine, missing ledger, wrong incarnation, corrupt ledger, data directory creation failure, failed pre-mint probe, key-file publication or recovery output failure, signal registration failure. A second signal also exits 1 immediately |
-| 2 | `invalid` | Bad settings, malformed or unreadable seed, a directory belonging to a ledger, a seed conflict, stale `admin.key`, bind error other than address in use, recovery with a missing data directory, unfinished bootstrap or occupied file destination |
+| 0 | Success | `serve` stopped by a signal. Every scenario of `ironflowx kit` that ran passed |
+| 1 | `internal` | A scenario of `ironflowx kit` failed: no envelope, and its line on stdout says what failed (A1). Engine or ledger format, orphaned engine, missing ledger, wrong incarnation, corrupt ledger, data directory creation failure, failed pre-mint probe, key-file publication or recovery output failure, signal registration failure. A second signal also exits 1 immediately |
+| 2 | `invalid` | Bad settings, malformed or unreadable seed, a directory belonging to a ledger, a seed conflict, stale `admin.key`, bind error other than address in use, recovery with a missing data directory, unfinished bootstrap or occupied file destination, a kit subject that cannot start |
 | 3–7, 9 | [Call errors](https://github.com/ironflowx/foundation/blob/74183efff1af20b16a275b0dc2f39d59bc40b58c/docs/architecture.md#errors) | Calls only |
-| 8 | `unavailable` | Address in use, engine or ledger lock or I/O error, control-plane fault during serve startup or recovery, destination lookup error, a ledger fault before close |
+| 8 | `unavailable` | Address in use, engine or ledger lock or I/O error, control-plane fault during serve startup or recovery, destination lookup error, a ledger fault before close, `ironflowx kit` stopped by a signal |
 
 **Recovering an admin key.** Run `ironflowx recover-key` with access to the data directory. It uses
 `--data-dir`, then `IRONFLOWX_DATA_DIR`, then `./.ironflowx`. It works with or without a running
@@ -155,13 +155,28 @@ file, the first successful link wins. The loser exits 1 and leaves the winner's 
 **Seed generation.** `ironflowx seed generate` prints one JSON object with `key` and `key_id`.
 It indents the object on a terminal. It opens no engine and writes no file.
 
+## Executor test kit
+
+`ironflowx kit [--protocol <release>] -- <subject command…>` checks that an executor follows the protocol (A1). [`executors.md`](executors.md#the-executor-test-kit) has what it asks of a kit subject, its scenarios and its output; this is how it is built, in `crates/ironflowx-bin/src/kit/`.
+
+| Part | Is |
+|---|---|
+| World (`world.rs`) | One scenario's engine and what the scenario does to it. `Engine::open` on a fresh temporary directory with the offset clock and no seed; the kit's own calls go to the engine in process, as the embedder `kit` (D121), so they pass no door. The engine is served on `127.0.0.1:0` by the host's accept loop and foundation's door, HTTP/1.1 and cleartext HTTP/2, with no log. Closing a world stops its subjects, begins the engine's drain, drains the door for up to 1 second and closes the engine |
+| Offset clock (`clock.rs`) | An `ironflowx_core::Clock`: the host clock plus an offset that only grows. A jump adds to the offset, calls `Engine::fire_due` with the most a fire takes, so a timeout past its deadline fires at once, and emits one event, `kit.clock_jumped`: a waiting claim sleeps by the machine's time until its run is due, and a commit wakes it to read the clock |
+| Log of the calls (`log.rs`) | An `Operations` between the door and the engine that keeps each `ExecutionService` call: the key that sent it, when it arrived, its request, and its answer and when that was given. Every other operation passes through unrecorded. Each subject process has its own key, so a call names its process |
+| Lost reply (`world.rs`) | A layer over the door's router that answers 502 in place of the first 200 the engine gives one operation, as foundation's replay tests do (D124): the call ran and its caller has no answer of the engine's |
+| Subject (`subject.rs`) | A process of the subject's command, the leader of a new process group, with the contract's three variables, stdin closed and stdout joined to the kit's stderr. SIGKILL, SIGSTOP and SIGCONT go to the group and SIGTERM to the leader. An exit is seen without reaping the process, so the group's ID is still its own when the kit kills what the subject left running; a subject gets 5 seconds to exit after SIGTERM. Dropping it kills its group |
+| Scenarios (`scenarios.rs`) | Each scenario's step script, what the kit does to the subject, and what it reads from `GetRun` and the log. Each names its release and its rule's anchor in foundation's `docs/protocol.md`, linked at the pinned commit until a foundation tag has the page |
+
+The scenarios run one after another, each in a world of its own, so a drain, which is for good, and whatever a failed scenario leaves behind stay in it. A failure of the kit itself, as against a failed scenario, ends the run with the envelope and its kind's exit code: `invalid` for a subject that cannot start, `internal` for its engine or output, `unavailable` after SIGINT or SIGTERM, which first ends the scenario in hand and its subjects. A scenario that fails makes the exit code 1 with no envelope: its line on stdout says what failed.
+
 ## CLI
 
 `ironflowx <command>` calls an engine and prints what it answers. An agent in a shell branches on the exit code and reads JSON (D64, D65).
 
 | Part | Rule |
 |---|---|
-| Commands | One per method of the proto, generated (D52): `environments list`, `events emit`, `events emit-batch`, `events get`, `events list`, `keys create`, `keys list`, `keys revoke`, `whoami`, `functions put`, `functions get`, `functions list`, `runs start`, `runs fork`, `runs get`, `runs list`, `runs journal`, `runs relabel`, `runs explain`, `executions claim`, `executions begin-step`, `executions complete-step`, `executions fail-step`, `executions complete`, `executions fail`, `executions heartbeat` and `executions release`. Hand-written: `describe` and `version` here, `serve`, `recover-key` and `seed generate` in the host |
+| Commands | One per method of the proto, generated (D52): `environments list`, `events emit`, `events emit-batch`, `events get`, `events list`, `keys create`, `keys list`, `keys revoke`, `whoami`, `functions put`, `functions get`, `functions list`, `runs start`, `runs fork`, `runs get`, `runs list`, `runs journal`, `runs relabel`, `runs explain`, `executions claim`, `executions begin-step`, `executions complete-step`, `executions fail-step`, `executions complete`, `executions fail`, `executions heartbeat` and `executions release`. Hand-written: `describe` and `version` here, `serve`, `recover-key`, `seed generate` and `kit` in the host |
 | Engine | `--url`, else `IRONFLOWX_URL`, else `http://127.0.0.1:9310`. `https://` too, for an engine behind a TLS proxy ([Wire](https://github.com/ironflowx/foundation/blob/1fc3d0e38f0442151ef5701ed08e37435c27fff3/docs/architecture.md#wire)) |
 | Key | `--key-file <path>`, else `IRONFLOWX_KEY`, else none, with surrounding whitespace trimmed. Nothing else: the CLI never reads `admin.key` unasked (D61). No key, and an empty one, is a call with no key, which the engine refuses; a file or a variable that is there and empty is still the one that was given. Text that is not UTF-8 is a malformed key |
 | Arguments | A flag for each scalar field of the request, its name in kebab case (`--event-id`); the flag of a repeated field may be repeated (`--scopes read --scopes write`), and a field that holds messages has none. Its value is what wire JSON reads from a string (text, a number, an RFC 3339 time); a `bool` field's flag takes no value: given, it sends `true` (`--once`), and absent, the field is absent. A value its field does not take is a usage error that names the flag, but for what the wire mapping or the engine refuses (a limit of 0, an unknown scope). A `json_text` field takes JSON text, also text that begins with `-`, or `@<file>`, the file's text, and sends it byte for byte. Any other value that begins with `-` is given after `=`: `--label=-x`. A field without its flag is absent |
@@ -206,12 +221,13 @@ Foundation's crates and their dependencies are in [foundation's "Depends on"](ht
 
 | Crate | Version | Used | Relied on |
 |---|---|---|---|
-| `serde_json` | Pinned exactly, as foundation pins it (D26): Cargo resolves one version for both | `ironflowx-cli`: `--json` and the printed answer | |
+| `serde_json` | Pinned exactly, as foundation pins it (D26): Cargo resolves one version for both | `ironflowx-cli`: `--json` and the printed answer. `ironflowx-bin`: the kit's step scripts and its lines | |
 | `serde_core` | A caret range | `ironflowx-cli`: the JSON visitor of `--json` (D12) | |
 | `tokio` | A caret range (D26) | The host's runtime, listener and signals; the CLI's runtime | |
 | `axum` | A caret range | `ironflowx-bin`: serves the door's router | |
 | `hyper`, `hyper-util` | Caret ranges | `ironflowx-bin`: the accept loop. `hyper-util` also `ironflowx-proto`'s `client` | hyper times an HTTP/1.1 head with the `Timer` it is given. The error of a connection that never opened `is_connect`, and no other is; `connectrpc` keeps it as its error's source. With another `hyper-util` than `connectrpc`'s, rule 3 ([Wire](https://github.com/ironflowx/foundation/blob/1fc3d0e38f0442151ef5701ed08e37435c27fff3/docs/architecture.md#wire)) would end as rule 2 |
 | `clap` | Pinned exactly, in two unpublished crates: a later one could keep its tracing and drop the backtrace that shows it, silently | `ironflowx-cli`, `ironflowx-bin`: the command line | A usage error's message is its text before the usage, if its context has one, and the footer, each by its last `\n\nUsage: ` and `\n\nFor more information`. With its `debug` feature, and only then, an error made from no text prints more than `error: `: a backtrace, by which `parse` knows that clap would print the arguments (TEN-3) |
-| `tracing`, `tracing-subscriber`, `tempfile` | Caret ranges | `ironflowx-bin`: the log, the temporary key file | |
+| `tracing`, `tracing-subscriber`, `tempfile` | Caret ranges | `ironflowx-bin`: the log, the temporary key file, the kit's data directories | |
+| `rustix` | A caret range | `ironflowx-bin`: the kit's signals to a subject's process group, and its look at a subject's exit without reaping it | `waitid` with `WNOWAIT` leaves an exited child a zombie, so its process ID, which is its group's, is not reused before the kit signals the group. macOS also reports a stopped child there, which the kit tells from an exit by the status |
 
 The decisions behind this design: [`decisions.md`](decisions.md).

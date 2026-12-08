@@ -5,6 +5,7 @@
 
 mod accept;
 mod key_file;
+pub mod kit;
 mod logging;
 mod recovery;
 
