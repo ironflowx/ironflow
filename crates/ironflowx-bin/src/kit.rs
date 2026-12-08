@@ -2,7 +2,8 @@
 //! executor follows the protocol (docs/executors.md, "The executor test kit").
 //!
 //! Each scenario gets a fresh engine, opened in process on a clock the kit can jump forward and
-//! served through the door on loopback, and drives the subject through the kit subject contract.
+//! served through the door on loopback, and drives the subject through the kit subject contract
+//! (A1).
 
 mod clock;
 mod log;
@@ -25,7 +26,8 @@ use scenarios::Scenario;
 use world::{Halt, World};
 
 /// The rules a failure's anchor is in: foundation's `docs/protocol.md`, at the commit the root
-/// `Cargo.toml` pins until a foundation tag includes the page.
+/// `Cargo.toml` pins until a foundation tag includes the page. A test holds the three together:
+/// this, the pin, and the links in `docs/executors.md`.
 const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md";
 
 /// A foundation release, whose protocol a subject targets: `0.4`, the first with the step
@@ -146,11 +148,11 @@ async fn run_scenarios(
     let (mut ran, mut passed) = (0, 0);
     for scenario in Scenario::ALL {
         let outcome = match protocol {
-            Some(target) if scenario.protocol() > target => Outcome::Skipped(format!(
+            Some(target) if scenario.protocol > target => Outcome::Skipped(format!(
                 "skipped: it tests the protocol of {}, after --protocol {target}",
-                scenario.protocol()
+                scenario.protocol
             )),
-            _ => play(*scenario, command.clone()).await?,
+            _ => play(scenario, command.clone()).await?,
         };
         if !matches!(outcome, Outcome::Skipped(_)) {
             ran += 1;
@@ -158,7 +160,7 @@ async fn run_scenarios(
         if matches!(outcome, Outcome::Pass(_)) {
             passed += 1;
         }
-        report(*scenario, &outcome)?;
+        report(scenario, &outcome)?;
     }
     let summary = format!("kit: {passed} of {ran} scenarios passed; the rules are in {PROTOCOL}");
     writeln!(io::stderr(), "{summary}").map_err(|e| unprinted(&e))?;
@@ -166,11 +168,11 @@ async fn run_scenarios(
 }
 
 /// One scenario in a world of its own.
-async fn play(scenario: Scenario, command: Arc<[OsString]>) -> Result<Outcome, OpError> {
+async fn play(scenario: &Scenario, command: Arc<[OsString]>) -> Result<Outcome, OpError> {
     let mut world = World::open(command).await?;
     let played = scenario.play(&mut world).await;
     for note in world.close().await {
-        let line = format!("kit: {}: {note}", scenario.name());
+        let line = format!("kit: {}: {note}", scenario.name);
         writeln!(io::stderr(), "{line}").map_err(|e| unprinted(&e))?;
     }
     match played {
@@ -180,21 +182,22 @@ async fn play(scenario: Scenario, command: Arc<[OsString]>) -> Result<Outcome, O
     }
 }
 
-/// The scenario's line on stdout, its fields in this order, and its line of the summary.
-fn report(scenario: Scenario, outcome: &Outcome) -> Result<(), OpError> {
-    let rule = scenario.rule();
+/// The scenario's line on stdout, its fields in this order, and its line of the summary. The
+/// line is one line on a terminal too, where D65 indents an answer (A1).
+fn report(scenario: &Scenario, outcome: &Outcome) -> Result<(), OpError> {
+    let rule = scenario.rule;
     let (Outcome::Pass(observed) | Outcome::Fail(observed) | Outcome::Skipped(observed)) = outcome;
     let text = |text: &str| serde_json::Value::from(text).to_string();
     let line = format!(
         "{{\"scenario\":{},\"result\":{},\"expected\":{},\"observed\":{},\"rule\":{}}}",
-        text(scenario.name()),
+        text(scenario.name),
         text(outcome.result()),
-        text(scenario.expected()),
+        text(scenario.expected),
         text(observed),
         text(rule),
     );
     writeln!(io::stdout(), "{line}").map_err(|e| unprinted(&e))?;
-    let name = scenario.name();
+    let name = scenario.name;
     let line = match outcome {
         Outcome::Fail(_) => format!("kit: {name}: FAIL {rule}: {observed}"),
         _ => format!("kit: {name}: {}", outcome.result()),
@@ -238,5 +241,39 @@ mod tests {
         }
         let early = "0.3".parse::<Release>().unwrap_err();
         assert_eq!(early, "the step protocol began in release 0.4");
+    }
+
+    /// A pin bump, or a scenario that changes, fails here until the page and the links follow.
+    #[test]
+    fn the_docs_link_each_scenarios_rule_at_the_foundation_commit_the_workspace_pins() {
+        let commit = PROTOCOL
+            .strip_prefix("https://github.com/ironflowx/foundation/blob/")
+            .and_then(|rest| rest.strip_suffix("/docs/protocol.md"))
+            .expect("the page at a commit");
+        let manifest = include_str!("../../../Cargo.toml");
+        assert!(
+            manifest.contains(&format!("rev = \"{commit}\"")),
+            "{commit}"
+        );
+        let docs = include_str!("../../../docs/executors.md");
+        let links = docs.matches("/docs/protocol.md").count();
+        assert_eq!(
+            docs.matches(PROTOCOL).count(),
+            links,
+            "a link at another commit"
+        );
+        for scenario in Scenario::ALL {
+            let Scenario {
+                name,
+                protocol,
+                rule,
+                ..
+            } = scenario;
+            let begins = format!("| `{name}` | {protocol} | ");
+            let row = docs.lines().find(|line| line.starts_with(&begins));
+            let row = row.unwrap_or_else(|| panic!("no row begins {begins}"));
+            let ends = format!("| [`{rule}`]({PROTOCOL}{rule}) |");
+            assert!(row.ends_with(&ends), "{row}");
+        }
     }
 }

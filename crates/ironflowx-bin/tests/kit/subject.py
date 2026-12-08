@@ -9,7 +9,7 @@ pairs IRONFLOWX_FUNCTIONS names from the engine at IRONFLOWX_URL with IRONFLOWX_
 run's input as a step script, and exits 0 on SIGTERM.
 
 With --broken it breaks one rule for each kit scenario, at the lines marked `flaw`, so that the
-kit must fail every scenario and name its rule.
+kit must fail every scenario and name its rule, and it exits 1 on SIGTERM, which the kit notes.
 """
 
 import json
@@ -164,9 +164,10 @@ class Turn:
                 raise Over
             if "failed" in answer:
                 if BROKEN:
-                    # flaw: goes on past a step's final failure.
-                    continue
-                self.ask("FailRun", failed_step=position)
+                    # flaw: ends the run with a failure of its own, not the step's recorded one.
+                    self.ask("FailRun", message="the subject's own failure", final=True)
+                else:
+                    self.ask("FailRun", failed_step=position)
                 raise Over
             if "completed" in answer:
                 output = answer["completed"].get("output", "null")
@@ -218,6 +219,9 @@ def main():
                 turn.done.set()
             turn = None
     except Stopping:
+        if BROKEN:
+            # flaw: exits with an error when it is stopped.
+            sys.exit(1)
         # SIGTERM gives a held run back.
         if turn is not None and not turn.lost.is_set():
             turn.done.set()

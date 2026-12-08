@@ -78,7 +78,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Exit 0 only when every scenario passed; 1 when one failed, which its line on stdout says.
+/// Exit 0 only when every scenario passed; 1 when one failed, which its line on stdout says, so
+/// with no envelope, where D64 gives 1 to `internal` (A1).
 fn run_kit(args: &ArgMatches) -> ExitCode {
     let protocol = args.get_one::<kit::Release>("protocol").copied();
     let subject = args.get_many::<OsString>("subject");

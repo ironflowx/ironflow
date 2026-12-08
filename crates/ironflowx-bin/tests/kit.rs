@@ -39,7 +39,8 @@ const SCENARIOS: [(&str, &str, &str); 12] = [
     (
         "final-failure",
         "#fail-step-failed",
-        "the run ended completed with {\"done\": \"b\"} with 2 steps begun, not failed by step 1's",
+        "the run ended failed with no code: the subject's own failure with 1 steps begun, not failed \
+         with step 1's recorded failure",
     ),
     (
         "sleep",
@@ -65,7 +66,8 @@ const SCENARIOS: [(&str, &str, &str); 12] = [
     (
         "label",
         "#claim",
-        "a ClaimRun named kit@v1,kit@v2, when IRONFLOWX_FUNCTIONS is kit@v1",
+        "a ClaimRun named kit@v1,kit-too@v1,kit@v2,kit-too@v2, when IRONFLOWX_FUNCTIONS is \
+         kit@v1,kit-too@v1",
     ),
 ];
 
@@ -173,6 +175,44 @@ fn a_line_holds_its_five_fields_in_order_and_a_failure_what_was_observed() {
             .stderr
             .contains("kit: 12 of 12 scenarios passed; the rules are in https://")
     );
+}
+
+/// The contract's exit 0 on SIGTERM is no protocol rule, so no scenario fails by it: the kit says
+/// so on stderr, for each process it stopped.
+#[test]
+fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
+    let note = "the subject exited on SIGTERM with exit status: 1: the contract says exit 0";
+    for (scenario, _, _) in SCENARIOS {
+        let line = format!("kit: {scenario}: {note}\n");
+        assert!(BROKEN.stderr.contains(&line), "{}", BROKEN.stderr);
+    }
+    assert!(
+        !FOLLOWS.stderr.contains("the contract says"),
+        "{}",
+        FOLLOWS.stderr
+    );
+}
+
+/// TEN-3: the key a subject is given is delivered in its `IRONFLOWX_KEY` alone. The subject here
+/// writes its key to a file and exits, so each scenario starts one and fails as soon as it looks.
+#[test]
+fn the_kit_prints_no_key_it_gave_a_subject() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let subject = r#"echo "$IRONFLOWX_KEY" >>"$0""#;
+    let kit = kit(&[], &["sh", "-c", subject, keys.to_str().unwrap()]);
+    assert_eq!(kit.code, Some(1), "{}", kit.stderr);
+    let keys = std::fs::read_to_string(&keys).unwrap();
+    let keys: Vec<&str> = keys.lines().collect();
+    assert!(keys.len() >= SCENARIOS.len(), "{keys:?}");
+    for (at, key) in keys.iter().enumerate() {
+        assert!(key.starts_with("ixk_") && key.len() > 43, "a key");
+        // Each process has a key of its own.
+        assert!(!keys[..at].contains(key), "the same key twice");
+        // No part of it either: the secret is what follows the key ID.
+        let secret = &key[key.len() - 43..];
+        assert!(!kit.stdout.contains(secret) && !kit.stderr.contains(secret));
+    }
 }
 
 /// The subject here exits at once, so each scenario that runs fails as soon as it looks.

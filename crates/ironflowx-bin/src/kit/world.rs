@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::net::TcpListener;
+use std::ops::{Index, IndexMut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,9 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
 use axum::response::IntoResponse as _;
-use ironflowx_core::{ErrorKind, RunId, Scope};
+use ironflowx_core::{ErrorKind, Lease, RunId, Scope};
 use ironflowx_doors::{Slot, router};
-use ironflowx_operations::{Engine, FireLimit, key_id};
+use ironflowx_operations::{Engine, FireLimit};
 use ironflowx_proto::{
     Call, CreateKeyRequest, EmitRequest, GetRunRequest, OpError, Operation, Operations as _,
     PutFunctionRequest, RelabelRunRequest, Run, RunStatus, StartRunRequest,
@@ -24,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::clock::OffsetClock;
 use super::kit_error;
-use super::log::{Asked, Entry, Log, Recorded};
+use super::log::{Entry, Execution, Log, Recorded, name};
 use super::subject::Subject;
 use crate::EngineReadiness;
 use crate::accept::Connections;
@@ -37,13 +38,10 @@ pub const PAIR: &str = "kit@v1";
 
 /// How long the kit waits for a subject to do the next thing a scenario expects.
 pub const PATIENCE: Duration = Duration::from_secs(20);
-/// How late a call may arrive that was on its way when another call's answer ended its execution.
-const GRACE: Duration = Duration::from_millis(500);
 /// How long past a lease's `renew_after_seconds` the kit watches a subject that must send nothing
-/// more on it: a heartbeat that still runs arrives within that, the one `GRACE` lets by included.
+/// more on it: a heartbeat that still runs arrives within that, the one the log's grace lets by
+/// included.
 const SETTLE: Duration = Duration::from_secs(1);
-/// The length of the lease of a claim that names none.
-const DEFAULT_LEASE_SECONDS: u32 = 60;
 /// How often a wait looks at whether its subjects still run.
 const TICK: Duration = Duration::from_millis(100);
 /// How long the kit's own door gives its connections to end.
@@ -76,15 +74,37 @@ pub type Played<T> = Result<T, Halt>;
 struct LostReply(Mutex<Option<Operation>>);
 
 impl LostReply {
-    /// Whether the reply to the call at `path` is the one to lose; `take` loses it.
-    fn is(&self, path: &str, take: bool) -> bool {
+    fn is_of(lost: Option<Operation>, path: &str) -> bool {
+        lost.is_some_and(|operation| path.strip_prefix('/') == Some(operation.rpc()))
+    }
+
+    /// Whether the call at `path` is one whose reply may be lost.
+    fn awaits(&self, path: &str) -> bool {
+        Self::is_of(*self.0.lock().expect("no holder panics"), path)
+    }
+
+    /// Takes the loss, when it is still there for the call at `path`: its reply is the one lost.
+    fn take(&self, path: &str) -> bool {
         let mut lost = self.0.lock().expect("no holder panics");
-        let found = lost.is_some_and(|operation| path.strip_prefix('/') == Some(operation.rpc()));
-        if found && take {
+        let taken = Self::is_of(*lost, path);
+        if taken {
             *lost = None;
         }
-        found
+        taken
     }
+}
+
+/// A subject process of a world, by the order the scenario started them in.
+#[derive(Debug, Clone, Copy)]
+pub struct SubjectId(usize);
+
+/// What ends a wait before its time is up.
+enum Early<'a> {
+    Never,
+    /// A subject the kit did not end has exited: the scenario fails, naming what it waited for.
+    Failure(&'a str),
+    /// This subject has exited: nothing more will come of it.
+    Exit(SubjectId),
 }
 
 pub struct World {
@@ -96,8 +116,8 @@ pub struct World {
     lost: Arc<LostReply>,
     url: String,
     command: Arc<[OsString]>,
-    pub subjects: Vec<Subject>,
-    slot: Arc<Slot<Recorded<Engine>, EngineReadiness>>,
+    subjects: Vec<Subject>,
+    slot: Arc<Slot<Recorded, EngineReadiness>>,
     stop: CancellationToken,
     serving: JoinHandle<()>,
     _dir: tempfile::TempDir,
@@ -136,9 +156,9 @@ impl World {
             let lost = losing.clone();
             async move {
                 let path = request.uri().path().to_owned();
-                let tracked = lost.is(&path, false);
+                let tracked = lost.awaits(&path);
                 let response = next.run(request).await;
-                if tracked && response.status() == StatusCode::OK && lost.is(&path, true) {
+                if tracked && response.status() == StatusCode::OK && lost.take(&path) {
                     StatusCode::BAD_GATEWAY.into_response()
                 } else {
                     response
@@ -181,7 +201,7 @@ impl World {
             // One that has not called yet may not have started: it has nothing to stop.
             let key = Some(subject.key);
             let called = |entries: &[Entry]| entries.iter().any(|entry| entry.by == key);
-            let stopped_before = subject.exited().is_some() || !self.log.read(called);
+            let stopped_before = subject.try_wait().is_some() || !self.log.read(called);
             let status = subject.stop().await;
             if !stopped_before && !status.is_some_and(|status| status.success()) {
                 let how = status.map_or_else(
@@ -205,8 +225,18 @@ impl World {
 
     /// Puts the scenario's function, `definition` naming what differs from the defaults.
     pub async fn put(&self, code: &str, definition: PutFunctionRequest) -> Played<()> {
+        self.put_function(FUNCTION, code, definition).await
+    }
+
+    /// Puts the function `name` under the code label `code`.
+    pub async fn put_function(
+        &self,
+        name: &str,
+        code: &str,
+        definition: PutFunctionRequest,
+    ) -> Played<()> {
         let put = PutFunctionRequest {
-            name: FUNCTION.into(),
+            name: name.into(),
             code: code.into(),
             ..definition
         };
@@ -214,26 +244,35 @@ impl World {
         Ok(())
     }
 
-    /// Starts a run of the function with `script`, a step script, as its input.
+    /// Starts a run of the scenario's function with `script`, a step script, as its input.
     pub async fn start(&self, script: &Value) -> Played<RunId> {
+        self.start_run(FUNCTION, script).await
+    }
+
+    /// Starts a run of `function` with `script` as its input.
+    pub async fn start_run(&self, function: &str, script: &Value) -> Played<RunId> {
         let start = StartRunRequest {
-            function: FUNCTION.into(),
+            function: function.into(),
             input: Some(script.to_string().into_bytes()),
             idempotency_key: None,
         };
         Ok(self.engine.start_run(&self.kit, start).await?.run_id)
     }
 
+    /// Starts a process of the subject's command that is told to claim [`PAIR`].
+    pub async fn subject(&mut self) -> Played<SubjectId> {
+        self.subject_claiming(PAIR).await
+    }
+
     /// Starts a process of the subject's command, with a key of its own that holds only
-    /// `execute`. Its place in [`Self::subjects`].
-    pub async fn subject(&mut self) -> Played<usize> {
+    /// `execute` and `functions` as its `IRONFLOWX_FUNCTIONS`.
+    pub async fn subject_claiming(&mut self, functions: &str) -> Played<SubjectId> {
         let create = CreateKeyRequest {
             scopes: BTreeSet::from([Scope::Execute]),
             ..CreateKeyRequest::default()
         };
         let key = self.engine.create_key(&self.kit, create).await?.key;
-        let id = key_id(&key).expect("the engine made the key");
-        let started = Subject::start(&self.command, &self.url, (id, key.expose()), PAIR);
+        let started = Subject::start(&self.command, &self.url, &key, functions);
         let subject = started.map_err(|e| {
             let program = self.command[0].to_string_lossy();
             // The command is the caller's text, and it can hold a credential.
@@ -241,7 +280,7 @@ impl World {
             kit_error(ErrorKind::Invalid, public_text(&message))
         })?;
         self.subjects.push(subject);
-        Ok(self.subjects.len() - 1)
+        Ok(SubjectId(self.subjects.len() - 1))
     }
 
     pub async fn run(&self, id: RunId) -> Played<Run> {
@@ -295,33 +334,10 @@ impl World {
         Ok(())
     }
 
-    /// The length, in seconds, of the lease a claim asked for.
-    pub fn lease_seconds(&self, lease: &str) -> u64 {
-        self.log.read(|entries| {
-            let asked = match entries.iter().find(|e| e.claimed(lease)).map(|e| &e.asked) {
-                Some(Asked::Claim(claim)) => claim.lease_seconds,
-                _ => None,
-            };
-            asked.unwrap_or(DEFAULT_LEASE_SECONDS).into()
-        })
-    }
-
-    /// How often, in seconds, its claim told the subject to renew `lease`.
-    fn renew_after_seconds(&self, lease: &str) -> u64 {
-        self.log.read(|entries| {
-            let claim = entries
-                .iter()
-                .find_map(|e| e.claim().filter(|_| e.claimed(lease)));
-            claim
-                .map_or(DEFAULT_LEASE_SECONDS / 3, |claim| claim.renew_after_seconds)
-                .into()
-        })
-    }
-
     /// Fails when a subject the kit did not end has exited: nothing more will come of it.
     fn alive(&mut self, before: &str) -> Played<()> {
         for subject in &mut self.subjects {
-            if let (false, Some(status)) = (subject.ended_by_kit, subject.exited()) {
+            if let (false, Some(status)) = (subject.ended_by_kit, subject.try_wait()) {
                 let observed = format!("the subject exited ({status}) before {before}");
                 return Err(failed(observed));
             }
@@ -329,12 +345,13 @@ impl World {
         Ok(())
     }
 
-    /// Waits up to `within` for the log to hold what `find` looks for.
+    /// Waits up to `within` for the log to hold what `find` looks for, or for what ends the
+    /// wait `early`.
     async fn wait<T>(
         &mut self,
         within: Duration,
         mut find: impl FnMut(&[Entry]) -> Option<T>,
-        needs_subjects: Option<&str>,
+        early: Early<'_>,
     ) -> Played<Option<T>> {
         let deadline = Instant::now() + within;
         loop {
@@ -342,8 +359,15 @@ impl World {
             if let Some(found) = self.log.read(&mut find) {
                 return Ok(Some(found));
             }
-            if let Some(before) = needs_subjects {
-                self.alive(before)?;
+            match early {
+                Early::Never => {}
+                Early::Failure(before) => self.alive(before)?,
+                Early::Exit(subject) => {
+                    if self[subject].try_wait().is_some() {
+                        // Its last call may have arrived since the read above.
+                        return Ok(self.log.read(&mut find));
+                    }
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -361,20 +385,21 @@ impl World {
         within: Duration,
         find: impl FnMut(&[Entry]) -> Option<T>,
     ) -> Played<T> {
-        match self.wait(within, find, Some(what)).await? {
+        match self.wait(within, find, Early::Failure(what)).await? {
             Some(found) => Ok(found),
             None => Err(failed(format!("no {what} within {} s", within.as_secs()))),
         }
     }
 
-    /// Watches the log for `within`, and answers what `find` found in it, if anything: for a
-    /// call that must not come.
-    pub async fn watch<T>(
+    /// Watches the log until `subject` exits, or for `within` when it runs on, and answers what
+    /// `find` found in it, if anything: for a call that must not come.
+    pub async fn watch_until_exit<T>(
         &mut self,
+        subject: SubjectId,
         within: Duration,
         find: impl FnMut(&[Entry]) -> Option<T>,
     ) -> Played<Option<T>> {
-        self.wait(within, find, None).await
+        self.wait(within, find, Early::Exit(subject)).await
     }
 
     /// Waits for the run to end, completed or failed.
@@ -404,17 +429,39 @@ impl World {
     /// Checks that the subject stopped working on `lease` once the answer of the log's entry
     /// `over` ended its execution; `ended_by` says what that answer was. It watches for as long
     /// as a heartbeat that still ran would take to come.
-    pub async fn stops(&mut self, lease: &str, over: usize, ended_by: &str) -> Played<()> {
-        let within = Duration::from_secs(self.renew_after_seconds(lease)) + SETTLE;
-        let sent = self.watch(within, |entries| {
-            after_over(entries, lease, over).map(Entry::operation)
-        });
+    pub async fn stops(&mut self, lease: Lease, over: usize, ended_by: &str) -> Played<()> {
+        let renew_after = self
+            .log
+            .execution(lease, |execution| execution.renew_after_seconds());
+        let within = Duration::from_secs(renew_after) + SETTLE;
+        let sent = self.wait(
+            within,
+            |entries| {
+                let sent = Execution::of(entries, lease).after(over);
+                sent.map(|entry| name(entry.operation))
+            },
+            Early::Never,
+        );
         match sent.await? {
             Some(operation) => Err(failed(format!(
                 "after {ended_by} the subject sent {operation} on its lease"
             ))),
             None => Ok(()),
         }
+    }
+}
+
+impl Index<SubjectId> for World {
+    type Output = Subject;
+
+    fn index(&self, subject: SubjectId) -> &Subject {
+        &self.subjects[subject.0]
+    }
+}
+
+impl IndexMut<SubjectId> for World {
+    fn index_mut(&mut self, subject: SubjectId) -> &mut Subject {
+        &mut self.subjects[subject.0]
     }
 }
 
@@ -425,112 +472,5 @@ pub const fn status(status: RunStatus) -> &'static str {
         RunStatus::Running => "running",
         RunStatus::Completed => "completed",
         RunStatus::Failed => "failed",
-    }
-}
-
-/// The first call naming `lease` that a subject sent after the answer of entry `over` ended the
-/// lease's execution. The code's calls follow one another, and a heartbeat runs beside them: a
-/// call of the other kind than the one answered may have been on its way, so it counts only when
-/// it arrived `GRACE` after that answer.
-fn after_over<'a>(entries: &'a [Entry], lease: &str, over: usize) -> Option<&'a Entry> {
-    let ended = entries[over].answered_at()?;
-    let beside = entries[over].is_heartbeat();
-    entries.iter().enumerate().find_map(|(at, entry)| {
-        let after = if entry.is_heartbeat() == beside {
-            ended
-        } else {
-            ended + GRACE
-        };
-        (at != over && entry.names(lease) && entry.received > after).then_some(entry)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use ironflowx_proto::{BeginStepRequest, CompleteStepRequest, HeartbeatRequest};
-
-    use super::super::log::Answered;
-    use super::*;
-
-    const LEASE: &str = "0190b5f0-0000-7000-8000-000000000001.1";
-
-    fn conflict() -> OpError {
-        kit_error(ErrorKind::Conflict, "this execution is over".into())
-    }
-
-    fn entry(asked: Asked, received: Instant, answered: Option<(Instant, Answered)>) -> Entry {
-        Entry {
-            by: None,
-            received,
-            asked,
-            answered,
-        }
-    }
-
-    fn complete(lease: &str, received: Instant, answered: Option<Instant>) -> Entry {
-        let request = CompleteStepRequest {
-            lease: lease.into(),
-            position: 1,
-            output: None,
-        };
-        let answer = answered.map(|at| (at, Answered::CompleteStep(Err(conflict()))));
-        entry(Asked::CompleteStep(request), received, answer)
-    }
-
-    fn begin(lease: &str, received: Instant) -> Entry {
-        let request = BeginStepRequest {
-            lease: lease.into(),
-            position: 2,
-            name: "b".into(),
-            ..BeginStepRequest::default()
-        };
-        entry(Asked::Begin(request), received, None)
-    }
-
-    fn heartbeat(lease: &str, received: Instant) -> Entry {
-        let request = HeartbeatRequest {
-            leases: vec![lease.into()],
-        };
-        entry(Asked::Heartbeat(request), received, None)
-    }
-
-    #[test]
-    fn a_call_of_the_code_after_the_answer_that_ended_the_execution_is_found() {
-        let start = Instant::now();
-        let at = |millis| start + Duration::from_millis(millis);
-        let entries = [complete(LEASE, at(0), Some(at(10))), begin(LEASE, at(11))];
-        let found = after_over(&entries, LEASE, 0).map(Entry::operation);
-        assert_eq!(found, Some("BeginStep"));
-    }
-
-    #[test]
-    fn a_heartbeat_on_its_way_when_the_code_was_answered_is_not() {
-        let start = Instant::now();
-        let at = |millis| start + Duration::from_millis(millis);
-        let on_its_way = [
-            complete(LEASE, at(0), Some(at(10))),
-            heartbeat(LEASE, at(200)),
-        ];
-        assert!(after_over(&on_its_way, LEASE, 0).is_none());
-        let sent_later = [
-            complete(LEASE, at(0), Some(at(10))),
-            heartbeat(LEASE, at(3_000)),
-        ];
-        let found = after_over(&sent_later, LEASE, 0).map(Entry::operation);
-        assert_eq!(found, Some("Heartbeat"));
-    }
-
-    #[test]
-    fn calls_before_the_answer_and_on_other_leases_are_not() {
-        let start = Instant::now();
-        let at = |millis| start + Duration::from_millis(millis);
-        let other = "0190b5f0-0000-7000-8000-000000000001.2";
-        let entries = [
-            begin(LEASE, at(0)),
-            complete(LEASE, at(5), Some(at(10))),
-            begin(other, at(20)),
-            complete(other, at(30), None),
-        ];
-        assert!(after_over(&entries, LEASE, 1).is_none());
     }
 }

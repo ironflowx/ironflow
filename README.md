@@ -97,7 +97,7 @@ From a checkout, `cargo run --locked -p ironflowx-bin -- serve` does the same.
 
 | Crate | Contents |
 | --- | --- |
-| `ironflowx-bin` | the `ironflowx` binary and its host: `serve`, `recover-key`, `seed generate` |
+| `ironflowx-bin` | the `ironflowx` binary and its host: `serve`, `recover-key`, `seed generate`, and the executor test kit, `kit` |
 | `ironflowx-cli` | the CLI: the commands generated from foundation's proto, `describe` and `version` |
 | `ironflowx-behaviors` | the behavior scenarios, run against the built binary |
 
