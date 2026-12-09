@@ -98,8 +98,9 @@ BEHAVIORS_TAG=@XTR RUNS=200 P=4 vendor/foundation/ci/stable.sh ironflowx-behavio
 |---|---|---|
 | Before the fix, with the watchdog and the tag filter | 5 passed, and the sixth hung | The watchdog ended it after 10 minutes and named four scenarios of the Bash run. A stack sample had the scenario thread in `finish`, `Served::stop` and `Served::finished`, joining the reader. `lsof` showed another scenario's engine holding both ends of the stderr pipe of an engine that had exited |
 | After | 200, 50 of them as a job of launchd | All passed |
+| After the second review's fixes, which changed the teardown | 100 | All passed |
 
-One run failed between the two, and it was no hang. After 62 passes on the commit before the last, the Bash run of XTR-002 timed out. The killed executor's run kept its first lease for 150 seconds, so the second executor never claimed it. The failure printed only the run, and the executors' logs went with the scenario's directory, so its cause is not known ([issue #75](https://github.com/ironflowx/ironflow/issues/75)). Since then a wait on an executor that runs out prints each executor's state and log. The failure did not come back in the 200 runs.
+One run failed between the two, and it was no hang. After 62 passes on the commit before the last, the Bash run of XTR-002 timed out. The killed executor's run kept its first lease for 150 seconds, so the second executor never claimed it. The failure printed only the run, and the executors' logs went with the scenario's directory, so its cause is not known ([issue #75](https://github.com/ironflowx/ironflow/issues/75)). Since then a wait on an executor that runs out prints each executor's state and log. The failure did not come back in the 300 runs since, nor in 400 runs of XTR-002 alone, 32 at once.
 
 **What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover.
 
