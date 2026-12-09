@@ -3,14 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt as _, PermissionsExt};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connectrpc::client::{
@@ -79,9 +78,44 @@ pub fn command() -> Command {
 pub struct Served {
     child: Child,
     stdout: File,
-    log: Arc<Mutex<Vec<String>>>,
-    /// Ends once the whole log is in `log`.
-    reader: Option<JoinHandle<()>>,
+    log: Mutex<Log>,
+}
+
+/// What the engine has written to stderr: a file, read as it grows. Not a pipe: on macOS std
+/// makes one and only then sets its ends close-on-exec, so a child another thread starts in
+/// between holds them, and a reader gets no end-of-file until that child has exited too (#53).
+struct Log {
+    file: File,
+    /// The whole lines read so far.
+    lines: Vec<String>,
+    /// Where in the file the next line starts.
+    next: u64,
+}
+
+impl Log {
+    /// Reads the lines written since the last call; at the `end`, once the engine has exited, also
+    /// a last one with no newline. It reads at a place of its own: the engine writes at the file's.
+    fn read(&mut self, end: bool) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let at = self.next + bytes.len() as u64;
+            let read = self.file.read_at(&mut chunk, at).unwrap();
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let newline = bytes.iter().rposition(|byte| *byte == b'\n');
+        let whole = if end {
+            bytes.len()
+        } else {
+            newline.map_or(0, |at| at + 1)
+        };
+        let text = std::str::from_utf8(&bytes[..whole]).expect("serve stderr is UTF-8");
+        self.lines.extend(text.lines().map(str::to_owned));
+        self.next += whole as u64;
+    }
 }
 
 impl Drop for Served {
@@ -103,7 +137,7 @@ impl Served {
     }
 
     fn finished(mut self, data_dir: &Path, audit: &Audit) -> String {
-        self.reader.take().unwrap().join().unwrap();
+        self.log.lock().unwrap().read(true);
         self.stdout.rewind().unwrap();
         let mut stdout = Vec::new();
         self.stdout.read_to_end(&mut stdout).unwrap();
@@ -120,31 +154,34 @@ impl Served {
 
     pub fn start_command(command: &mut Command) -> Self {
         let stdout = tempfile::tempfile().unwrap();
-        let mut child = command
+        let stderr = tempfile::tempfile().unwrap();
+        let child = command
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())
-            .stderr(Stdio::piped())
+            .stderr(stderr.try_clone().unwrap())
             .spawn()
             .unwrap();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        let log = Arc::<Mutex<Vec<String>>>::default();
-        let kept = log.clone();
-        let reader = std::thread::spawn(move || {
-            for line in stderr.lines() {
-                let line = line.expect("serve stderr is UTF-8");
-                kept.lock().unwrap().push(line);
-            }
-        });
+        let log = Log {
+            file: stderr,
+            lines: Vec::new(),
+            next: 0,
+        };
         Self {
             child,
             stdout,
-            log,
-            reader: Some(reader),
+            log: Mutex::new(log),
         }
     }
 
+    /// The lines logged so far.
+    fn lines(&self) -> Vec<String> {
+        let mut log = self.log.lock().unwrap();
+        log.read(false);
+        log.lines.clone()
+    }
+
     pub fn log(&self) -> String {
-        self.log.lock().unwrap().join("\n")
+        self.lines().join("\n")
     }
 
     pub fn pid(&self) -> Pid {
@@ -153,8 +190,8 @@ impl Served {
 
     /// The URLs of the `listening` lines so far.
     fn listening(&self) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        log.iter()
+        self.lines()
+            .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|line| line["fields"]["message"] == "listening")
             .map(|line| line["fields"]["url"].as_str().expect("a URL").to_owned())
@@ -185,8 +222,8 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 
 /// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
 /// shell started first, in its process group. A child another thread starts while std makes a
-/// pipe is such a process on macOS, where the pipe's ends are not yet close-on-exec (#53). The
-/// stop must not wait for it; a watchdog fails the run if it does.
+/// pipe is such a process on macOS (`Log`). The stop must not wait for it; a watchdog fails the
+/// run if it does.
 pub fn fixtures() {
     let what = "the stop of an engine whose stderr another process holds";
     let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
