@@ -15,3 +15,15 @@ _Avoid_: media type, MIME type, format
 **JSON text**:
 A string that holds a JSON value. The CLI prints it as that value, not as a quoted string.
 _Avoid_: raw JSON, embedded JSON
+
+**Executor test kit**:
+`ironflowx kit`: the scenarios, built into the binary, that check by machine that an executor follows the protocol. "Conformance" is the name of foundation's CI job that runs this repository's suite, so the kit does not use it.
+_Avoid_: conformance kit, conformance tests, compliance suite
+
+**Kit subject**:
+The executor a run of the executor test kit drives: each process the kit starts from the command it was given, under the kit subject contract.
+_Avoid_: executor under test, target, SUT
+
+**Step script**:
+The input of a run that the executor test kit starts: a JSON list of steps, which a kit subject performs in order.
+_Avoid_: scenario script, test plan

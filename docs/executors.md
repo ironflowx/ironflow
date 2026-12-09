@@ -77,3 +77,81 @@ flowchart TD
 | SIGTERM gives the run back | `ReleaseRun` makes it due now and counts nothing against it, so another executor takes it at once | Stops the turn wherever it is, starts no new step, sends `ReleaseRun`, exits 0. Bash stops every process the turn started and waits for them to end; Python raises `Stopping` in the step, which must end any process it started |
 
 A killed executor sends nothing more, and what it started stops renewing: its run waits until the lease lapses, then the next claim takes it, counting one lost lease, and replays it. A step that was open when it died runs again, unless it is `once`. A frozen executor that wakes after another took its run gets `Conflict` from its next call and stops.
+
+## The executor test kit
+
+`ironflowx kit -- <subject command…>` checks by machine that an executor follows the protocol. It is part of the binary and needs nothing else: each scenario opens a fresh engine in a temporary directory, serves it on loopback as `ironflowx serve` does, starts the executor against it, and reads back what the executor did. The rules it checks are foundation's [`docs/protocol.md`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md), and each failure names the anchor of the rule that was broken.
+
+```sh
+ironflowx kit -- python3 my_executor.py
+ironflowx kit --protocol 0.5 -- ./my-executor --flag
+```
+
+### The kit subject contract
+
+A **kit subject** is the executor a kit run drives: each process the kit starts from the command after `--`, one or two per scenario. A subject is started with three variables and nothing else of the kit's:
+
+| Variable | Holds |
+|---|---|
+| `IRONFLOWX_URL` | The kit's engine, `http://127.0.0.1:<port>`. It speaks Connect, gRPC and gRPC-Web, as any engine does |
+| `IRONFLOWX_KEY` | A key that holds only `execute`. Each process gets a key of its own |
+| `IRONFLOWX_FUNCTIONS` | One or more `name@code` pairs, comma-separated. Every `ClaimRun` names all of them and no other |
+
+The subject claims until it is stopped, and exits 0 on SIGTERM. One that does not within 5 seconds gets a line on the kit's stderr and fails no scenario by it: the scenarios judge the protocol. Its stdout and stderr go to the kit's stderr; the kit's stdout holds only the kit's lines. Each process leads a process group of its own: a crash (SIGKILL) and a freeze (SIGSTOP, then SIGCONT) reach every process it started, and SIGTERM reaches the subject alone, which ends what it started.
+
+The code of every function a subject claims is the same: it performs the run's input as a **step script**, a JSON list of steps, in order.
+
+| Field of a step | Means |
+|---|---|
+| `name` | The step's name, as `BeginStep` sends it |
+| `output` | Any JSON value: the output `CompleteStep` reports. Always there: `null` in a step that fails or sleeps |
+| `once` | `true`: `BeginStep` sends `once` |
+| `work_seconds` | The real seconds the step's work takes before it reports. Absent: none |
+| `fail` | The work fails: `FailStep`, with any message, `final` when `fail.final` is `true`, and `fail.retry_after` as `retry_after_seconds` when it is there |
+| `sleep_seconds` | The step is a sleep: `BeginStep` sends `sleep_seconds`, and there is no work |
+
+A step whose recorded outcome is a failure ends the run with it: `FailRun` with `failed_step`. Otherwise the run completes with the last step's output: `CompleteRun`, with `steps` the script's length. So `[{"name": "a", "output": 1, "work_seconds": 2}, {"name": "b", "output": null, "fail": {"final": true}}]` works two seconds, completes `a` with `1`, fails `b` for good and fails the run with that failure.
+
+### The scenarios
+
+Each is tagged with the foundation release whose protocol it tests. `--protocol <release>`, as `0.5`, skips the scenarios of later releases, for an executor that targets that release; without it every scenario the binary knows runs.
+
+| Scenario | Protocol | The kit | The subject passes when | Rule |
+|---|---|---|---|---|
+| `crash` | 0.4 | Kills the subject (SIGKILL) while it works on step 2, jumps the clock past its lease and starts it again | The next execution takes step 1's recorded output without reporting step 1 again, and completes the run | [`#begin-completed`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#begin-completed) |
+| `once` | 0.4 | Kills the subject while it works on a `once` step, and starts it again | `BeginStep` sent `once`; the next execution does not perform the step, and ends the run with its `ironflowx.unknown_outcome` | [`#steps`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#steps) |
+| `lost-lease` | 0.4 | Freezes the subject (SIGSTOP) in a step, jumps the clock past its lease, starts a second subject, which claims the run, and wakes the first (SIGCONT) | The first gets `Conflict` and sends nothing more on its lease; the second completes the run | [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#conflict-lease) |
+| `long-step` | 0.4 | Starts a run whose step works two seconds longer than the lease the subject asked for | `Heartbeat` renews the lease before it lapses, every time, and the run completes in the same execution | [`#lease`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#lease) |
+| `retry` | 0.4 | Fails a step with `retry_after` an hour, then jumps the clock past it | After `retry` the subject sends nothing more on that lease; its next claim takes the run once it is due, and the step's second failure, its last attempt's, ends the run in execution 2 | [`#fail-step-retry`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#fail-step-retry) |
+| `final-failure` | 0.4 | Fails a step with `final` | The protocol leaves it to the code to go on or to end the run, and a step script ends it: the subject sends `FailRun` with `failed_step` alone, before the next step, so the run fails with the step's recorded failure | [`#fail-step-failed`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#fail-step-failed) |
+| `sleep` | 0.6 | Sleeps an hour in step 2, then jumps the clock past it | After `sleeping` the subject sends nothing more on that lease, `ReleaseRun` included; its next claim takes the run once the sleep is due, and completes it | [`#begin-sleeping`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#begin-sleeping) |
+| `relabel` | 0.5 | Relabels the run while the subject works on a step | The subject's next call gets `Conflict`, and it sends nothing more on that lease | [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#conflict-lease) |
+| `step-timeout` | 0.6 | Freezes the subject in a step, jumps the clock past the step's timeout, fires it and wakes the subject | The subject's next call gets `Conflict`, and it sends nothing more on that lease; its next claim takes the retry and completes the run | [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#conflict-lease) |
+| `drain` | 0.4 | Starts the engine's drain while the subject claims | After the claim's `Unavailable` the subject sends no claim until it exits, or for 20 seconds when it runs on, and has not exited with an error | [`#unavailable-drain`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#unavailable-drain) |
+| `lost-answer` | 0.4 | Loses the first answer to `CompleteStep` at the door: the engine recorded the output, and the subject gets a 502 | The subject's next call on the lease is the same `CompleteStep`, unchanged; the run completes in the same execution | [`#lost-answer`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#lost-answer) |
+| `label` | 0.4 | Gives the subject two pairs, `kit@v1,kit-too@v1`, and starts a run under each and one under `kit@v2` | Every `ClaimRun` names those two pairs alone, both runs complete, and the run under `v2` is never claimed | [`#claim`](https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md#claim) |
+
+"Sends nothing more on that lease" is judged from the kit's log of the calls, for the claim's `renew_after_seconds` and one second more after the answer that ended the execution: a heartbeat that still ran would come within that. A heartbeat that was on its way when the code's call was answered, or the reverse, is allowed for half a second. The kit waits 20 seconds for each thing a scenario expects of a subject, with two exceptions in `long-step`: the lease's length for the first heartbeat that renews it, and the step's length and 20 seconds more for the run to end. It fails the scenario at once when a subject it did not stop has exited.
+
+The clock is the host's plus an offset the kit only moves forward, so leases and heartbeats run in real time and a jump passes an hour at once. `long-step` therefore takes the length of the lease the subject asks for, plus two seconds, and each of the five scenarios that watch a subject send nothing more takes a third of it: a subject that claims with `lease_seconds` 10, the shortest, makes a kit run about 45 seconds, and one that claims with the default, 60, about three minutes. A subject that runs on after a drain adds 20 seconds.
+
+### What it prints
+
+One JSON line per scenario on stdout, in the order above, and a summary for people on stderr.
+
+```json
+{"scenario":"once","result":"fail","expected":"a once step that a SIGKILL left open is not performed again: …","observed":"BeginStep of the script's once step did not send once","rule":"#steps"}
+```
+
+| Field | Holds |
+|---|---|
+| `scenario` | Its name, as in the table |
+| `result` | `pass`, `fail`, or `skipped` by `--protocol` |
+| `expected` | What a subject that follows the protocol does |
+| `observed` | What this one did |
+| `rule` | The anchor in `docs/protocol.md` of the rule the scenario checks, which a failure broke |
+
+The kit exits 0 only when every scenario that ran passed, and 1 when one failed. When the kit itself cannot go on it ends as any command does, with the envelope as its last stderr line: 2 for a command line it refuses or a subject it cannot start, 8 when a signal stopped it. A signal ends its subjects too.
+
+`crates/ironflowx-bin/tests/kit.rs` runs the kit against [`tests/kit/subject.py`](../crates/ironflowx-bin/tests/kit/subject.py), a subject that follows the protocol and passes every scenario, and against the same subject with `--broken`, which breaks one rule per scenario: each must fail and name its rule. The reference executors above are not kit subjects yet ([#64](https://github.com/ironflowx/ironflow/issues/64)).
+

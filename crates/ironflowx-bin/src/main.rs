@@ -4,10 +4,12 @@
 mod crash_hook;
 mod settings;
 
+use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use ironflowx_bin::kit;
 use ironflowx_core::ErrorKind;
 use ironflowx_proto::OpError;
 use tracing_subscriber::{Layer as _, filter, prelude::*};
@@ -32,6 +34,29 @@ fn main() -> ExitCode {
                 ),
         )
         .subcommand(
+            Command::new("kit")
+                .about("Check that an executor follows the protocol: the executor test kit")
+                .arg(
+                    Arg::new("protocol")
+                        .long("protocol")
+                        .value_name("RELEASE")
+                        .value_parser(value_parser!(kit::Release))
+                        .help(
+                            "Skip the scenarios of releases after this one, as 0.5 \
+                             [default: every scenario]",
+                        ),
+                )
+                .arg(
+                    Arg::new("subject")
+                        .value_name("SUBJECT")
+                        .num_args(1..)
+                        .required(true)
+                        .last(true)
+                        .value_parser(value_parser!(OsString))
+                        .help("The command that starts the kit subject, and its arguments"),
+                ),
+        )
+        .subcommand(
             Command::new("seed")
                 .about("Make a seed for an engine")
                 .subcommand_required(true)
@@ -48,7 +73,21 @@ fn main() -> ExitCode {
                 .and_then(|dir| ironflowx_bin::recover_key(&dir, args.get_flag("stdout"))),
         ),
         Some(("seed", _)) => ironflowx_cli::end(ironflowx_bin::generate_seed()),
+        Some(("kit", args)) => run_kit(args),
         _ => ironflowx_cli::run(&matches),
+    }
+}
+
+/// Exit 0 only when every scenario passed; 1 when one failed, which its line on stdout says, so
+/// with no envelope, where D64 gives 1 to `internal` (A1).
+fn run_kit(args: &ArgMatches) -> ExitCode {
+    let protocol = args.get_one::<kit::Release>("protocol").copied();
+    let subject = args.get_many::<OsString>("subject");
+    let subject = subject.expect("clap requires it").cloned().collect();
+    match kit::run(protocol, subject) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => ironflowx_cli::end(Err(error)),
     }
 }
 

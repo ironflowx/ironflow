@@ -70,6 +70,7 @@ sequenceDiagram
 - Read an event by ID or by idempotency key, or list events newest first or by name, as soon as any emit returns.
 - Register a function with event triggers and a retry policy (`functions put`); a matching event or `runs start` creates a run, and `runs get` and `runs list` show its status and result.
 - Any program with an `execute` key runs it through the step protocol: `executions claim`, `begin-step`, `complete-step` or `fail-step`, then `complete` or `fail`, with `heartbeat` and `release` for its lease. Stopping the host ends waiting claims. Two reference executors show the whole loop: [`examples/executor.sh`](examples/executor.sh), bash over the CLI and `jq`, and [`examples/executor.py`](examples/executor.py), Python's standard library over Connect JSON; [`docs/executors.md`](docs/executors.md) explains the loop and its rules.
+- `ironflowx kit -- <command>` checks an executor in any language against the protocol: it serves an engine of its own, crashes, freezes and restarts the executor, jumps the clock, loses an answer, and prints one JSON line per scenario that names the rule a failure broke ([`docs/executors.md`](docs/executors.md#the-executor-test-kit)).
 - The CLI prints JSON and exit codes an agent branches on, and `describe` gives each operation's input and output schemas and a runnable example, offline.
 - `ironflowx recover-key` recovers an admin key from the data directory when the last one is lost; `ironflowx seed generate` makes a seed.
 
@@ -96,7 +97,7 @@ From a checkout, `cargo run --locked -p ironflowx-bin -- serve` does the same.
 
 | Crate | Contents |
 | --- | --- |
-| `ironflowx-bin` | the `ironflowx` binary and its host: `serve`, `recover-key`, `seed generate` |
+| `ironflowx-bin` | the `ironflowx` binary and its host: `serve`, `recover-key`, `seed generate`, and the executor test kit, `kit` |
 | `ironflowx-cli` | the CLI: the commands generated from foundation's proto, `describe` and `version` |
 | `ironflowx-behaviors` | the behavior scenarios, run against the built binary |
 
