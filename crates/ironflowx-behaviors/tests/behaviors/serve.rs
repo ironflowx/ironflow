@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,11 +29,12 @@ use ironflowx_proto::{
     Call, Client, EmitBatchResponse, EmitResponse, ListEventsRequest, ListKeysRequest, OpError,
     Operation, Operations as _,
 };
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::Value;
 use tempfile::TempDir;
 
 use super::output::{Audit, Delivery};
+use super::watchdog::{Started, Watchdog};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
@@ -179,6 +181,40 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         assert!(started.elapsed() < LATE, "not {what} in time");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
+/// shell started first, in its process group. A child another thread starts while std makes a
+/// pipe is such a process on macOS, where the pipe's ends are not yet close-on-exec (#53). The
+/// stop must not wait for it; a watchdog fails the run if it does.
+pub fn fixtures() {
+    let what = "the stop of an engine whose stderr another process holds";
+    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
+    let fixture = watchdog.scenarios().begin("an engine and a sleep".into());
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let serve = serve_command(&data_dir, "127.0.0.1:0");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r#"sleep 600 & exec "$@""#, "sh"])
+        .arg(serve.get_program())
+        .args(serve.get_args())
+        .process_group(0);
+    for (name, value) in serve.get_envs() {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    let served = Served::start_command(&mut cmd);
+    let group = served.pid();
+    fixture.started(Started::Group(group));
+    served.ready();
+    let key = std::fs::read_to_string(data_dir.join("admin.key")).unwrap();
+    let mut audit = Audit::default();
+    audit.file_key(key.strip_suffix('\n').expect("a newline"));
+    served.stop(&data_dir, &audit);
+    // The sleep, which the stop left running.
+    kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
 }
 
 /// The status `GET <path>` answers, with no key.

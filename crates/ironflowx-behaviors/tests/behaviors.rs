@@ -1120,6 +1120,7 @@ async fn main() {
     discover();
     let tag = adapter::tag();
     serve::build();
+    serve::fixtures();
     // Foundation runs its files on the engine and through its door; this repository, against the
     // binary. The steps keep foundation's engine branch, so the runner stays a copy of
     // foundation's; those of the run files are foundation's own, vendored.
