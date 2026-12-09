@@ -3,7 +3,8 @@
 # Tags and pushes vVERSION, which starts release.yml (ci/README.md, "Releases"). A pushed tag is
 # public at once, and release.yml checks the version only after the push, so this refuses first:
 # the tree must be exactly ironflowx/ironflow's main with green CI, Cargo.toml must say VERSION,
-# CHANGELOG.md must have its section, and no vVERSION may exist on another commit. --dry-run
+# Cargo.lock must pin foundation at that version, CHANGELOG.md must have its section, and no
+# vVERSION may exist on another commit. --dry-run
 # runs every check and prints the tag operations. A rerun after a failed push is safe. Then run
 # the clean-machine trial on the released binary (ci/README.md, "The clean-machine trial").
 # Foundation's ci/release.sh has the same shape; keep the two alike.
@@ -38,6 +39,10 @@ ci="$(gh run list --repo "$repo" --workflow ci --commit "$head" --event push --j
 cargo_version="$(awk '/^\[/ { in_ws = ($0 == "[workspace.package]") }
 	in_ws && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }' Cargo.toml)"
 [ "$cargo_version" = "$version" ] || fail "Cargo.toml says $cargo_version, not $version"
+# The binary carries foundation's release number, and its archive ships that tag's .proto files:
+# no release from another version, or from the commit of an app pair.
+pin="$(ci/foundation-pin.sh)"
+[ "$pin" = "$tag" ] || fail "Cargo.lock pins foundation at $pin, not $tag"
 ci/release-notes.sh CHANGELOG.md "$version" >/dev/null || fail "CHANGELOG.md has no $version notes"
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
 	[ "$(git rev-list -n 1 "$tag")" = "$head" ] || fail "tag $tag exists on another commit"
