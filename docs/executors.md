@@ -11,6 +11,10 @@ Two reference executors implement the loop below and nothing more:
 
 [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary. `ci/executors.sh` keeps both byte for byte the files that [#42](https://github.com/ironflowx/ironflow/issues/42) merged, `executor.sh` as [#69](https://github.com/ironflowx/ironflow/issues/69) changed it (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`.
 
+## The schema
+
+A release archive holds `proto/` beside the binary: the schema of the engine that binary serves. `proto/ironflowx/v1/` has the `.proto` files, package `ironflowx.v1`, and `proto/descriptor_set.binpb` is the same files compiled, an encoded `FileDescriptorSet` with their imports and custom options. Generate a client's types from either, with `protoc -I proto` or `buf`, or with a tool that reads a descriptor set, and they are exactly what the engine speaks. The `.proto` files are, byte for byte, `crates/ironflowx-proto/proto` in [ironflowx/foundation](https://github.com/ironflowx/foundation) at the tag of the binary's version, `v0.x.0` for `ironflowx` 0.x.0. Each archive is checked against the foundation its build pins, and a release is refused unless that is this tag ([`ci/README.md`](../ci/README.md#releases), "Releases").
+
 ## Running one
 
 ```sh

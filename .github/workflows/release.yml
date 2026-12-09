@@ -74,6 +74,11 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version" >&2; exit 1; }
+      # The archives' proto/ is foundation's at the pin: a release ships its own version's.
+      - name: The tag matches the foundation Cargo.lock pins
+        run: |
+          pin=$(ci/foundation-pin.sh)
+          test "$pin" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, foundation $pin" >&2; exit 1; }
       - name: Notes
         run: ci/release-notes.sh >notes.md
       - uses: actions/download-artifact@v8

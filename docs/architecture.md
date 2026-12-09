@@ -18,7 +18,7 @@ The `ironflowx` binary: `ironflowx serve`, the first host, which serves a founda
 | `ironflowx-cli` | The CLI: the generated commands, `describe` and `version` | From foundation `ironflowx-proto` and `ironflowx-core`, and no engine crate (SRV-1, `ci/no-engine-deps.sh`); at build time, `ironflowx-codegen`, which generates the commands from the proto (D52) |
 | `ironflowx-behaviors` | Runs the behavior scenarios against the binary (D20) | Dev-dependencies only |
 
-All three are unpublished. Foundation comes from crates.io, at the version the root `Cargo.toml` names, 0.5.0; during an app pair, from the foundation commit it names instead. The binary carries foundation's release number until 1.0.0.
+All three are unpublished. Foundation comes from crates.io, at the version the root `Cargo.toml` names, 0.5.0; during an app pair, from the foundation commit it names instead. The binary carries foundation's release number until 1.0.0. A release archive holds the binary, `LICENSE` and `proto/`: the `.proto` files of that foundation and the descriptor set `ironflowx-proto` compiles from them, which `ironflowx-cli`'s `descriptor_set` example prints for the archive ([`executors.md`](executors.md#the-schema); [`ci/README.md`](../ci/README.md#releases), "Releases").
 
 ## Modules and seams
 
