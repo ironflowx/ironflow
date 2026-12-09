@@ -21,6 +21,16 @@ pub enum Started {
     Group(Pid),
 }
 
+/// Kills each of `started` with SIGKILL. One that has ended is not an error here.
+fn kill(started: &[Started]) {
+    for one in started {
+        let _ = match *one {
+            Started::Process(pid) => kill_process(pid, Signal::KILL),
+            Started::Group(pid) => kill_process_group(pid, Signal::KILL),
+        };
+    }
+}
+
 /// The scenarios begun and not finished, each with what it started.
 type Open = Arc<Mutex<BTreeMap<String, Vec<Started>>>>;
 
@@ -59,13 +69,7 @@ impl Watchdog {
             for (scenario, started) in open.iter() {
                 report.push_str("\n  ");
                 report.push_str(scenario);
-                for one in started {
-                    // A process that has ended is not an error here.
-                    let _ = match *one {
-                        Started::Process(pid) => kill_process(pid, Signal::KILL),
-                        Started::Group(pid) => kill_process_group(pid, Signal::KILL),
-                    };
-                }
+                kill(started);
             }
             expired(report);
         });
@@ -112,6 +116,17 @@ pub struct Begun {
 }
 
 impl Begun {
+    /// The scenario, as the watchdog and a wait that runs out name it.
+    pub fn name(&self) -> &str {
+        &self.scenario
+    }
+
+    /// Kills what the scenario started and has not seen end: for a teardown that could not.
+    pub fn kill(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        kill(open.get(&self.scenario).map_or(&[], Vec::as_slice));
+    }
+
     pub fn started(&self, started: Started) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.entry(self.scenario.clone()).or_default().push(started);

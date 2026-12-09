@@ -33,6 +33,10 @@ const LATE: Duration = Duration::from_secs(150);
 /// How long a run of the feature with one executor may take; it takes about a minute.
 const DEADLINE: Duration = Duration::from_secs(600);
 
+/// How long an engine's start or a scenario's teardown may take: the engine has 30 seconds to be
+/// ready, and as long again to stop.
+const OFF_THREAD: Duration = Duration::from_secs(90);
+
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
 
@@ -252,18 +256,80 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    fn finish(&mut self) {
-        for (n, child) in self.executors.iter_mut().enumerate() {
-            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
-            let _ = child.wait();
-            let log = self.dir.path().join(format!("executor-{n}.log"));
-            self.audit
-                .check(&std::fs::read(log).unwrap(), "executor output");
-        }
-        if let Some(served) = self.served.take() {
-            served.stop(&self.data_dir(), &self.audit);
-        }
+    /// Kills the executors and stops the engine, off the thread every scenario runs on: a stop
+    /// that takes its time must not hold another scenario's next poll.
+    async fn finish(&mut self) {
+        let executors = std::mem::take(&mut self.executors);
+        let served = self.served.take();
+        let audit = std::mem::take(&mut self.audit);
+        let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
+        let what = format!(
+            "the teardown, of {} executors and {}",
+            executors.len(),
+            if served.is_some() {
+                "the engine"
+            } else {
+                "no engine"
+            }
+        );
+        let teardown = move || {
+            for (n, mut child) in executors.into_iter().enumerate() {
+                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                let _ = child.wait();
+                let log = dir.join(format!("executor-{n}.log"));
+                audit.check(&std::fs::read(log).unwrap(), "executor output");
+            }
+            if let Some(served) = served {
+                served.stop(&data_dir, &audit);
+            }
+        };
+        off_thread(self.begun(), &what, teardown).await;
     }
+}
+
+/// Runs `f` on a thread of its own and waits for it, for `OFF_THREAD` at most. Then it kills
+/// what the scenario started and fails, naming the scenario and `what` it waited for.
+async fn off_thread<T: Send + 'static>(
+    scenario: &Begun,
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    if let Some(value) = within(OFF_THREAD, f).await {
+        return value;
+    }
+    scenario.kill();
+    panic!("{}: {what} did not end in {OFF_THREAD:?}", scenario.name());
+}
+
+/// What `f` returns, run on a thread of its own, if it ends within `bound`. Not a blocking task of
+/// the runtime, which waits for each of those when it shuts down: a thread left behind here ends
+/// with the process.
+async fn within<T: Send + 'static>(
+    bound: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let thread = std::thread::spawn(f);
+    let started = Instant::now();
+    while !thread.is_finished() {
+        if started.elapsed() >= bound {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Some(
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+    )
+}
+
+/// `within` on work made for it: some that ends, and some that would not.
+pub async fn fixtures() {
+    assert_eq!(within(OFF_THREAD, || 7).await, Some(7));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let stuck = within(Duration::from_millis(50), move || held.recv().is_ok());
+    assert_eq!(stuck.await, None, "work that outlasts its bound");
+    drop(release);
 }
 
 async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -279,21 +345,20 @@ async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 
 /// Serves the scenario's data directory, in place of the engine it had, if any.
 async fn serve(w: &mut Executors, listen: String) {
-    if let Some(killed) = w.served.take() {
-        let pid = killed.pid();
+    let killed = w.served.take();
+    let was = killed.as_ref().map(Served::pid);
+    let data_dir = w.data_dir();
+    let start = move || {
         // Dropping it sends SIGKILL.
         drop(killed);
-        w.begun().ended(Started::Process(pid));
-    }
-    let data_dir = w.data_dir();
-    // Off the thread every scenario runs on.
-    let served = tokio::task::spawn_blocking(move || {
         let served = Served::start(&data_dir, &listen);
         served.ready();
         served
-    })
-    .await
-    .unwrap();
+    };
+    let served = off_thread(w.begun(), "the engine's start", start).await;
+    if let Some(was) = was {
+        w.begun().ended(Started::Process(was));
+    }
     w.begun().started(Started::Process(served.pid()));
     w.served = Some(served);
 }
@@ -448,7 +513,8 @@ async fn killed(w: &mut Executors) {
     w.written("pay", 1).await;
     // The executor alone: what it started must stop calling the engine without it.
     kill_process(Pid::from_child(&w.executors[0]), Signal::KILL).unwrap();
-    w.executors[0].wait().unwrap();
+    let child = &mut w.executors[0];
+    until("killed", || child.try_wait().unwrap()).await;
     w.go();
     w.spawn();
 }
@@ -636,10 +702,11 @@ pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) 
             Box::pin(async {})
         })
         .after(|_, _, _, _, world| {
-            if let Some(world) = world {
-                world.finish();
-            }
-            Box::pin(async {})
+            Box::pin(async {
+                if let Some(world) = world {
+                    world.finish().await;
+                }
+            })
         })
         .fail_on_skipped()
         .filter_run(

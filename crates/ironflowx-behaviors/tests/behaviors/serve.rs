@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
 use std::os::unix::fs::{FileExt as _, PermissionsExt};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -128,12 +128,32 @@ impl Drop for Served {
 impl Served {
     /// Scans the live engine, then stops it with SIGTERM and checks the entire output and disk.
     pub fn stop(mut self, data_dir: &Path, audit: &Audit) -> String {
+        if let Some(gone) = self.gone(audit) {
+            panic!("{gone}");
+        }
         self.ready();
         audit.directory(data_dir);
         kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
         let status = until("stopped", || self.child.try_wait().unwrap());
         assert_eq!(status.code(), Some(0));
         self.finished(data_dir, audit)
+    }
+
+    /// If the engine has exited with no stop of ours: how, and the end of its log, audited first.
+    /// A scenario whose engine is gone fails for another reason, which would otherwise be all it
+    /// says.
+    fn gone(&mut self, audit: &Audit) -> Option<String> {
+        let status = self.child.try_wait().unwrap()?;
+        let lines = {
+            let mut log = self.log.lock().unwrap();
+            log.read(true);
+            log.lines.clone()
+        };
+        audit.diagnostics(lines.join("\n").as_bytes(), "serve stderr");
+        let end = lines[lines.len().saturating_sub(20)..].join("\n");
+        Some(format!(
+            "the engine had exited before its stop, with {status}. Its log ends:\n{end}"
+        ))
     }
 
     fn finished(mut self, data_dir: &Path, audit: &Audit) -> String {
@@ -252,12 +272,37 @@ pub fn fixtures() {
     served.stop(&data_dir, &audit);
     // The sleep, which the stop left running.
     kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
+
+    // An engine that is gone before its stop says how it went, and what it logged last.
+    let mut served = Served::start(&data_dir, "127.0.0.1:0");
+    fixture.started(Started::Process(served.pid()));
+    served.ready();
+    assert_eq!(served.gone(&audit), None, "a live engine");
+    kill_process(served.pid(), Signal::KILL).unwrap();
+    let gone = until("gone", || served.gone(&audit));
+    let (how, log) = gone.split_once('\n').expect("a log");
+    assert_eq!(
+        how,
+        "the engine had exited before its stop, with signal: 9 (SIGKILL). Its log ends:"
+    );
+    let last: Value = serde_json::from_str(log.lines().last().expect("a line")).unwrap();
+    assert_eq!(last["fields"]["message"], "listening", "{log}");
+}
+
+/// A connection to the binary at `url`. Connecting, each write and each read have `LATE` to end,
+/// so a binary that does not answer fails the wait instead of holding it.
+fn connect(url: &str) -> TcpStream {
+    let addr = url.strip_prefix("http://").expect("an http URL");
+    let addr = addr.to_socket_addrs().unwrap().next().expect("an address");
+    let stream = TcpStream::connect_timeout(&addr, LATE).unwrap();
+    stream.set_read_timeout(Some(LATE)).unwrap();
+    stream.set_write_timeout(Some(LATE)).unwrap();
+    stream
 }
 
 /// The status `GET <path>` answers, with no key.
 fn get(url: &str, path: &str) -> u16 {
-    let addr = url.strip_prefix("http://").expect("an http URL");
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = connect(url);
     write!(stream, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
@@ -267,8 +312,7 @@ fn get(url: &str, path: &str) -> u16 {
 
 /// What the RPC answers, as the JSON it sends.
 fn post_json(url: &str, rpc: &str, key: &str, body: &str) -> Value {
-    let addr = url.strip_prefix("http://").expect("an http URL");
-    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut stream = connect(url);
     let length = body.len();
     write!(
         stream,
