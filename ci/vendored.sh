@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: ci/vendored.sh
 # vendor/foundation/ holds foundation's files that this repository runs but Cargo does not hand it:
-# its feature files, the steps of its run files, the test helpers the tests include, and
+# its feature files, the scenario steps of its run files, the test helpers the tests include, and
 # ci/stable.sh, which repeats a tagged run of the behaviors (BEHAVIORS_TAG). Each must
 # match, byte for byte, the file at the same path in foundation at the tag of the version
 # Cargo.lock pins, `v<version>`, or at the commit it pins while an app pair waits for foundation to

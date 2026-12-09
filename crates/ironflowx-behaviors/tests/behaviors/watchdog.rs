@@ -9,9 +9,11 @@ use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+use super::wait::poll;
 
 /// A process a scenario started, to kill if its run is failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,14 @@ fn kill(started: &[Started]) {
 
 /// The scenarios begun and not finished, each with what it started.
 type Open = Arc<Mutex<BTreeMap<String, Vec<Started>>>>;
+
+/// Takes `process` off what `scenario` started, if the scenario is still open.
+fn end(open: &Open, scenario: &str, process: Started) {
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(started) = open.get_mut(scenario) {
+        started.retain(|one| *one != process);
+    }
+}
 
 /// A run's bound, from `start` until it is dropped.
 pub struct Watchdog {
@@ -128,16 +138,28 @@ impl Begun {
 
     /// A process the scenario started, for the watchdog to kill. It is the scenario's to say when
     /// it `ended`, before it reaps it: a reaped process's ID may be another's.
-    pub fn started(&self, started: Started) {
+    pub fn started(&self, process: Started) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.entry(self.scenario.clone()).or_default().push(started);
+        open.entry(self.scenario.clone()).or_default().push(process);
     }
 
-    /// A process the scenario is about to reap, or has: not the watchdog's to kill any more.
-    pub fn ended(&self, ended: Started) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(started) = open.get_mut(&self.scenario) {
-            started.retain(|one| *one != ended);
+    /// A process the scenario is about to reap: not the watchdog's to kill any more.
+    pub fn ended(&self, process: Started) {
+        end(&self.open, &self.scenario, process);
+    }
+
+    /// `ended`, for a thread that outlives this borrow, as a teardown's does.
+    pub fn reaper(&self) -> impl Fn(Started) + Send + 'static {
+        let (open, scenario) = (self.open.clone(), self.scenario.clone());
+        move |process| end(&open, &scenario, process)
+    }
+
+    /// Kills what the scenario started and has not `ended`, as the watchdog would: for a teardown
+    /// that ran out of time. No process is reaped meanwhile: `ended` waits for this to return.
+    pub fn kill(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(started) = open.get(&self.scenario) {
+            kill(started);
         }
     }
 }
@@ -177,17 +199,10 @@ pub fn fixtures() {
     let open = scenarios.begin("open (a.feature:2)".into());
     open.started(Started::Group(Pid::from_child(&child)));
     let report = fires.recv_timeout(Duration::from_secs(30));
-    let killed = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if killed.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let status = poll(Duration::from_secs(10), || child.try_wait().unwrap());
+    if status.is_none() {
+        let _ = child.kill();
+    }
     assert_eq!(
         report.as_deref(),
         Ok("a slow run did not end in 50ms. Begun and not finished:\n  open (a.feature:2)"),
@@ -198,4 +213,32 @@ pub fn fixtures() {
         Some(Signal::KILL.as_raw()),
         "what an open scenario started is killed"
     );
+    drop(open);
+    drop(slow);
+
+    // A scenario's own kill takes what it started, and not what it has said ended.
+    let sleep = || {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("600").process_group(0).spawn().unwrap()
+    };
+    let (mut kept, mut left) = (sleep(), sleep());
+    let run = Watchdog::start_with("a run".into(), Duration::from_secs(60), |_| {});
+    let open = run.scenarios().begin("open (a.feature:3)".into());
+    let (kept_group, left_group) = (Pid::from_child(&kept), Pid::from_child(&left));
+    open.started(Started::Group(kept_group));
+    open.started(Started::Group(left_group));
+    let ended = open.reaper();
+    std::thread::spawn(move || ended(Started::Group(kept_group)))
+        .join()
+        .unwrap();
+    open.kill();
+    let killed = poll(Duration::from_secs(10), || left.try_wait().unwrap());
+    assert_eq!(
+        killed.and_then(|status| status.signal()),
+        Some(Signal::KILL.as_raw()),
+        "what a scenario started is killed by it"
+    );
+    assert_eq!(kept.try_wait().unwrap(), None, "what it said ended is not");
+    kept.kill().unwrap();
+    kept.wait().unwrap();
 }

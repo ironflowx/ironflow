@@ -21,8 +21,8 @@ use ironflowx_proto::{
     RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
+use super::binary::{Served as Binary, client};
 use super::output::Audit;
-use super::serve::Served as Binary;
 
 /// How many scenarios run at once against the binary, each with one of its own to start.
 pub const BINARIES: usize = 8;
@@ -154,9 +154,9 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-038", ""),
 ];
 
-/// Whether a case of foundation's run files is built against the binary: not `@local`, and not in
+/// Whether a case of foundation's run files can run on the binary: not `@local`, and not in
 /// `CLOCK`.
-pub fn built(scenario: &Scenario) -> bool {
+pub fn on_binary(scenario: &Scenario) -> bool {
     let clock = CLOCK.iter().any(|(id, example)| {
         has(&scenario.tags, id)
             && scenario
@@ -167,12 +167,12 @@ pub fn built(scenario: &Scenario) -> bool {
     runs_remotely(scenario) && !clock
 }
 
-/// Whether a case of foundation's run files runs: one that is built and, in a tagged run, carries
-/// the tag. Foundation's runner calls it, with `remote` always true here, and with no feature:
-/// none of foundation's files has a tag on its `Feature:` line.
+/// Whether a case of foundation's run files runs: one the binary can run and that, in a tagged
+/// run, carries the tag. Foundation's runner calls it, with `remote` always true here, and with no
+/// feature: none of foundation's files has a tag on its `Feature:` line.
 pub fn selected(scenario: &Scenario, remote: bool) -> bool {
     assert!(remote, "foundation's run files run against the binary only");
-    built(scenario) && tag().is_none_or(|tag| has(&scenario.tags, &tag))
+    on_binary(scenario) && tag().is_none_or(|tag| has(&scenario.tags, &tag))
 }
 
 /// How many binaries failed their stop and its key audit (TEN-3). Counted apart, since foundation's
@@ -225,7 +225,7 @@ impl Adapter {
         let served = start.await.unwrap();
         let key = std::fs::read_to_string(key_file).unwrap();
         let key = key.strip_suffix('\n').expect("a newline").to_owned();
-        let client = Client::new(&served.url()).unwrap();
+        let client = client(&served.url());
         let mut audit = Audit::default();
         audit.file_key(&key);
         let remote = Remote {

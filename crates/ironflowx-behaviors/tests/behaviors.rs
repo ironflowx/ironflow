@@ -4,6 +4,8 @@
 
 #[path = "behaviors/adapter.rs"]
 mod adapter;
+#[path = "behaviors/binary.rs"]
+mod binary;
 // Foundation's steps for its run files, vendored with them, and the helper they call.
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/support/claim.rs"]
 mod claim;
@@ -21,6 +23,8 @@ mod runs;
 mod serve;
 #[path = "behaviors/tenancy.rs"]
 mod tenancy;
+#[path = "behaviors/wait.rs"]
+mod wait;
 #[path = "behaviors/watchdog.rs"]
 mod watchdog;
 
@@ -960,7 +964,7 @@ fn tagged_cases(tag: &str) -> usize {
                 "executors.feature" => executors::LANGUAGES.len(),
                 "cli.feature" | "serve.feature" => 1,
                 "events.feature" | "tenancy.feature" => usize::from(runs_remotely(case)),
-                _ => usize::from(adapter::built(case)),
+                _ => usize::from(adapter::on_binary(case)),
             };
         }
     }
@@ -1116,12 +1120,13 @@ async fn events(remote: bool) -> (bool, usize) {
 #[tokio::main]
 async fn main() {
     output::fixtures();
+    wait::fixtures().await;
     watchdog::fixtures();
+    executors::fixtures();
     discover();
     let tag = adapter::tag();
-    serve::build();
-    serve::fixtures();
-    executors::fixtures().await;
+    binary::build();
+    binary::fixtures();
     // Foundation runs its files on the engine and through its door; this repository, against the
     // binary. The steps keep foundation's engine branch, so the runner stays a copy of
     // foundation's; those of the run files are foundation's own, vendored.

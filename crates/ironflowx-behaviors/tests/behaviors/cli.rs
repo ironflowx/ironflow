@@ -9,13 +9,13 @@ use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
 use ironflowx_proto::wire::FILE_DESCRIPTOR_SET;
-use ironflowx_proto::{Call, Client, Operations as _, WhoamiRequest};
+use ironflowx_proto::{Call, Operations as _, WhoamiRequest};
 use prost_reflect::DescriptorPool;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::binary::{Served, client, command, output, serve_command};
 use super::output::{Audit, Delivery};
-use super::serve::{Served, command, output, serve_command};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 22;
@@ -955,7 +955,7 @@ async fn use_seed(w: &mut Cli) {
     let mut cmd = serve_command(&dir, "127.0.0.1:0");
     let served = Served::start_command(cmd.env("IRONFLOWX_SEED", key));
     served.ready();
-    let client = Client::new(&served.url()).unwrap();
+    let client = client(&served.url());
     let cx = Call::with_key(Secret::new(key.to_owned()));
     let me = client.whoami(&cx, WhoamiRequest {}).await.unwrap();
     assert_eq!(me.key_id.unwrap().to_string(), seed["key_id"]);

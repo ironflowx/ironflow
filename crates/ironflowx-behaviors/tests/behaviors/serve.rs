@@ -2,14 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
-use std::io::{Read as _, Seek as _, Write as _};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
-use std::os::unix::fs::{FileExt as _, PermissionsExt};
-use std::os::unix::process::CommandExt as _;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connectrpc::client::{
@@ -25,381 +21,18 @@ use ironflowx_proto::wire::{
     op_error,
 };
 use ironflowx_proto::{
-    Call, Client, EmitBatchResponse, EmitResponse, ListEventsRequest, ListKeysRequest, OpError,
-    Operation, Operations as _,
+    Call, EmitBatchResponse, EmitResponse, ListEventsRequest, ListKeysRequest, OpError, Operation,
+    Operations as _,
 };
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::process::{Signal, kill_process};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::binary::{CALL, Served, client, command, get, output, post_json, serve_command, until};
 use super::output::{Audit, Delivery};
-use super::watchdog::{Begun, Started, Watchdog};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
-
-const LATE: Duration = Duration::from_secs(30);
-
-/// How long a command that answers and exits has to do both.
-const ANSWER: Duration = Duration::from_secs(60);
-
-static BINARY: OnceLock<PathBuf> = OnceLock::new();
-
-/// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
-/// package.
-pub fn build() {
-    let mut cargo = Command::new(env!("CARGO"));
-    // Run by cargo, this has the toolchain rustup chose in RUSTUP_TOOLCHAIN. Run alone, as
-    // ci/stable.sh runs it, it has not, and rustup would choose again for each rustc by its
-    // directory, which for a dependency is outside this repository: the default toolchain.
-    if let Some(toolchain) = option_env!("RUSTUP_TOOLCHAIN") {
-        cargo.env("RUSTUP_TOOLCHAIN", toolchain);
-    }
-    let out = cargo
-        .args(["build", "-p", "ironflowx-bin", "--locked"])
-        .arg("--message-format=json")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "ironflowx-bin builds");
-    let binary = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|m| m["target"]["name"] == "ironflowx" && m["target"]["kind"][0] == "bin")
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .expect("cargo names the binary");
-    BINARY.set(binary).expect("built once");
-}
-
-/// The binary, with no variable of ours set.
-pub fn command() -> Command {
-    let mut command = Command::new(BINARY.get().expect("the binary is built"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("IRONFLOWX_") {
-            command.env_remove(name);
-        }
-    }
-    command
-}
-
-/// A started `ironflowx serve`, killed when dropped, and what it has logged.
-pub struct Served {
-    child: Child,
-    stdout: File,
-    log: Mutex<Log>,
-}
-
-/// What the engine has written to stderr: a file, read as it grows. Not a pipe: on macOS std
-/// makes one and only then sets its ends close-on-exec, so a child another thread starts in
-/// between holds them, and a reader gets no end-of-file until that child has exited too (#53).
-struct Log {
-    file: File,
-    /// The whole lines read so far.
-    lines: Vec<String>,
-    /// Where in the file the next line starts.
-    next: u64,
-}
-
-impl Log {
-    /// Reads the lines written since the last call; at the `end`, once the engine has exited, also
-    /// a last one with no newline. It reads at a place of its own: the engine writes at the file's.
-    fn read(&mut self, end: bool) {
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 8192];
-        loop {
-            let at = self.next + bytes.len() as u64;
-            let read = self.file.read_at(&mut chunk, at).unwrap();
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        let newline = bytes.iter().rposition(|byte| *byte == b'\n');
-        let whole = if end {
-            bytes.len()
-        } else {
-            newline.map_or(0, |at| at + 1)
-        };
-        let text = std::str::from_utf8(&bytes[..whole]).expect("serve stderr is UTF-8");
-        self.lines.extend(text.lines().map(str::to_owned));
-        self.next += whole as u64;
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Served {
-    /// Scans the live engine, then stops it with SIGTERM and checks the entire output and disk.
-    pub fn stop(mut self, data_dir: &Path, audit: &Audit) -> String {
-        if let Some(gone) = self.gone(audit) {
-            panic!("{gone}");
-        }
-        self.ready();
-        audit.directory(data_dir);
-        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
-        let status = until("stopped", || self.child.try_wait().unwrap());
-        assert_eq!(status.code(), Some(0));
-        self.finished(data_dir, audit)
-    }
-
-    /// If the engine has exited with no stop of ours: how, and the end of its log, audited first.
-    /// A scenario whose engine is gone fails for another reason, which would otherwise be all it
-    /// says.
-    fn gone(&mut self, audit: &Audit) -> Option<String> {
-        let status = self.child.try_wait().unwrap()?;
-        let mut log = self.log.lock().unwrap();
-        log.read(true);
-        audit.diagnostics(log.lines.join("\n").as_bytes(), "serve stderr");
-        let end = log.lines[log.lines.len().saturating_sub(20)..].join("\n");
-        Some(format!(
-            "the engine had exited before its stop, with {status}. Its log ends:\n{end}"
-        ))
-    }
-
-    fn finished(mut self, data_dir: &Path, audit: &Audit) -> String {
-        self.log.lock().unwrap().read(true);
-        self.stdout.rewind().unwrap();
-        let mut stdout = Vec::new();
-        self.stdout.read_to_end(&mut stdout).unwrap();
-        assert!(stdout.is_empty(), "TEN-3: serve stdout");
-        let log = self.log();
-        audit.diagnostics(log.as_bytes(), "serve stderr");
-        audit.directory(data_dir);
-        log
-    }
-
-    pub fn start(data_dir: &Path, listen: &str) -> Self {
-        Self::start_command(&mut serve_command(data_dir, listen))
-    }
-
-    pub fn start_command(command: &mut Command) -> Self {
-        let stdout = tempfile::tempfile().unwrap();
-        let stderr = tempfile::tempfile().unwrap();
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap())
-            .spawn()
-            .unwrap();
-        let log = Log {
-            file: stderr,
-            lines: Vec::new(),
-            next: 0,
-        };
-        Self {
-            child,
-            stdout,
-            log: Mutex::new(log),
-        }
-    }
-
-    /// What `f` makes of the lines logged so far.
-    fn lines<T>(&self, f: impl FnOnce(&[String]) -> T) -> T {
-        let mut log = self.log.lock().unwrap();
-        log.read(false);
-        f(&log.lines)
-    }
-
-    pub fn log(&self) -> String {
-        self.lines(|lines| lines.join("\n"))
-    }
-
-    /// The engine's process, for a signal or a watchdog. It is this `Served`'s to reap.
-    pub fn pid(&self) -> Pid {
-        Pid::from_child(&self.child)
-    }
-
-    /// The URLs of the `listening` lines so far.
-    fn listening(&self) -> Vec<String> {
-        self.lines(|lines| lines.iter().filter_map(|line| listening(line)).collect())
-    }
-
-    pub fn url(&self) -> String {
-        until("listening", || self.listening().into_iter().next())
-    }
-
-    /// Waits until `/ready` answers 200.
-    pub fn ready(&self) {
-        let url = self.url();
-        until("ready", || (get(&url, "/ready") == 200).then_some(()));
-    }
-
-    /// Whether `/ready` answers 200 by now: for a caller that waits elsewhere.
-    pub fn is_ready(&self) -> bool {
-        let url = self.listening().into_iter().next();
-        url.is_some_and(|url| get(&url, "/ready") == 200)
-    }
-}
-
-/// The URL of a `listening` line of the log, if `line` is one.
-fn listening(line: &str) -> Option<String> {
-    let line = serde_json::from_str::<Value>(line).ok()?;
-    (line["fields"]["message"] == "listening")
-        .then(|| line["fields"]["url"].as_str().expect("a URL").to_owned())
-}
-
-/// What `command` writes and how it exits, as `Command::output` gives them, but through files and
-/// within `ANSWER`: no pipe for another process to hold (`Log`), and no wait without an end. One
-/// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
-/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing.
-pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(stdin.map_or_else(Stdio::null, |_| Stdio::piped()))
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    if let Some(stdin) = stdin {
-        // One that reads none of it can end first.
-        let _ = child.stdin.take().expect("a pipe").write_all(stdin);
-    }
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if started.elapsed() >= ANSWER {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{what} did not exit in {ANSWER:?}");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let mut out = Output {
-        status,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    // The command wrote at the place it shares with these, which is now each one's end.
-    stdout.rewind()?;
-    stdout.read_to_end(&mut out.stdout)?;
-    stderr.rewind()?;
-    stderr.read_to_end(&mut out.stderr)?;
-    Ok(out)
-}
-
-fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let started = Instant::now();
-    loop {
-        if let Some(value) = f() {
-            return value;
-        }
-        assert!(started.elapsed() < LATE, "not {what} in time");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// A started engine on cases made for it, under a watchdog: a stop that waited for another
-/// process is failed by it, and not left to hang the run.
-pub fn fixtures() {
-    let what = "the fixtures of a started engine";
-    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
-    let scenarios = watchdog.scenarios();
-    let stop = "the stop of an engine whose stderr another process holds";
-    held_stderr(&scenarios.begin(stop.into()));
-    gone_engine(&scenarios.begin("the report of an engine that is gone".into()));
-}
-
-/// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
-/// shell started first, in its process group. A child another thread starts while std makes a
-/// pipe is such a process on macOS (`Log`). The stop must not wait for it.
-fn held_stderr(fixture: &Begun) {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.path().join("data");
-    let serve = serve_command(&data_dir, "127.0.0.1:0");
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", r#"sleep 600 & exec "$@""#, "sh"])
-        .arg(serve.get_program())
-        .args(serve.get_args())
-        .process_group(0);
-    for (name, value) in serve.get_envs() {
-        match value {
-            Some(value) => cmd.env(name, value),
-            None => cmd.env_remove(name),
-        };
-    }
-    let served = Served::start_command(&mut cmd);
-    let group = served.pid();
-    fixture.started(Started::Group(group));
-    served.ready();
-    let key = std::fs::read_to_string(data_dir.join("admin.key")).unwrap();
-    let mut audit = Audit::default();
-    audit.file_key(key.strip_suffix('\n').expect("a newline"));
-    served.stop(&data_dir, &audit);
-    // The sleep, which the stop left running: the group is still its own.
-    fixture.ended(Started::Group(group));
-    kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
-}
-
-/// An engine that is gone before its stop says how it went, and what it logged last.
-fn gone_engine(fixture: &Begun) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut served = Served::start(&dir.path().join("data"), "127.0.0.1:0");
-    fixture.started(Started::Process(served.pid()));
-    served.ready();
-    let audit = Audit::default();
-    assert_eq!(served.gone(&audit), None, "a live engine");
-    kill_process(served.pid(), Signal::KILL).unwrap();
-    // `gone` reaps it.
-    fixture.ended(Started::Process(served.pid()));
-    let gone = until("gone", || served.gone(&audit));
-    let (how, log) = gone.split_once('\n').expect("a log");
-    assert_eq!(
-        how,
-        "the engine had exited before its stop, with signal: 9 (SIGKILL). Its log ends:"
-    );
-    assert!(log.lines().any(|line| listening(line).is_some()), "{log}");
-}
-
-/// A connection to the binary at `url`. Connecting, each write and each read have `LATE` to end,
-/// so a binary that does not answer fails the wait instead of holding it.
-fn connect(url: &str) -> TcpStream {
-    let addr = url.strip_prefix("http://").expect("an http URL");
-    let addr = addr.to_socket_addrs().unwrap().next().expect("an address");
-    let stream = TcpStream::connect_timeout(&addr, LATE)
-        .unwrap_or_else(|e| panic!("no connection to {url} in {LATE:?}: {e}"));
-    stream.set_read_timeout(Some(LATE)).unwrap();
-    stream.set_write_timeout(Some(LATE)).unwrap();
-    stream
-}
-
-/// The status `GET <path>` answers, with no key.
-fn get(url: &str, path: &str) -> u16 {
-    let mut stream = connect(url);
-    let answered = write!(stream, "GET {path} HTTP/1.0\r\n\r\n");
-    let mut answer = String::new();
-    answered
-        .and_then(|()| stream.read_to_string(&mut answer))
-        .unwrap_or_else(|e| panic!("no answer to GET {path} from {url} in {LATE:?}: {e}"));
-    let status = answer.split(' ').nth(1).expect("a status");
-    status.parse().unwrap()
-}
-
-/// What the RPC answers, as the JSON it sends.
-fn post_json(url: &str, rpc: &str, key: &str, body: &str) -> Value {
-    let mut stream = connect(url);
-    let length = body.len();
-    let answered = write!(
-        stream,
-        "POST /{rpc} HTTP/1.0\r\nauthorization: Bearer {key}\r\n\
-         content-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
-    );
-    let mut answer = String::new();
-    answered
-        .and_then(|()| stream.read_to_string(&mut answer))
-        .unwrap_or_else(|e| panic!("no answer to POST /{rpc} from {url} in {LATE:?}: {e}"));
-    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
-    assert!(head.starts_with("HTTP/1.0 200 "), "{head}");
-    serde_json::from_str(body).unwrap()
-}
 
 #[derive(World)]
 #[world(init = Self::new)]
@@ -566,8 +199,9 @@ impl Serve {
         self.served.take().unwrap().stop(&data_dir, &self.audit)
     }
 
+    /// Each call through it ends within `CALL`, as a `client`'s does.
     fn config(&self) -> ClientConfig {
-        ClientConfig::new(self.served().url().parse().unwrap())
+        ClientConfig::new(self.served().url().parse().unwrap()).with_default_timeout(CALL)
     }
 
     /// What a client of `protocol` is made of.
@@ -598,7 +232,7 @@ impl Serve {
 
     /// Creates a key with the scopes `names` quotes, with the admin key; its text.
     async fn create(&mut self, names: &str) -> String {
-        let client = Client::new(&self.served().url()).unwrap();
+        let client = client(&self.served().url());
         let cx = Call::with_key(Secret::new(self.key().to_owned()));
         let scopes = names.split('"').skip(1).step_by(2);
         let request = ironflowx_proto::CreateKeyRequest {
@@ -737,7 +371,7 @@ fn log_names(w: &mut Serve, name: String) {
 )]
 async fn key_scopes(w: &mut Serve) {
     w.read_key();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let me = client.whoami(&cx, ironflowx_proto::WhoamiRequest {}).await;
     let me = me.unwrap();
@@ -988,7 +622,7 @@ fn resource_exhausted(w: &mut Serve) {
 
 #[then("the observer lists no events")]
 async fn observer_lists_none(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let key = w.observer_key.clone().expect("an observer");
     let request = ListEventsRequest {
         limit: None,
@@ -1064,7 +698,7 @@ fn second_is_error(w: &mut Serve, message: String) {
 #[then(r#"with the key in "admin.key", listing keys shows no key with origin "recovered""#)]
 #[then("listing keys shows only the bootstrap key")]
 async fn only_the_bootstrap_key(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client.list_keys(&cx, ListKeysRequest::default()).await;
     let page = page.unwrap();
@@ -1072,20 +706,6 @@ async fn only_the_bootstrap_key(w: &mut Serve) {
     let bootstrap = w.key()[4..40].parse().unwrap();
     assert_eq!(keys, [(bootstrap, KeyOrigin::Minted)]);
     assert_eq!(page.next, None);
-}
-
-pub fn serve_command(data_dir: &Path, listen: &str) -> Command {
-    let mut cmd = command();
-    cmd.args([
-        "serve",
-        "--log-level",
-        "trace",
-        "--listen",
-        listen,
-        "--data-dir",
-    ])
-    .arg(data_dir);
-    cmd
 }
 
 fn new_seed(audit: &mut Audit) -> String {
@@ -1131,7 +751,7 @@ fn no_key_file(w: &mut Serve) {
 #[then("the kept key still authenticates")]
 #[then(r#"the seed key authenticates with scopes "read", "write", "admin" and "execute""#)]
 async fn authenticates(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let key = w.seed.as_deref().or(w.key.as_deref()).unwrap();
     let cx = Call::with_key(Secret::new(key.to_owned()));
     let me = client
@@ -1148,7 +768,7 @@ async fn authenticates(w: &mut Serve) {
 #[given("the engine is served and its bootstrap key revoked itself")]
 async fn revoked_bootstrap(w: &mut Serve) {
     served_with_key(w);
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let key_id = w.key()[4..40].to_owned();
     client
@@ -1212,7 +832,7 @@ async fn check_recovery(w: &mut Serve, stdout: bool) {
 
 #[then(r#"listing keys shows it with origin "recovered""#)]
 async fn recovered_origin(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client
         .list_keys(&cx, ListKeysRequest::default())
@@ -1487,7 +1107,7 @@ async fn revoked_seed(w: &mut Serve) {
     generated_seed(w);
     serve_seed(w, "as the value of IRONFLOWX_SEED".into());
     w.served().ready();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let seed = w.seed.as_ref().unwrap();
     let a = Call::with_key(Secret::new(seed.to_owned()));
     let k = client
@@ -1531,7 +1151,7 @@ fn seed_warning(w: &mut Serve) {
 
 #[then("key A is refused as an invalid key")]
 async fn old_seed_refused(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.seed.as_ref().unwrap().to_owned()));
     let error = client
         .whoami(&cx, ironflowx_proto::WhoamiRequest {})
@@ -1572,7 +1192,7 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
 #[given("the engine is served and a client emitted 100 events and saw each acknowledged")]
 async fn acknowledged_events(w: &mut Serve) {
     served_with_key(w);
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     for _ in 0..100 {
         let event = client
@@ -1597,7 +1217,7 @@ async fn acknowledged_events(w: &mut Serve) {
 fn signal(w: &mut Serve) {
     w.audit.directory(&w.data_dir());
     w.signalled = Some(Instant::now());
-    kill_process(Pid::from_child(&w.served().child), Signal::TERM).unwrap();
+    kill_process(w.served().pid(), Signal::TERM).unwrap();
 }
 
 #[then("serve exits with code 0 within 11 seconds")]
@@ -1609,7 +1229,7 @@ async fn stopped(w: &mut Serve) {
             Instant::now() <= deadline,
             "serve did not stop within 11 seconds"
         );
-        if let Some(status) = served.child.try_wait().unwrap() {
+        if let Some(status) = served.exited() {
             assert_eq!(status.code(), Some(0));
             served.finished(&w.data_dir(), &w.audit);
             return;
@@ -1622,7 +1242,7 @@ async fn stopped(w: &mut Serve) {
 async fn still_there(w: &mut Serve) {
     served_again(w);
     w.served().ready();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client
         .list_events(

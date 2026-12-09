@@ -22,8 +22,9 @@ use rustix::process::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::binary::{Served, admin_key, client, command, ready_at};
 use super::output::Audit;
-use super::serve::{Served, command};
+use super::wait::{poll, within};
 use super::watchdog::{Begun, Started, Watchdog};
 
 /// How many scenarios run with each executor.
@@ -33,14 +34,30 @@ pub const RUNS: usize = 10;
 const LATE: Duration = Duration::from_secs(150);
 
 /// How long a run of the feature with one executor may take; it takes about a minute.
-const DEADLINE: Duration = Duration::from_secs(600);
+const FEATURE: Duration = Duration::from_secs(600);
 
 /// How long a scenario's teardown may take: the engine has 30 seconds to be ready, and as long
 /// again to stop.
 const TEARDOWN: Duration = Duration::from_secs(90);
 
-/// How long the engine has to answer a call of a scenario step. None of them waits there.
-const CALL: Duration = Duration::from_secs(30);
+/// An executor that has exited or was killed: seen, and not reaped. Until the teardown reaps it,
+/// its ID is its group's and no other's, so no scenario step reaps one.
+const SEEN: WaitIdOptions = WaitIdOptions::EXITED
+    .union(WaitIdOptions::NOHANG)
+    .union(WaitIdOptions::NOWAIT);
+
+/// Whether the executor `pid` runs, and how it ended if it does not.
+fn state(pid: Pid) -> String {
+    match waitid(WaitId::Pid(pid), SEEN | WaitIdOptions::STOPPED) {
+        Ok(None) => "running".to_owned(),
+        Ok(Some(status)) if status.stopped() => "stopped".to_owned(),
+        Ok(Some(status)) => match (status.exit_status(), status.terminating_signal()) {
+            (Some(code), _) => format!("exited with {code}"),
+            (None, signal) => format!("ended by signal {}", signal.unwrap_or_default()),
+        },
+        Err(e) => format!("not to be seen ({e})"),
+    }
+}
 
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
@@ -122,7 +139,7 @@ impl Executors {
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.url()).unwrap().with_timeout(CALL)
+        client(&self.url())
     }
 
     fn admin(&self) -> Call {
@@ -134,21 +151,11 @@ impl Executors {
     }
 
     /// Each executor, whether it still runs, and its log, searched for keys first: what a wait
-    /// that ran out has to show for it.
-    fn executors(&self) -> String {
-        let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    /// that ran out has to show for it (#75).
+    fn executor_report(&self) -> String {
         let mut text = String::new();
         for (n, child) in self.executors.iter().enumerate() {
-            let state = match waitid(WaitId::Pid(Pid::from_child(child)), peek) {
-                Ok(None) => "running".to_owned(),
-                Ok(Some(status)) => match (status.exit_status(), status.terminating_signal()) {
-                    (Some(code), _) => format!("exited with {code}"),
-                    (None, Some(signal)) => format!("ended by signal {signal}"),
-                    (None, None) => "stopped".to_owned(),
-                },
-                // Reaped by a scenario step.
-                Err(_) => "ended".to_owned(),
-            };
+            let state = state(Pid::from_child(child));
             let log = self.log(n);
             self.audit.check(log.as_bytes(), "executor output");
             text.push_str(&format!("\nexecutor {n}, {state}:\n{log}"));
@@ -239,7 +246,7 @@ impl Executors {
     async fn written(&self, name: &str, count: usize) {
         let what = format!("{count} {name:?}");
         let written = || (self.count(name) >= count).then_some(());
-        until_seen(&what, || self.executors(), written).await;
+        until_seen(&what, || self.executor_report(), written).await;
     }
 
     async fn journal(&self) -> Vec<JournalEntry> {
@@ -272,7 +279,7 @@ impl Executors {
             assert!(
                 started.elapsed() < LATE,
                 "the run did not end: {run:?}{}",
-                self.executors()
+                self.executor_report()
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -290,9 +297,10 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors and stops the engine, off the thread every scenario runs on: a stop
-    /// that takes its time must not hold another scenario's next poll. One that outlasts
-    /// `TEARDOWN` fails the scenario, which names it and what it waited for.
+    /// Kills the executors and stops the engine. The waits are off the thread every scenario runs
+    /// on: a stop that takes its time must not hold another scenario's next poll. A teardown that
+    /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
+    /// had not come to reap is killed.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let served = self.served.take();
@@ -307,60 +315,53 @@ impl Executors {
                 "no engine"
             }
         );
-        // The teardown reaps them, so from here they are not the watchdog's to kill.
+        // None is reaped yet, so each ID is still its group's.
         for child in &executors {
-            self.begun().ended(Started::Group(Pid::from_child(child)));
+            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
         }
-        if let Some(served) = &served {
-            self.begun().ended(Started::Process(served.pid()));
-        }
+        // Each is the watchdog's, and this scenario's, to kill until the teardown comes to reap it.
+        let ended = self.begun().reaper();
         let teardown = move || {
             for (n, mut child) in executors.into_iter().enumerate() {
-                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                ended(Started::Group(Pid::from_child(&child)));
                 let _ = child.wait();
                 let log = dir.join(format!("executor-{n}.log"));
                 audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
             if let Some(served) = served {
+                // The stop reaps it, and each of its waits has an end: a stop that fails kills it.
+                ended(Started::Process(served.pid()));
                 served.stop(&data_dir, &audit);
             }
         };
         if within(TEARDOWN, teardown).await.is_none() {
+            self.begun().kill();
             let scenario = self.begun().name();
             panic!("{scenario}: {what} did not end in {TEARDOWN:?}");
         }
     }
 }
 
-/// What `f` returns, run on a thread of its own, if it ends within `bound`. Not a blocking task of
-/// the runtime, which waits for each of those when it shuts down: a thread left behind here ends
-/// with the process.
-async fn within<T: Send + 'static>(
-    bound: Duration,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let thread = std::thread::spawn(f);
-    let started = Instant::now();
-    while !thread.is_finished() {
-        if started.elapsed() >= bound {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Some(
-        thread
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-    )
-}
-
-/// `within` on work made for it: some that ends, and some that would not.
-pub async fn fixtures() {
-    assert_eq!(within(TEARDOWN, || 7).await, Some(7));
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let stuck = within(Duration::from_millis(50), move || held.recv().is_ok());
-    assert_eq!(stuck.await, None, "work that outlasts its bound");
-    drop(release);
+/// The state of an executor, on processes made for it.
+pub fn fixtures() {
+    let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+    let pid = Pid::from_child(&child);
+    let late = Duration::from_secs(10);
+    assert_eq!(state(pid), "running");
+    kill_process(pid, Signal::STOP).unwrap();
+    let stopped = poll(late, || (state(pid) == "stopped").then_some(()));
+    assert!(stopped.is_some(), "{}", state(pid));
+    kill_process(pid, Signal::KILL).unwrap();
+    let killed = poll(late, || (state(pid) == "ended by signal 9").then_some(()));
+    assert!(killed.is_some(), "{}", state(pid));
+    // Seen, and not reaped.
+    assert_eq!(state(pid), "ended by signal 9");
+    child.wait().unwrap();
+    let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+    let pid = Pid::from_child(&child);
+    let exited = poll(late, || (state(pid) == "exited with 3").then_some(()));
+    assert!(exited.is_some(), "{}", state(pid));
+    child.wait().unwrap();
 }
 
 async fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
@@ -385,7 +386,8 @@ async fn until_seen<T>(
 }
 
 /// Serves the scenario's data directory, in place of the engine it had, if any. The engine starts
-/// on the thread every scenario runs on, and is waited for between the polls of the others.
+/// on the thread every scenario runs on, and is waited for between the polls of the others: each
+/// probe of it, which may wait for an answer, is on a thread of its own.
 async fn serve(w: &mut Executors, listen: String) {
     if let Some(killed) = w.served.take() {
         w.begun().ended(Started::Process(killed.pid()));
@@ -395,14 +397,22 @@ async fn serve(w: &mut Executors, listen: String) {
     let served = Served::start(&w.data_dir(), &listen);
     w.begun().started(Started::Process(served.pid()));
     let served = w.served.insert(served);
-    until("the engine ready", || served.is_ready().then_some(())).await;
+    let url = until("the engine listening", || served.listens()).await;
+    let started = Instant::now();
+    loop {
+        let probed = url.clone();
+        if within(LATE, move || ready_at(&probed)).await == Some(true) {
+            return;
+        }
+        assert!(started.elapsed() < LATE, "the engine not ready in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[given("the engine is served on a fresh data directory")]
 async fn served(w: &mut Executors) {
     serve(w, "127.0.0.1:0".into()).await;
-    let key = std::fs::read_to_string(w.data_dir().join("admin.key")).unwrap();
-    w.admin = key.strip_suffix('\n').expect("a newline").to_owned();
+    w.admin = admin_key(&w.data_dir());
     w.audit.file_key(&w.admin);
 }
 
@@ -549,10 +559,8 @@ async fn killed(w: &mut Executors) {
     // The executor alone: what it started must stop calling the engine without it.
     let pid = Pid::from_child(&w.executors[0]);
     kill_process(pid, Signal::KILL).unwrap();
-    // Seen and not reaped: until the teardown reaps it, its ID is its group's and no other's.
-    let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     until("killed", || {
-        let status = waitid(WaitId::Pid(pid), peek).unwrap();
+        let status = waitid(WaitId::Pid(pid), SEEN).unwrap();
         status.filter(WaitIdStatus::killed)
     })
     .await;
@@ -574,13 +582,10 @@ async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
     let pid = Pid::from_child(&w.executors[0]);
     kill_process(pid, Signal::TERM).unwrap();
-    // Reaped here, so not the watchdog's to kill any more.
-    w.begun().ended(Started::Group(pid));
-    let child = &mut w.executors[0];
-    let status = until("stopped", || child.try_wait().unwrap()).await;
+    until("stopped", || waitid(WaitId::Pid(pid), SEEN).unwrap()).await;
     let log = w.log(0);
     w.audit.check(log.as_bytes(), "executor output");
-    assert!(status.success(), "{status:?}: {log}");
+    assert_eq!(state(pid), "exited with 0", "{log}");
     assert!(log.contains("executor: released"), "{log}");
     w.go();
     w.spawn();
@@ -679,7 +684,7 @@ async fn stops_when_it_wakes(w: &mut Executors) {
         let conflict = log.find("executor: conflict")?;
         log[conflict..].contains("executor: claiming").then_some(())
     };
-    until_seen("a conflict, then a claim", || w.executors(), stopped).await;
+    until_seen("a conflict, then a claim", || w.executor_report(), stopped).await;
     assert_eq!(w.count("notify"), 1, "{:?}", w.lines());
 }
 
@@ -727,7 +732,7 @@ fn holds(w: &mut Executors, text: String) {
 
 /// Runs `executors.feature` with one executor: whether a scenario failed, and how many passed.
 pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) {
-    let watchdog = Watchdog::start(format!("executors.feature ({language:?})"), DEADLINE);
+    let watchdog = Watchdog::start(format!("executors.feature ({language:?})"), FEATURE);
     let scenarios = watchdog.scenarios();
     let writer = Executors::cucumber::<&str>()
         .max_concurrent_scenarios(super::adapter::BINARIES)
