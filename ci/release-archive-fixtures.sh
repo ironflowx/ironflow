@@ -7,6 +7,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/original" "$work/pack" "$work/untrusted" "$work/extra-scope"
 tar -xzf "$archive" -C "$work/original"
+# proto/'s files, as the archive lists them; each fixture but those of the members holds all.
+proto=()
+while IFS= read -r file; do
+  proto+=("$file")
+done < <(cd "$work/original" && find proto -type f | LC_ALL=C sort)
 fixture="$work/pack/fixture.tar.gz"
 verify=ci/verify-release-archive.sh
 
@@ -16,21 +21,49 @@ repack() (
   shasum -a 256 fixture.tar.gz >fixture.tar.gz.sha256
 )
 
-repack ironflowx LICENSE
+repack ironflowx LICENSE "${proto[@]}"
 printf 'corrupt' >> "$fixture"
 reason="archive SHA-256 checksum does not match"
 ci/must-reject.sh "$reason" -- "$verify" "$target" "$version" "$fixture"
-repack ironflowx LICENSE
+repack ironflowx LICENSE "${proto[@]}"
 (cd "$work/pack" && shasum -a 512 fixture.tar.gz >fixture.tar.gz.sha256)
 ci/must-reject.sh "$reason" -- "$verify" "$target" "$version" "$fixture"
 
-repack ironflowx
-ci/must-reject.sh 'unexpected archive members' -- "$verify" "$target" "$version" "$fixture"
-repack ironflowx LICENSE LICENSE
-ci/must-reject.sh 'unexpected archive members' -- "$verify" "$target" "$version" "$fixture"
+members=(
+  "ironflowx ${proto[*]}"
+  "ironflowx LICENSE LICENSE ${proto[*]}"
+  # No proto/, a .proto file short, proto/ as a directory, and a file more.
+  "ironflowx LICENSE"
+  "ironflowx LICENSE ${proto[*]:1}"
+  "ironflowx LICENSE proto"
+  "ironflowx LICENSE ${proto[*]} proto/more.proto"
+)
+for list in "${members[@]}"; do
+  [[ $list != *more.proto ]] || touch "$work/original/proto/more.proto"
+  # Split on purpose: no member's name holds a space.
+  # shellcheck disable=SC2086
+  repack $list
+  ci/must-reject.sh 'unexpected archive members' -- "$verify" "$target" "$version" "$fixture"
+done
+rm "$work/original/proto/more.proto"
+
+# A .proto file that is not foundation's at the pin, and a descriptor set that is not the crate's.
+schema=proto/ironflowx/v1/execution.proto
+cp "$work/original/$schema" "$work/schema"
+printf '// changed\n' >>"$work/original/$schema"
+repack ironflowx LICENSE "${proto[@]}"
+ci/must-reject.sh "archive proto/ does not match foundation's .proto files" -- \
+  "$verify" "$target" "$version" "$fixture"
+cp "$work/schema" "$work/original/$schema"
+cp "$work/original/proto/descriptor_set.binpb" "$work/descriptor_set"
+printf 'changed' >>"$work/original/proto/descriptor_set.binpb"
+repack ironflowx LICENSE "${proto[@]}"
+ci/must-reject.sh 'archive descriptor set is not the one ironflowx-proto exports' -- \
+  "$verify" "$target" "$version" "$fixture"
+cp "$work/descriptor_set" "$work/original/proto/descriptor_set.binpb"
 
 printf 'wrong licence\n' >"$work/original/LICENSE"
-repack ironflowx LICENSE
+repack ironflowx LICENSE "${proto[@]}"
 ci/must-reject.sh 'archive licence does not match LICENSE' -- "$verify" "$target" "$version" "$fixture"
 ci/must-reject.sh 'archive binary did not report version 0.0.0' -- "$verify" "$target" 0.0.0 "$archive"
 cp LICENSE "$work/original/LICENSE"
@@ -53,7 +86,7 @@ SH
 cli="$work/original/ironflowx"
 chmod +x "$cli"
 export RELEASE_FIXTURE_BINARY="$work/real-ironflowx"
-repack ironflowx LICENSE
+repack ironflowx LICENSE "${proto[@]}"
 for mode in stale-commit two-objects wrong-protocol; do
   ci/must-reject.sh "archive binary did not report version $version" -- \
     env RELEASE_FIXTURE_MODE="$mode" "$verify" "$target" "$version" "$fixture"
