@@ -45,13 +45,18 @@ impl Watchdog {
     /// Watches a run, named by `what`. If it is not dropped within `bound`, it prints the
     /// scenarios still open, kills what they started and exits the process with status 1.
     pub fn start(what: String, bound: Duration) -> Self {
-        Self::with(what, bound, |report| {
+        Self::start_with(what, bound, |report| {
             eprintln!("{report}");
             std::process::exit(1)
         })
     }
 
-    fn with(what: String, bound: Duration, expired: impl FnOnce(String) + Send + 'static) -> Self {
+    /// As `start`, but a run that outlasts its bound is given to `expired`, as the report of it.
+    fn start_with(
+        what: String,
+        bound: Duration,
+        expired: impl FnOnce(String) + Send + 'static,
+    ) -> Self {
         let open = Open::default();
         let (ended, end) = mpsc::channel::<()>();
         let watched = open.clone();
@@ -121,18 +126,14 @@ impl Begun {
         &self.scenario
     }
 
-    /// Kills what the scenario started and has not seen end: for a teardown that could not.
-    pub fn kill(&self) {
-        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        kill(open.get(&self.scenario).map_or(&[], Vec::as_slice));
-    }
-
+    /// A process the scenario started, for the watchdog to kill. It is the scenario's to say when
+    /// it `ended`, before it reaps it: a reaped process's ID may be another's.
     pub fn started(&self, started: Started) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.entry(self.scenario.clone()).or_default().push(started);
     }
 
-    /// A process the scenario has seen end, so its ID may be another's by now.
+    /// A process the scenario is about to reap, or has: not the watchdog's to kill any more.
     pub fn ended(&self, ended: Started) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(started) = open.get_mut(&self.scenario) {
@@ -152,7 +153,7 @@ impl Drop for Begun {
 pub fn fixtures() {
     let (fired, fires) = mpsc::channel::<String>();
     let report = fired.clone();
-    let quick = Watchdog::with("a quick run".into(), Duration::from_secs(60), move |text| {
+    let quick = Watchdog::start_with("a quick run".into(), Duration::from_secs(60), move |text| {
         report.send(text).unwrap();
     });
     drop(quick.scenarios().begin("begun (a.feature:1)".into()));
@@ -164,7 +165,7 @@ pub fn fixtures() {
         .process_group(0)
         .spawn()
         .unwrap();
-    let slow = Watchdog::with(
+    let slow = Watchdog::start_with(
         "a slow run".into(),
         Duration::from_millis(50),
         move |text| {

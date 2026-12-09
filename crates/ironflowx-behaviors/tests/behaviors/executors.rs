@@ -16,7 +16,9 @@ use ironflowx_proto::{
     JournalKind, ListRunsRequest, Operations as _, PutFunctionRequest, Run, RunStatus,
     StartRunRequest,
 };
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, kill_process_group, waitid,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -33,9 +35,12 @@ const LATE: Duration = Duration::from_secs(150);
 /// How long a run of the feature with one executor may take; it takes about a minute.
 const DEADLINE: Duration = Duration::from_secs(600);
 
-/// How long an engine's start or a scenario's teardown may take: the engine has 30 seconds to be
-/// ready, and as long again to stop.
-const OFF_THREAD: Duration = Duration::from_secs(90);
+/// How long a scenario's teardown may take: the engine has 30 seconds to be ready, and as long
+/// again to stop.
+const TEARDOWN: Duration = Duration::from_secs(90);
+
+/// How long the engine has to answer a call of a scenario step. None of them waits there.
+const CALL: Duration = Duration::from_secs(30);
 
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
@@ -45,6 +50,9 @@ pub enum Language {
     Bash,
     Python,
 }
+
+/// The reference executors: the feature runs once with each.
+pub const LANGUAGES: [Language; 2] = [Language::Bash, Language::Python];
 
 impl Language {
     fn files(self) -> (&'static str, &'static str) {
@@ -114,7 +122,7 @@ impl Executors {
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.url()).unwrap()
+        Client::new(&self.url()).unwrap().with_timeout(CALL)
     }
 
     fn admin(&self) -> Call {
@@ -257,7 +265,8 @@ impl Executors {
     }
 
     /// Kills the executors and stops the engine, off the thread every scenario runs on: a stop
-    /// that takes its time must not hold another scenario's next poll.
+    /// that takes its time must not hold another scenario's next poll. One that outlasts
+    /// `TEARDOWN` fails the scenario, which names it and what it waited for.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let served = self.served.take();
@@ -272,6 +281,13 @@ impl Executors {
                 "no engine"
             }
         );
+        // The teardown reaps them, so from here they are not the watchdog's to kill.
+        for child in &executors {
+            self.begun().ended(Started::Group(Pid::from_child(child)));
+        }
+        if let Some(served) = &served {
+            self.begun().ended(Started::Process(served.pid()));
+        }
         let teardown = move || {
             for (n, mut child) in executors.into_iter().enumerate() {
                 let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
@@ -283,22 +299,11 @@ impl Executors {
                 served.stop(&data_dir, &audit);
             }
         };
-        off_thread(self.begun(), &what, teardown).await;
+        if within(TEARDOWN, teardown).await.is_none() {
+            let scenario = self.begun().name();
+            panic!("{scenario}: {what} did not end in {TEARDOWN:?}");
+        }
     }
-}
-
-/// Runs `f` on a thread of its own and waits for it, for `OFF_THREAD` at most. Then it kills
-/// what the scenario started and fails, naming the scenario and `what` it waited for.
-async fn off_thread<T: Send + 'static>(
-    scenario: &Begun,
-    what: &str,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    if let Some(value) = within(OFF_THREAD, f).await {
-        return value;
-    }
-    scenario.kill();
-    panic!("{}: {what} did not end in {OFF_THREAD:?}", scenario.name());
 }
 
 /// What `f` returns, run on a thread of its own, if it ends within `bound`. Not a blocking task of
@@ -325,7 +330,7 @@ async fn within<T: Send + 'static>(
 
 /// `within` on work made for it: some that ends, and some that would not.
 pub async fn fixtures() {
-    assert_eq!(within(OFF_THREAD, || 7).await, Some(7));
+    assert_eq!(within(TEARDOWN, || 7).await, Some(7));
     let (release, held) = std::sync::mpsc::channel::<()>();
     let stuck = within(Duration::from_millis(50), move || held.recv().is_ok());
     assert_eq!(stuck.await, None, "work that outlasts its bound");
@@ -343,24 +348,18 @@ async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// Serves the scenario's data directory, in place of the engine it had, if any.
+/// Serves the scenario's data directory, in place of the engine it had, if any. The engine starts
+/// on the thread every scenario runs on, and is waited for between the polls of the others.
 async fn serve(w: &mut Executors, listen: String) {
-    let killed = w.served.take();
-    let was = killed.as_ref().map(Served::pid);
-    let data_dir = w.data_dir();
-    let start = move || {
-        // Dropping it sends SIGKILL.
+    if let Some(killed) = w.served.take() {
+        w.begun().ended(Started::Process(killed.pid()));
+        // Dropping it sends SIGKILL, and reaps it.
         drop(killed);
-        let served = Served::start(&data_dir, &listen);
-        served.ready();
-        served
-    };
-    let served = off_thread(w.begun(), "the engine's start", start).await;
-    if let Some(was) = was {
-        w.begun().ended(Started::Process(was));
     }
+    let served = Served::start(&w.data_dir(), &listen);
     w.begun().started(Started::Process(served.pid()));
-    w.served = Some(served);
+    let served = w.served.insert(served);
+    until("the engine ready", || served.is_ready().then_some(())).await;
 }
 
 #[given("the engine is served on a fresh data directory")]
@@ -512,9 +511,15 @@ async fn second_waiting(w: &mut Executors) {
 async fn killed(w: &mut Executors) {
     w.written("pay", 1).await;
     // The executor alone: what it started must stop calling the engine without it.
-    kill_process(Pid::from_child(&w.executors[0]), Signal::KILL).unwrap();
-    let child = &mut w.executors[0];
-    until("killed", || child.try_wait().unwrap()).await;
+    let pid = Pid::from_child(&w.executors[0]);
+    kill_process(pid, Signal::KILL).unwrap();
+    // Seen and not reaped: until the teardown reaps it, its ID is its group's and no other's.
+    let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    until("killed", || {
+        let status = waitid(WaitId::Pid(pid), peek).unwrap();
+        status.filter(WaitIdStatus::killed)
+    })
+    .await;
     w.go();
     w.spawn();
 }
@@ -531,11 +536,12 @@ async fn engine_killed(w: &mut Executors) {
 #[when("the executor is sent SIGTERM and another one starts")]
 async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
-    kill_process(Pid::from_child(&w.executors[0]), Signal::TERM).unwrap();
+    let pid = Pid::from_child(&w.executors[0]);
+    kill_process(pid, Signal::TERM).unwrap();
+    // Reaped here, so not the watchdog's to kill any more.
+    w.begun().ended(Started::Group(pid));
     let child = &mut w.executors[0];
-    let group = Started::Group(Pid::from_child(child));
     let status = until("stopped", || child.try_wait().unwrap()).await;
-    w.begun().ended(group);
     let log = w.log(0);
     w.audit.check(log.as_bytes(), "executor output");
     assert!(status.success(), "{status:?}: {log}");

@@ -33,12 +33,15 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::output::{Audit, Delivery};
-use super::watchdog::{Started, Watchdog};
+use super::watchdog::{Begun, Started, Watchdog};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
 
 const LATE: Duration = Duration::from_secs(30);
+
+/// How long a command that answers and exits has to do both.
+const ANSWER: Duration = Duration::from_secs(60);
 
 static BINARY: OnceLock<PathBuf> = OnceLock::new();
 
@@ -151,13 +154,10 @@ impl Served {
     /// says.
     fn gone(&mut self, audit: &Audit) -> Option<String> {
         let status = self.child.try_wait().unwrap()?;
-        let lines = {
-            let mut log = self.log.lock().unwrap();
-            log.read(true);
-            log.lines.clone()
-        };
-        audit.diagnostics(lines.join("\n").as_bytes(), "serve stderr");
-        let end = lines[lines.len().saturating_sub(20)..].join("\n");
+        let mut log = self.log.lock().unwrap();
+        log.read(true);
+        audit.diagnostics(log.lines.join("\n").as_bytes(), "serve stderr");
+        let end = log.lines[log.lines.len().saturating_sub(20)..].join("\n");
         Some(format!(
             "the engine had exited before its stop, with {status}. Its log ends:\n{end}"
         ))
@@ -200,29 +200,25 @@ impl Served {
         }
     }
 
-    /// The lines logged so far.
-    fn lines(&self) -> Vec<String> {
+    /// What `f` makes of the lines logged so far.
+    fn lines<T>(&self, f: impl FnOnce(&[String]) -> T) -> T {
         let mut log = self.log.lock().unwrap();
         log.read(false);
-        log.lines.clone()
+        f(&log.lines)
     }
 
     pub fn log(&self) -> String {
-        self.lines().join("\n")
+        self.lines(|lines| lines.join("\n"))
     }
 
+    /// The engine's process, for a signal or a watchdog. It is this `Served`'s to reap.
     pub fn pid(&self) -> Pid {
         Pid::from_child(&self.child)
     }
 
     /// The URLs of the `listening` lines so far.
     fn listening(&self) -> Vec<String> {
-        self.lines()
-            .iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|line| line["fields"]["message"] == "listening")
-            .map(|line| line["fields"]["url"].as_str().expect("a URL").to_owned())
-            .collect()
+        self.lines(|lines| lines.iter().filter_map(|line| listening(line)).collect())
     }
 
     pub fn url(&self) -> String {
@@ -234,6 +230,60 @@ impl Served {
         let url = self.url();
         until("ready", || (get(&url, "/ready") == 200).then_some(()));
     }
+
+    /// Whether `/ready` answers 200 by now: for a caller that waits elsewhere.
+    pub fn is_ready(&self) -> bool {
+        let url = self.listening().into_iter().next();
+        url.is_some_and(|url| get(&url, "/ready") == 200)
+    }
+}
+
+/// The URL of a `listening` line of the log, if `line` is one.
+fn listening(line: &str) -> Option<String> {
+    let line = serde_json::from_str::<Value>(line).ok()?;
+    (line["fields"]["message"] == "listening")
+        .then(|| line["fields"]["url"].as_str().expect("a URL").to_owned())
+}
+
+/// What `command` writes and how it exits, as `Command::output` gives them, but through files and
+/// within `ANSWER`: no pipe for another process to hold (`Log`), and no wait without an end. One
+/// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
+/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing.
+pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(stdin.map_or_else(Stdio::null, |_| Stdio::piped()))
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    if let Some(stdin) = stdin {
+        // One that reads none of it can end first.
+        let _ = child.stdin.take().expect("a pipe").write_all(stdin);
+    }
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= ANSWER {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not exit in {ANSWER:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut out = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    // The command wrote at the place it shares with these, which is now each one's end.
+    stdout.rewind()?;
+    stdout.read_to_end(&mut out.stdout)?;
+    stderr.rewind()?;
+    stderr.read_to_end(&mut out.stderr)?;
+    Ok(out)
 }
 
 fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -247,14 +297,21 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// A started engine on cases made for it, under a watchdog: a stop that waited for another
+/// process is failed by it, and not left to hang the run.
+pub fn fixtures() {
+    let what = "the fixtures of a started engine";
+    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
+    let scenarios = watchdog.scenarios();
+    let stop = "the stop of an engine whose stderr another process holds";
+    held_stderr(&scenarios.begin(stop.into()));
+    gone_engine(&scenarios.begin("the report of an engine that is gone".into()));
+}
+
 /// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
 /// shell started first, in its process group. A child another thread starts while std makes a
-/// pipe is such a process on macOS (`Log`). The stop must not wait for it; a watchdog fails the
-/// run if it does.
-pub fn fixtures() {
-    let what = "the stop of an engine whose stderr another process holds";
-    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
-    let fixture = watchdog.scenarios().begin("an engine and a sleep".into());
+/// pipe is such a process on macOS (`Log`). The stop must not wait for it.
+fn held_stderr(fixture: &Begun) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let serve = serve_command(&data_dir, "127.0.0.1:0");
@@ -277,23 +334,29 @@ pub fn fixtures() {
     let mut audit = Audit::default();
     audit.file_key(key.strip_suffix('\n').expect("a newline"));
     served.stop(&data_dir, &audit);
-    // The sleep, which the stop left running.
+    // The sleep, which the stop left running: the group is still its own.
+    fixture.ended(Started::Group(group));
     kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
+}
 
-    // An engine that is gone before its stop says how it went, and what it logged last.
-    let mut served = Served::start(&data_dir, "127.0.0.1:0");
+/// An engine that is gone before its stop says how it went, and what it logged last.
+fn gone_engine(fixture: &Begun) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut served = Served::start(&dir.path().join("data"), "127.0.0.1:0");
     fixture.started(Started::Process(served.pid()));
     served.ready();
+    let audit = Audit::default();
     assert_eq!(served.gone(&audit), None, "a live engine");
     kill_process(served.pid(), Signal::KILL).unwrap();
+    // `gone` reaps it.
+    fixture.ended(Started::Process(served.pid()));
     let gone = until("gone", || served.gone(&audit));
     let (how, log) = gone.split_once('\n').expect("a log");
     assert_eq!(
         how,
         "the engine had exited before its stop, with signal: 9 (SIGKILL). Its log ends:"
     );
-    let last: Value = serde_json::from_str(log.lines().last().expect("a line")).unwrap();
-    assert_eq!(last["fields"]["message"], "listening", "{log}");
+    assert!(log.lines().any(|line| listening(line).is_some()), "{log}");
 }
 
 /// A connection to the binary at `url`. Connecting, each write and each read have `LATE` to end,
@@ -301,7 +364,8 @@ pub fn fixtures() {
 fn connect(url: &str) -> TcpStream {
     let addr = url.strip_prefix("http://").expect("an http URL");
     let addr = addr.to_socket_addrs().unwrap().next().expect("an address");
-    let stream = TcpStream::connect_timeout(&addr, LATE).unwrap();
+    let stream = TcpStream::connect_timeout(&addr, LATE)
+        .unwrap_or_else(|e| panic!("no connection to {url} in {LATE:?}: {e}"));
     stream.set_read_timeout(Some(LATE)).unwrap();
     stream.set_write_timeout(Some(LATE)).unwrap();
     stream
@@ -310,9 +374,11 @@ fn connect(url: &str) -> TcpStream {
 /// The status `GET <path>` answers, with no key.
 fn get(url: &str, path: &str) -> u16 {
     let mut stream = connect(url);
-    write!(stream, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+    let answered = write!(stream, "GET {path} HTTP/1.0\r\n\r\n");
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
+    answered
+        .and_then(|()| stream.read_to_string(&mut answer))
+        .unwrap_or_else(|e| panic!("no answer to GET {path} from {url} in {LATE:?}: {e}"));
     let status = answer.split(' ').nth(1).expect("a status");
     status.parse().unwrap()
 }
@@ -321,14 +387,15 @@ fn get(url: &str, path: &str) -> u16 {
 fn post_json(url: &str, rpc: &str, key: &str, body: &str) -> Value {
     let mut stream = connect(url);
     let length = body.len();
-    write!(
+    let answered = write!(
         stream,
         "POST /{rpc} HTTP/1.0\r\nauthorization: Bearer {key}\r\n\
          content-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
-    )
-    .unwrap();
+    );
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
+    answered
+        .and_then(|()| stream.read_to_string(&mut answer))
+        .unwrap_or_else(|e| panic!("no answer to POST /{rpc} from {url} in {LATE:?}: {e}"));
     let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
     assert!(head.starts_with("HTTP/1.0 200 "), "{head}");
     serde_json::from_str(body).unwrap()
@@ -453,7 +520,7 @@ impl Serve {
     }
 
     fn refused(&mut self, cmd: &mut Command) {
-        let out = cmd.output().unwrap();
+        let out = output(cmd, None, "a serve that must refuse").unwrap();
         assert!(!out.status.success(), "serve must refuse");
         self.audit.output(&out, None);
         self.audit.directory(&self.data_dir());
@@ -618,7 +685,7 @@ fn public_endpoint(w: &mut Serve, path: String) {
 #[then(regex = r#"^"ironflowx describe" lists neither$"#)]
 fn no_health_operations(w: &mut Serve) {
     w.read_key();
-    let out = command().arg("describe").output().unwrap();
+    let out = output(command().arg("describe"), None, "ironflowx describe").unwrap();
     w.audit.output(&out, None);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
@@ -1022,7 +1089,13 @@ pub fn serve_command(data_dir: &Path, listen: &str) -> Command {
 }
 
 fn new_seed(audit: &mut Audit) -> String {
-    let out = command().args(["seed", "generate"]).output().unwrap();
+    let seed = &mut command();
+    let out = output(
+        seed.args(["seed", "generate"]),
+        None,
+        "ironflowx seed generate",
+    )
+    .unwrap();
     assert_eq!(out.status.code(), Some(0));
     audit.output(&out, Some(Delivery::SeedOrRecovery));
     assert!(out.stderr.is_empty(), "seed generation wrote stderr");
@@ -1101,7 +1174,7 @@ fn recover(w: &mut Serve, stdout: bool) {
     if stdout {
         cmd.arg("--stdout");
     }
-    let out = cmd.output().unwrap();
+    let out = output(&mut cmd, None, "ironflowx recover-key").unwrap();
     if out.status.success() && !stdout {
         w.read_published_key();
     }

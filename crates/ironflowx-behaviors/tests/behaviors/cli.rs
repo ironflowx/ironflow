@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use cucumber::gherkin::Step;
 use cucumber::writer::Stats as _;
@@ -16,7 +15,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::output::{Audit, Delivery};
-use super::serve::{Served, command, serve_command};
+use super::serve::{Served, command, output, serve_command};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 22;
@@ -88,18 +87,11 @@ impl Cli {
             assert_eq!(value, None, "it only drops variables");
             shell.env_remove(name);
         }
-        let mut child = shell
-            .current_dir(self.dir.path())
-            .envs(&self.variables)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // One that reads none of it can end first.
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
+        shell.current_dir(self.dir.path()).envs(&self.variables);
         let mut words = args.split_whitespace();
+        // The command's name: an argument after it may be a key.
+        let what = format!("ironflowx {}", words.clone().next().unwrap_or_default());
+        let out = output(&mut shell, Some(stdin.as_bytes()), &what).unwrap();
         let delivery = match (words.next(), words.next()) {
             (Some("keys"), Some("create")) => Some(Delivery::Create),
             (Some("seed"), Some("generate")) => Some(Delivery::SeedOrRecovery),
@@ -406,7 +398,8 @@ fn fails(w: &mut Cli, exit: i32, code: String) {
     regex = r#"^stdout is a JSON object with "version", "commit" and "protocol" "ironflowx.v1"$"#
 )]
 fn version(w: &mut Cli) {
-    let head = Command::new("git").args(["rev-parse", "HEAD"]).output();
+    let mut git = Command::new("git");
+    let head = output(git.args(["rev-parse", "HEAD"]), None, "git rev-parse");
     let head = head.ok().filter(|out| out.status.success());
     let commit = head.map_or_else(
         || "unknown".into(),
