@@ -145,6 +145,10 @@ impl Served {
         self.log.lock().unwrap().join("\n")
     }
 
+    pub fn pid(&self) -> Pid {
+        Pid::from_child(&self.child)
+    }
+
     /// The URLs of the `listening` lines so far.
     fn listening(&self) -> Vec<String> {
         let log = self.log.lock().unwrap();
@@ -1356,10 +1360,13 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
             Box::pin(async {})
         })
         .fail_on_skipped()
-        .run(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/behaviors/serve.feature"
-        ))
+        .filter_run(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/behaviors/serve.feature"
+            ),
+            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+        )
         .await;
     let passed = writer.scenarios_stats().passed;
     (writer.execution_has_failed(), passed)

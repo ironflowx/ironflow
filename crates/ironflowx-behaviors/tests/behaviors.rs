@@ -21,11 +21,13 @@ mod runs;
 mod serve;
 #[path = "behaviors/tenancy.rs"]
 mod tenancy;
+#[path = "behaviors/watchdog.rs"]
+mod watchdog;
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use adapter::{Adapter, BINARIES, runs_remotely};
+use adapter::{Adapter, BINARIES, runs_remotely, tagged};
 use cucumber::feature::Ext as _;
 use cucumber::gherkin::{Feature, GherkinEnv};
 use cucumber::writer::Stats as _;
@@ -906,25 +908,63 @@ impl cucumber::Parser<&'static str> for Unescaped {
     type Output = futures::stream::Iter<std::vec::IntoIter<cucumber::parser::Result<Feature>>>;
 
     fn parse(self, path: &'static str, _: Self::Cli) -> Self::Output {
-        let text = std::fs::read_to_string(path).unwrap();
-        let text: String = text.lines().map(|l| cells(l) + "\n").collect();
-        let mut feature =
-            Feature::parse(text, GherkinEnv::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
-        feature.path = Some(path.into());
-        // Each file's scenario declarations, before outline expansion, so a scenario cannot be
-        // added or dropped unnoticed.
-        let expected = SCENARIOS
-            .iter()
-            .find(|(name, _)| path.ends_with(name))
-            .map(|(_, count)| *count);
-        assert_eq!(
-            Some(feature.scenarios.len()),
-            expected,
-            "{path}: scenario count"
-        );
-        let feature = feature.expand_examples().expect("examples expand");
+        let feature = feature_file(path)
+            .expand_examples()
+            .expect("examples expand");
         futures::stream::iter(vec![Ok(feature)])
     }
+}
+
+/// A feature file, parsed as `Unescaped` reads it, before outline expansion.
+fn feature_file(path: &str) -> Feature {
+    let text = std::fs::read_to_string(path).unwrap();
+    let text: String = text.lines().map(|l| cells(l) + "\n").collect();
+    let mut feature =
+        Feature::parse(text, GherkinEnv::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
+    feature.path = Some(path.into());
+    // Each file's scenario declarations, before outline expansion, so a scenario cannot be
+    // added or dropped unnoticed.
+    let expected = SCENARIOS
+        .iter()
+        .find(|(name, _)| path.ends_with(name))
+        .map(|(_, count)| *count);
+    assert_eq!(
+        Some(feature.scenarios.len()),
+        expected,
+        "{path}: scenario count"
+    );
+    feature
+}
+
+/// How many cases a run tagged `tag` passes: those that carry it, on themselves or on their
+/// feature, and not `@pending`, an outline once per example, each as often as it runs here. Read
+/// from the files, not from what ran, so a filter that takes more or fewer cases does not match it.
+fn tagged_cases(tag: &str) -> usize {
+    let mut cases = 0;
+    for (file, _) in SCENARIOS {
+        let dir = if std::path::Path::new(DIR).join(file).exists() {
+            DIR
+        } else {
+            FOUNDATION
+        };
+        let feature = feature_file(&format!("{dir}/{file}"))
+            .expand_examples()
+            .expect("examples expand");
+        for case in &feature.scenarios {
+            let has = |name: &str| case.tags.iter().chain(&feature.tags).any(|t| t == name);
+            if !has(tag) || has("pending") {
+                continue;
+            }
+            cases += match *file {
+                // Once with each reference executor.
+                "executors.feature" => 2,
+                "cli.feature" | "serve.feature" => 1,
+                "events.feature" | "tenancy.feature" => usize::from(runs_remotely(case)),
+                _ => usize::from(adapter::built(case)),
+            };
+        }
+    }
+    cases
 }
 
 fn cells(line: &str) -> String {
@@ -1064,7 +1104,9 @@ async fn events(remote: bool) -> (bool, usize) {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../vendor/foundation/docs/behaviors/events.feature"
             ),
-            move |_, _, scenario| !remote || runs_remotely(scenario),
+            move |feature, _, scenario| {
+                (!remote || runs_remotely(scenario)) && tagged(feature, scenario)
+            },
         )
         .await;
     let passed = writer.scenarios_stats().passed;
@@ -1074,7 +1116,9 @@ async fn events(remote: bool) -> (bool, usize) {
 #[tokio::main]
 async fn main() {
     output::fixtures();
+    watchdog::fixtures();
     discover();
+    let tag = adapter::tag();
     serve::build();
     // Foundation runs its files on the engine and through its door; this repository, against the
     // binary. The steps keep foundation's engine branch, so the runner stays a copy of
@@ -1108,7 +1152,9 @@ async fn main() {
         } else {
             runs::run::<runs::Runs>(path, true).await
         };
-        assert_eq!(not_built, pending, "{file}: cases pending");
+        if tag.is_none() {
+            assert_eq!(not_built, pending, "{file}: cases pending");
+        }
         runs.push((file.to_owned(), (failed, passed), door - clock));
     }
     let stops = adapter::STOPS_FAILED.load(std::sync::atomic::Ordering::Relaxed);
@@ -1121,8 +1167,19 @@ async fn main() {
             executors::RUNS,
         ));
     }
-    for (file, (failed, passed), expected) in runs {
+    for (file, (failed, _), _) in &runs {
         assert!(!failed, "{file} failed");
+    }
+    // A tagged run checks the cases with its tag; ci/stable.sh reads the line it prints.
+    if let Some(tag) = tag {
+        let passed: usize = runs.iter().map(|(_, (_, passed), _)| passed).sum();
+        let cases = tagged_cases(&tag);
+        assert!(cases > 0, "no case is tagged @{tag} and not @pending");
+        assert_eq!(passed, cases, "@{tag}: cases passed");
+        println!("behaviors: {cases} tagged scenarios passed");
+        return;
+    }
+    for (file, (_, passed), expected) in runs {
         assert_eq!(passed, expected, "{file}: scenarios run");
     }
 }

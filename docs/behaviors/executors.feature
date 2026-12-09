@@ -2,6 +2,7 @@
 # the binary. Conventions: README.md. The loop they implement:
 # ../executors.md.
 
+@XTR
 Feature: An executor in any language
 
   Background:

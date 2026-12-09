@@ -980,10 +980,13 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
             Box::pin(async {})
         })
         .fail_on_skipped()
-        .run(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/behaviors/cli.feature"
-        ))
+        .filter_run(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/behaviors/cli.feature"
+            ),
+            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+        )
         .await;
     let passed = writer.scenarios_stats().passed;
     (writer.execution_has_failed(), passed)

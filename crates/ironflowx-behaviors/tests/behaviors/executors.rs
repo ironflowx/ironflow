@@ -22,12 +22,16 @@ use tempfile::TempDir;
 
 use super::output::Audit;
 use super::serve::{Served, command};
+use super::watchdog::{Begun, Started, Watchdog};
 
 /// How many scenarios run with each executor.
 pub const RUNS: usize = 10;
 
 /// Longer than a lapsed 60-second lease and a claim's 20-second wait.
 const LATE: Duration = Duration::from_secs(150);
+
+/// How long a run of the feature with one executor may take; it takes about a minute.
+const DEADLINE: Duration = Duration::from_secs(600);
 
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
@@ -62,6 +66,8 @@ pub struct Executors {
     lease: Option<u32>,
     run: Option<String>,
     audit: Audit,
+    /// The scenario, open to the run's watchdog until the World is dropped.
+    begun: Option<Begun>,
 }
 
 impl fmt::Debug for Executors {
@@ -87,7 +93,12 @@ impl Executors {
             lease: None,
             run: None,
             audit: Audit::default(),
+            begun: None,
         }
+    }
+
+    fn begun(&self) -> &Begun {
+        self.begun.as_ref().expect("a scenario that has begun")
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -157,6 +168,8 @@ impl Executors {
             .stderr(log)
             .spawn()
             .unwrap();
+        self.begun()
+            .started(Started::Group(Pid::from_child(&child)));
         self.executors.push(child);
     }
 
@@ -264,20 +277,30 @@ async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-async fn serve(data_dir: PathBuf, listen: String) -> Served {
+/// Serves the scenario's data directory, in place of the engine it had, if any.
+async fn serve(w: &mut Executors, listen: String) {
+    if let Some(killed) = w.served.take() {
+        let pid = killed.pid();
+        // Dropping it sends SIGKILL.
+        drop(killed);
+        w.begun().ended(Started::Process(pid));
+    }
+    let data_dir = w.data_dir();
     // Off the thread every scenario runs on.
-    tokio::task::spawn_blocking(move || {
+    let served = tokio::task::spawn_blocking(move || {
         let served = Served::start(&data_dir, &listen);
         served.ready();
         served
     })
     .await
-    .unwrap()
+    .unwrap();
+    w.begun().started(Started::Process(served.pid()));
+    w.served = Some(served);
 }
 
 #[given("the engine is served on a fresh data directory")]
 async fn served(w: &mut Executors) {
-    w.served = Some(serve(w.data_dir(), "127.0.0.1:0".into()).await);
+    serve(w, "127.0.0.1:0".into()).await;
     let key = std::fs::read_to_string(w.data_dir().join("admin.key")).unwrap();
     w.admin = key.strip_suffix('\n').expect("a newline").to_owned();
     w.audit.file_key(&w.admin);
@@ -435,9 +458,7 @@ async fn engine_killed(w: &mut Executors) {
     w.written("pay", 1).await;
     let url = w.url();
     let listen = url.strip_prefix("http://").expect("an http URL").to_owned();
-    // Dropping it sends SIGKILL.
-    drop(w.served.take());
-    w.served = Some(serve(w.data_dir(), listen).await);
+    serve(w, listen).await;
     w.go();
 }
 
@@ -446,7 +467,9 @@ async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
     kill_process(Pid::from_child(&w.executors[0]), Signal::TERM).unwrap();
     let child = &mut w.executors[0];
+    let group = Started::Group(Pid::from_child(child));
     let status = until("stopped", || child.try_wait().unwrap()).await;
+    w.begun().ended(group);
     let log = w.log(0);
     w.audit.check(log.as_bytes(), "executor output");
     assert!(status.success(), "{status:?}: {log}");
@@ -596,11 +619,20 @@ fn holds(w: &mut Executors, text: String) {
 
 /// Runs `executors.feature` with one executor: whether a scenario failed, and how many passed.
 pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) {
+    let watchdog = Watchdog::start(format!("executors.feature ({language:?})"), DEADLINE);
+    let scenarios = watchdog.scenarios();
     let writer = Executors::cucumber::<&str>()
         .max_concurrent_scenarios(super::adapter::BINARIES)
         .with_parser(parser)
-        .before(move |_, _, _, world| {
+        .before(move |feature, _, scenario, world| {
             world.language = language;
+            let file = feature.path.as_deref().and_then(Path::file_name);
+            world.begun = Some(scenarios.begin(format!(
+                "{} ({}:{})",
+                scenario.name,
+                file.expect("a feature file").to_string_lossy(),
+                scenario.position.line
+            )));
             Box::pin(async {})
         })
         .after(|_, _, _, _, world| {
@@ -610,10 +642,13 @@ pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) 
             Box::pin(async {})
         })
         .fail_on_skipped()
-        .run(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/behaviors/executors.feature"
-        ))
+        .filter_run(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/behaviors/executors.feature"
+            ),
+            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+        )
         .await;
     let passed = writer.scenarios_stats().passed;
     (writer.execution_has_failed(), passed)
