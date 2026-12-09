@@ -28,6 +28,12 @@ trap 'rm -rf "$tmp"' EXIT
 
 log() { printf 'executor: %s\n' "$*" >&2; }
 
+# Whether process $1 has ended: gone, or a zombie its parent has yet to reap.
+gone() {
+  case $(ps -o stat= -p "$1" 2>/dev/null) in '' | Z*) return 0 ;; esac
+  return 1
+}
+
 # Runs `ironflowx ARGS...`: its answer in `answer`, a refusal's message in `message`, the CLI's exit
 # code returned. While the engine is unavailable (8), or its answer was lost (6), it sends the call
 # again: an execution call sent again repeats no work, and the run of a claim whose answer was lost
@@ -35,8 +41,7 @@ log() { printf 'executor: %s\n' "$*" >&2; }
 call() {
   local code
   while :; do
-    # Gone, or a zombie its parent has yet to reap.
-    case $(ps -o stat= -p "$$" 2>/dev/null) in '' | Z*) exit 1 ;; esac
+    ! gone "$$" || exit 1
     answer=$(ironflowx "$@" 2>&1)
     code=$?
     [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || break
@@ -90,14 +95,21 @@ ended() {
   exit 0
 }
 
-# Stops a process and every process under it, each frozen first so that it starts no other, and
-# adds each to `stopped`.
+# Stops a process and every process under it, each frozen first so that it starts no other. Each
+# is sent SIGTERM once the processes under it have ended, its parent still frozen, so that none
+# outlives its parent: in launchd's session, where launchd's jobs run, macOS counts a process
+# that ends after its parent as one leaving the group, and with a process of the group frozen it
+# then sends the whole group, this executor too, SIGHUP (ironflow#69). Returns once all but $1
+# have ended.
 stop_tree() {
-  local child
+  local child children
   kill -STOP "$1" 2>/dev/null || return 0
-  stopped="$stopped $1"
-  for child in $(pgrep -P "$1"); do
+  children=$(pgrep -P "$1")
+  for child in $children; do
     stop_tree "$child"
+  done
+  for child in $children; do
+    until gone "$child"; do sleep 0.1; done
   done
   kill -TERM "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null
@@ -106,13 +118,8 @@ stop_tree() {
 # Stops the turn, then waits until none of its processes is left, a step's shutdown handler
 # included, so that no work goes on once the run is given back.
 stop_turn() {
-  local pid
-  stopped=
   stop_tree "$1"
   wait "$1"
-  for pid in $stopped; do
-    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
-  done
   exit 143
 }
 
@@ -232,7 +239,8 @@ while [ -z "$stopping" ]; do
       status=$?
     done
     run_pid=
-    kill "$beat_pid" 2>/dev/null
+    # Its sleep first, which would otherwise outlive it.
+    stop_tree "$beat_pid"
     wait "$beat_pid"
   fi
   if [ -n "$stopping" ] && [ "$status" -ne 0 ]; then
