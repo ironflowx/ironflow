@@ -29,12 +29,15 @@ repack ironflowx LICENSE "${proto[@]}"
 (cd "$work/pack" && shasum -a 512 fixture.tar.gz >fixture.tar.gz.sha256)
 ci/must-reject.sh "$reason" -- "$verify" "$target" "$version" "$fixture"
 
+# The descriptor set sorts first, so the rest are the .proto files.
+protos=("${proto[@]:1}")
 members=(
   "ironflowx ${proto[*]}"
   "ironflowx LICENSE LICENSE ${proto[*]}"
-  # No proto/, a .proto file short, proto/ as a directory, and a file more.
+  # No proto/, no descriptor set, a .proto file short, proto/ as a directory, and a file more.
   "ironflowx LICENSE"
-  "ironflowx LICENSE ${proto[*]:1}"
+  "ironflowx LICENSE ${protos[*]}"
+  "ironflowx LICENSE proto/descriptor_set.binpb ${protos[*]:1}"
   "ironflowx LICENSE proto"
   "ironflowx LICENSE ${proto[*]} proto/more.proto"
 )
@@ -47,7 +50,8 @@ for list in "${members[@]}"; do
 done
 rm "$work/original/proto/more.proto"
 
-# A .proto file that is not foundation's at the pin, and a descriptor set that is not the crate's.
+# A .proto file that is not foundation's at the pin, a descriptor set of other files, and one
+# that is not the crate's.
 schema=proto/ironflowx/v1/execution.proto
 cp "$work/original/$schema" "$work/schema"
 printf '// changed\n' >>"$work/original/$schema"
@@ -56,7 +60,14 @@ ci/must-reject.sh "archive proto/ does not match foundation's .proto files" -- \
   "$verify" "$target" "$version" "$fixture"
 cp "$work/schema" "$work/original/$schema"
 cp "$work/original/proto/descriptor_set.binpb" "$work/descriptor_set"
-printf 'changed' >>"$work/original/proto/descriptor_set.binpb"
+# A set of one file, of another name: field 1, a file, whose field 1 is its name.
+printf '\012\032\012\030ironflowx/v1/other.proto' >"$work/original/proto/descriptor_set.binpb"
+repack ironflowx LICENSE "${proto[@]}"
+ci/must-reject.sh "archive descriptor set does not name the archive's .proto files" -- \
+  "$verify" "$target" "$version" "$fixture"
+# The crate's set with one field more, 15, empty: the same files, and not the same set.
+cp "$work/descriptor_set" "$work/original/proto/descriptor_set.binpb"
+printf '\172\000' >>"$work/original/proto/descriptor_set.binpb"
 repack ironflowx LICENSE "${proto[@]}"
 ci/must-reject.sh 'archive descriptor set is not the one ironflowx-proto exports' -- \
   "$verify" "$target" "$version" "$fixture"

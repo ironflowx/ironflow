@@ -21,11 +21,8 @@ members=(ironflowx LICENSE)
 while IFS= read -r file; do
   mkdir -p "$work/proto/$(dirname "$file")"
   install -m 644 "$proto/$file" "$work/proto/$file"
-done < <(cd "$proto" && find . -type f | sed 's|^\./||')
-# An example of ironflowx-cli, which has no engine crate and no fault point to build (SRV-1): it
-# prints the set and leaves the binary, built before this script ran, as it is.
-cargo run --quiet --release --locked -p ironflowx-cli --example descriptor_set \
-  --target "$target" >"$work/proto/descriptor_set.binpb"
+done < <(cd "$proto" && find . -type f -name '*.proto' | sed 's|^\./||')
+ci/descriptor-set.sh "$target" >"$work/proto/descriptor_set.binpb"
 # Each file by name, sorted: tar would add the directories, in the file system's order.
 while IFS= read -r file; do
   members+=("$file")

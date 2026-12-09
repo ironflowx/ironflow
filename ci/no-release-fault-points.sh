@@ -9,7 +9,8 @@
 # cargo text is exempt only outside pipes, redirects, and substitutions in steps with no unquoted
 # grouping or compound-keyword tokens ((, ), {, }, if/then/.../esac), so logging in a step with an
 # unrelated if/brace block or an unquoted keyword argument is refused (release.yml has none).
-# Commands hidden in external scripts or constructed from shell variables are outside this check.
+# Commands hidden in external scripts or constructed from shell variables are outside this check;
+# ci/release-script-builds.sh reads the scripts the archive job runs.
 set -euo pipefail
 
 workflow=${1:-.github/workflows/release.yml}

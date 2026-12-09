@@ -76,7 +76,7 @@ sequenceDiagram
 
 ## Run it
 
-Choose the archive and its `.sha256` file for your platform from the [GitHub releases](https://github.com/ironflowx/ironflow/releases). The Linux archives use static musl for x86-64 and AArch64. The macOS archive is for Apple silicon. Run `shasum -a 256 -c <archive>.sha256` beside the archive, then extract it with `tar -xzf <archive>`: the binary, `LICENSE` and `proto/`, the engine's `.proto` files and their descriptor set, to generate a client's types from ([`docs/executors.md`](docs/executors.md#the-schema)). Releases up to 0.3.0 are in [foundation's releases](https://github.com/ironflowx/foundation/releases).
+Choose the archive and its `.sha256` file for your platform from the [GitHub releases](https://github.com/ironflowx/ironflow/releases). The Linux archives use static musl for x86-64 and AArch64. The macOS archive is for Apple silicon. Run `shasum -a 256 -c <archive>.sha256` beside the archive, then extract it with `tar -xzf <archive>`. It holds the binary, `LICENSE` and `proto/`. Generate a client's types from `proto/`, the engine's `.proto` files and their descriptor set ([`docs/executors.md`](docs/executors.md#the-schema)). Releases up to 0.3.0 are in [foundation's releases](https://github.com/ironflowx/foundation/releases).
 
 Start the host in one terminal.
 

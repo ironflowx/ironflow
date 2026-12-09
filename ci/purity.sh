@@ -62,6 +62,12 @@ ci/must-reject.sh "ironflowx-bin: ordinary release graph enables __fault-points"
   ci/no-release-fault-points.sh .github/workflows/release.yml \
   ci/fixtures/release-fault-points/opt-in/Cargo.toml
 
+# The scripts release.yml runs, which the check above does not read, build only the descriptor set.
+ci/release-script-builds.sh
+ci/must-reject.sh "builds.sh:5: a Cargo command of its own" \
+  "builds.sh:6: a Cargo command of its own" -- \
+  ci/release-script-builds.sh ci/fixtures/release-script-builds/builds.sh
+
 ci/must-reject.sh \
   "engine-dep/direct/Cargo.toml: engine crate: 'ironflowx-operations'" \
   "engine-dep/renamed/Cargo.toml: engine crate: 'ironflowx-cell'" \
