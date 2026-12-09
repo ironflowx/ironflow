@@ -1,6 +1,7 @@
 """The function of executors.feature, for examples/executor.py: steps "reserve", "pay" and
-"notify", each writing a line to $XTR_DIR/lines. XTR_PAY says what "pay" does besides; "wait"
-and "once" wait for $XTR_DIR/go after the line, and "once" makes it a once step."""
+"notify", each writing a line to $XTR_DIR/lines. XTR_PAY says what "pay" does besides: "wait"
+waits for $XTR_DIR/go after the line, "fail" fails, and "large" returns more than a step's output
+may hold."""
 
 import os
 import time
@@ -21,17 +22,11 @@ def reserve():
 
 def pay():
     line("pay")
-    if PAY in ("wait", "once"):
+    if PAY == "wait":
         while not os.path.exists(os.path.join(DIR, "go")):
             time.sleep(0.1)
-    elif PAY == "fail-once":
-        with open(os.path.join(DIR, "lines")) as f:
-            if f.read().split().count("pay") == 1:
-                raise RuntimeError("pay failed")
     elif PAY == "fail":
         raise RuntimeError("pay failed")
-    elif PAY == "slow":
-        time.sleep(25)
     elif PAY == "large":
         return "a" * 600000
     return {"paid": True}
@@ -44,6 +39,6 @@ def notify():
 
 def main(value, step):
     step("reserve", reserve)
-    step("pay", pay, once=PAY == "once")
+    step("pay", pay)
     step("notify", notify)
     return {**value, "done": True}

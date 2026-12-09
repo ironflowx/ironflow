@@ -1,6 +1,8 @@
 //! The executor test kit: `ironflowx kit` against `tests/kit/subject.py`, which follows the
-//! protocol, and against the same subject with `--broken`, which breaks one rule per scenario.
+//! protocol, against the same subject with `--broken`, which breaks one rule per scenario, and
+//! against each reference executor in `examples/`.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -100,8 +102,16 @@ fn kit(options: &[&str], subject: &[&str]) -> Kit {
     ironflowx(&arguments)
 }
 
+/// The binary's directory comes first on `PATH`, which a subject inherits: `executor.sh` calls
+/// the CLI by name.
 fn ironflowx(arguments: &[&str]) -> Kit {
-    let output = Command::new(env!("CARGO_BIN_EXE_ironflowx"))
+    let binary = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut paths = vec![binary.parent().expect("a directory").to_owned()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let output = Command::new(binary)
+        .env("PATH", std::env::join_paths(paths).unwrap())
         .args(arguments)
         .stdin(Stdio::null())
         .output()
@@ -132,6 +142,30 @@ fn a_subject_that_follows_the_protocol_passes_every_scenario() {
         .collect();
     assert_eq!(FOLLOWS.results(), expected, "{}", FOLLOWS.stderr);
     assert_eq!(FOLLOWS.code, Some(0), "{}", FOLLOWS.stderr);
+}
+
+/// A reference executor with no argument is a kit subject (`docs/executors.md`): it passes every
+/// scenario, and exits 0 each time the kit stops it.
+fn a_reference_executor_passes_every_scenario(file: &str) {
+    let executor = format!("{}/../../examples/{file}", env!("CARGO_MANIFEST_DIR"));
+    let kit = kit(&[], &[&executor]);
+    let expected: Vec<_> = SCENARIOS
+        .iter()
+        .map(|(s, rule, _)| (*s, "pass", *rule))
+        .collect();
+    assert_eq!(kit.results(), expected, "{}", kit.stderr);
+    assert_eq!(kit.code, Some(0), "{}", kit.stderr);
+    assert!(!kit.stderr.contains("the contract says"), "{}", kit.stderr);
+}
+
+#[test]
+fn executor_py_passes_every_scenario() {
+    a_reference_executor_passes_every_scenario("executor.py");
+}
+
+#[test]
+fn executor_sh_passes_every_scenario() {
+    a_reference_executor_passes_every_scenario("executor.sh");
 }
 
 #[test]

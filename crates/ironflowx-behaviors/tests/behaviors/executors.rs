@@ -28,7 +28,7 @@ use super::wait::{poll, within};
 use super::watchdog::{Begun, Started, Watchdog};
 
 /// How many scenarios run with each executor.
-pub const RUNS: usize = 10;
+pub const RUNS: usize = 6;
 
 /// Longer than a lapsed 60-second lease and a claim's 20-second wait.
 const LATE: Duration = Duration::from_secs(150);
@@ -92,7 +92,6 @@ pub struct Executors {
     execute: String,
     /// What "pay" does besides writing its line: `XTR_PAY`.
     pay: &'static str,
-    lease: Option<u32>,
     run: Option<String>,
     audit: Audit,
     /// The scenario, open to the run's watchdog until the World is dropped.
@@ -119,7 +118,6 @@ impl Executors {
             admin: String::new(),
             execute: String::new(),
             pay: "",
-            lease: None,
             run: None,
             audit: Audit::default(),
             begun: None,
@@ -188,9 +186,6 @@ impl Executors {
         paths.extend(std::env::split_paths(&path));
         let mut cmd = Command::new(Path::new(EXAMPLES).join(executor));
         cmd.arg("order@v1").arg(Path::new(FUNCTIONS).join(function));
-        if let Some(lease) = self.lease {
-            cmd.arg(lease.to_string());
-        }
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("IRONFLOWX_") {
                 cmd.env_remove(name);
@@ -213,12 +208,6 @@ impl Executors {
         self.begun()
             .started(Started::Group(Pid::from_child(&child)));
         self.executors.push(child);
-    }
-
-    /// Signals executor `n`'s process group: the executor and every process it started.
-    fn signal_group(&self, n: usize, signal: Signal) {
-        let pid = Pid::from_child(&self.executors[n]);
-        kill_process_group(pid, signal).unwrap();
     }
 
     async fn put(&self, max_attempts: Option<u32>) {
@@ -437,38 +426,17 @@ async fn execute_key(w: &mut Executors) {
 }
 
 /// A function that waits in "pay" is running: an executor took its run.
-async fn waiting(w: &mut Executors, pay: &'static str, lease: Option<u32>) {
-    w.pay = pay;
-    w.lease = lease;
-    w.spawn();
-    start(w).await;
-}
-
 #[given(regex = r#"^the function waits in "pay"(?: after writing its line)?$"#)]
 async fn waits(w: &mut Executors) {
-    waiting(w, "wait", None).await;
-}
-
-#[given(regex = r#"^the function waits in "pay" and the executor claims 10 second leases$"#)]
-async fn waits_short(w: &mut Executors) {
-    waiting(w, "wait", Some(10)).await;
-}
-
-#[given(regex = r#"^"pay" fails the first time$"#)]
-fn fails_once(w: &mut Executors) {
-    w.pay = "fail-once";
+    w.pay = "wait";
+    w.spawn();
+    start(w).await;
 }
 
 #[given(regex = r#"^"pay" always fails and the function has 2 attempts$"#)]
 async fn always_fails(w: &mut Executors) {
     w.pay = "fail";
     w.put(Some(2)).await;
-}
-
-#[given(regex = r#"^"pay" takes 25 seconds and the executor claims 10 second leases$"#)]
-fn slow(w: &mut Executors) {
-    w.pay = "slow";
-    w.lease = Some(10);
 }
 
 #[given(regex = r#"^"pay" returns more than 512 KiB$"#)]
@@ -479,11 +447,6 @@ fn large(w: &mut Executors) {
 /// Neither function handles a step's failure.
 #[given(regex = r#"^the code does not handle the failure of "pay"$"#)]
 fn unhandled(_: &mut Executors) {}
-
-#[given(regex = r#"^"pay" is a once step in which the function waits after writing its line$"#)]
-async fn once(w: &mut Executors) {
-    waiting(w, "once", None).await;
-}
 
 #[when("a client emits the event that triggers it")]
 async fn emit(w: &mut Executors) {
@@ -524,36 +487,7 @@ async fn started(w: &mut Executors) {
     start(w).await;
 }
 
-#[when("the function is started, and a second executor is waiting")]
-async fn second_waiting(w: &mut Executors) {
-    w.spawn();
-    start(w).await;
-    until("claimed", || {
-        w.log(0).contains("executor: claimed").then_some(())
-    })
-    .await;
-    w.spawn();
-    // The heartbeat renews the lease while "pay" runs.
-    w.written("pay", 1).await;
-    let first = w.get_run().await.lease_until;
-    let started = Instant::now();
-    loop {
-        let run = w.get_run().await;
-        assert_eq!(run.step.as_deref(), Some("pay"), "{run:?}");
-        if run.lease_until > first {
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "no renewal: {run:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-#[when(
-    regex = r"^the executor(?:'s process)? is killed there with SIGKILL and another one starts$"
-)]
+#[when("the executor's process is killed there with SIGKILL and another one starts")]
 async fn killed(w: &mut Executors) {
     w.written("pay", 1).await;
     // The executor alone: what it started must stop calling the engine without it.
@@ -591,20 +525,6 @@ async fn terminated(w: &mut Executors) {
     w.spawn();
 }
 
-#[when("the executor's process is frozen with SIGSTOP and another one completes the run")]
-async fn frozen(w: &mut Executors) {
-    w.written("pay", 1).await;
-    w.signal_group(0, Signal::STOP);
-    w.go();
-    w.spawn();
-    w.completed().await;
-}
-
-#[when("the first is continued")]
-fn continued(w: &mut Executors) {
-    w.signal_group(0, Signal::CONT);
-}
-
 #[then("the run completes with the function's output")]
 async fn completes_with_output(w: &mut Executors) {
     let run = w.completed().await;
@@ -640,20 +560,6 @@ async fn completes_released(w: &mut Executors) {
     );
 }
 
-#[then("the run completes in execution 1")]
-async fn first_execution(w: &mut Executors) {
-    assert_eq!(w.completed().await.execution, 1);
-    // A 10-second lease outlived a 25-second step, with a second executor waiting: renewals.
-    let entries = w.journal().await;
-    let claimed = entries.iter().find_map(|entry| match entry.kind {
-        JournalKind::Claimed { lease_until, .. } => {
-            Some(lease_until.as_millis() - entry.at.as_millis())
-        }
-        _ => None,
-    });
-    assert_eq!(claimed, Some(10_000), "{entries:?}");
-}
-
 #[then(regex = r#"^the run fails with the error of "pay"$"#)]
 async fn fails_with_pay(w: &mut Executors) {
     let error = w.failed().await;
@@ -667,25 +573,6 @@ async fn fails_with_pay(w: &mut Executors) {
 async fn fails_at_limit(w: &mut Executors) {
     let error = w.failed().await;
     assert!(error.message.contains("524288"), "{error:?}");
-}
-
-#[then(regex = r#"^the run fails with "([^"]+)" and step (\d+) "([^"]+)"$"#)]
-async fn fails_with_code(w: &mut Executors, code: String, position: u32, name: String) {
-    let error = w.failed().await;
-    assert_eq!(error.code.as_deref(), Some(code.as_str()), "{error:?}");
-    let step = error.step.expect("a step");
-    assert_eq!((step.position, step.name), (position, name));
-}
-
-#[then("it reports a conflict, performs no further step and claims again")]
-async fn stops_when_it_wakes(w: &mut Executors) {
-    let stopped = || {
-        let log = w.log(0);
-        let conflict = log.find("executor: conflict")?;
-        log[conflict..].contains("executor: claiming").then_some(())
-    };
-    until_seen("a conflict, then a claim", || w.executor_report(), stopped).await;
-    assert_eq!(w.count("notify"), 1, "{:?}", w.lines());
 }
 
 /// `"a", "b" and "c", once each`, `"a" once, "b" twice and no "c"`: each name with the count after

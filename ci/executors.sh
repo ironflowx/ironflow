@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: ci/executors.sh [<dir>]   (default: examples)
-# OPR-9, the app's half: the reference executors stay byte for byte the files ironflow#42 merged,
-# executor.sh as ironflow#69 changed it, so a change to the step protocol cannot hide in them.
+# OPR-9, the app's half: the reference executors stay byte for byte the files ironflow#64 merged,
+# which made them kit subjects, so a change to the step protocol cannot hide in them.
 # ci/executors.sha256 holds their digests.
 # <dir> stands in for examples/, for the fixture.
 set -euo pipefail

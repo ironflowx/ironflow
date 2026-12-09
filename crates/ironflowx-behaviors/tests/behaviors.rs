@@ -1001,7 +1001,7 @@ const EVENT_REMOTE_RUNS: usize = 110;
 const SCENARIOS: &[(&str, usize)] = &[
     ("cli.feature", 14),
     ("events.feature", 49),
-    ("executors.feature", 10),
+    ("executors.feature", 6),
     ("serve.feature", 26),
     ("tenancy.feature", 40),
     ("functions.feature", 19),

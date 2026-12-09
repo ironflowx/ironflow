@@ -1,28 +1,82 @@
 #!/usr/bin/env bash
-# A reference executor: bash, the ironflowx CLI and jq, and nothing else. It claims the runs of one
-# function, asks the engine about each step and reports it. docs/executors.md explains the loop.
+# A reference executor: bash, the ironflowx CLI and jq, and nothing else. It claims runs, asks the
+# engine about each step and reports it. docs/executors.md explains the loop.
 #
 # Usage: executor.sh NAME@CODE FILE [LEASE_SECONDS]
+#        executor.sh
 #
 # FILE is bash that defines `main`, the function's code. `main` gets the run's input as JSON in $1,
 # an event's data or a started run's input, and prints the run's output as JSON. In it,
-# `step [--once] NAME COMMAND...` performs one step: COMMAND prints the step's output as JSON and
-# exits 0, or exits nonzero with the failure's message as its last line of stderr. `step` sets
-# REPLY to the step's output, or to its error and returns 75. When `main` returns 75, as
+# `step [--once] [--final] [--retry-after SECONDS] NAME COMMAND...` performs one step: COMMAND
+# prints the step's output as JSON and exits 0, or exits nonzero with the failure's message as
+# its last line of stderr. With --final a failure of COMMAND is the step's last, and with
+# --retry-after the engine waits that long before the retry. `step --sleep SECONDS NAME` is a
+# sleep: the run waits in the engine, and the code goes on in a later turn. `step` sets REPLY to
+# the step's output, or to its error and returns 75. When `main` returns 75, as
 # `step ... || return` does, the run fails with the last failed step's error; another nonzero
-# status is a failure of the body. A step that starts processes should end them on SIGTERM.
+# status is a failure of the body. A step that starts processes should end them on SIGTERM. FILE
+# shares this script's names: a function it defines under one of them, as `step`, `call` or
+# `log`, is replaced.
 # IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
 # for the CLI. Besides bash and jq it needs ps and pgrep.
+#
+# With no argument it is a kit subject, for `ironflowx kit -- examples/executor.sh`
+# (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
+# under 10-second leases, and the code of each is the `main` below, which performs the run's
+# input as a step script.
 set -u
 
-if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-  echo "usage: executor.sh NAME@CODE FILE [LEASE_SECONDS]" >&2
+if [ $# -eq 1 ] || [ $# -gt 3 ]; then
+  echo "usage: executor.sh [NAME@CODE FILE [LEASE_SECONDS]]" >&2
   exit 2
 fi
-pair=$1
-lease_seconds=${3:-}
-# shellcheck source=/dev/null
-. "$2" || exit 2
+if [ $# -eq 0 ]; then
+  if [ -z "${IRONFLOWX_FUNCTIONS-}" ]; then
+    echo "executor: IRONFLOWX_FUNCTIONS names the pairs a kit subject claims" >&2
+    exit 2
+  fi
+  IFS=, read -r -a pairs <<<"$IRONFLOWX_FUNCTIONS"
+  # The shortest lease makes the kit's run the shortest.
+  lease_seconds=10
+
+  # The work of a step of a step script, $1: it takes `work_seconds`, then fails or prints
+  # `output`.
+  script_step() {
+    sleep "$(jq -r '.work_seconds // 0' <<<"$1")"
+    if jq -e .fail >/dev/null <<<"$1"; then
+      echo "the step script fails this step" >&2
+      return 1
+    fi
+    jq -c .output <<<"$1"
+  }
+
+  # The code of a kit subject: it performs the run's input, a step script, in order, and prints
+  # the last step's output (docs/executors.md, "The kit subject contract").
+  main() {
+    local count i entry name nap once final retry_after output=null
+    count=$(jq length <<<"$1")
+    for ((i = 0; i < count; i++)); do
+      entry=$(jq -c ".[$i]" <<<"$1")
+      name=$(jq -r .name <<<"$entry")
+      if nap=$(jq -e '.sleep_seconds // empty' <<<"$entry"); then
+        step --sleep "$nap" "$name" || return
+      else
+        once=$(jq -r 'if .once then 1 else empty end' <<<"$entry")
+        final=$(jq -r 'if .fail.final then 1 else empty end' <<<"$entry")
+        retry_after=$(jq -r '.fail.retry_after // empty' <<<"$entry")
+        step ${once:+--once} ${final:+--final} ${retry_after:+--retry-after "$retry_after"} \
+          "$name" script_step "$entry" || return
+      fi
+      output=$REPLY
+    done
+    printf '%s\n' "$output"
+  }
+else
+  pairs=("$1")
+  lease_seconds=${3:-}
+  # shellcheck source=/dev/null
+  . "$2" || exit 2
+fi
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
@@ -34,10 +88,10 @@ gone() {
   return 1
 }
 
-# Runs `ironflowx ARGS...`: its answer in `answer`, a refusal's message in `message`, the CLI's exit
-# code returned. While the engine is unavailable (8), or its answer was lost (6), it sends the call
-# again: an execution call sent again repeats no work, and the run of a claim whose answer was lost
-# waits for its lease to lapse. A turn or heartbeat whose executor is gone calls nothing more.
+# Runs `ironflowx ARGS...`, a call that names a lease: its answer in `answer`, a refusal's message
+# in `message`, the CLI's exit code returned. While the engine is unavailable (8), or its answer
+# was lost (6), it sends the call again: an execution call sent again repeats no work. A turn or
+# heartbeat whose executor is gone calls nothing more.
 call() {
   local code
   while :; do
@@ -47,17 +101,59 @@ call() {
     [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || break
     log "unavailable: $(jq -r .message <<<"$answer" 2>/dev/null)"
     sleep 1
-    # Stopping: an idle claim need not wait for the engine.
-    if [ -n "${stopping:-}" ] && [ "$2" = claim ]; then
-      answer='{}'
-      return 0
-    fi
   done
   message=
   if [ "$code" -ne 0 ]; then
     message=$(jq -r .message <<<"$answer" 2>/dev/null) || message=$answer
   fi
   return "$code"
+}
+
+# Claims a run of the pairs: the claim in `answer`, `{}` when none was due, a refusal's message
+# in `message`, the CLI's exit code returned. The CLI waits in the background, as `claim_pid`,
+# so that SIGTERM, whose trap ends it, ends the wait at once. A claim the CLI had already printed
+# is kept, and the run is released; one the engine answered and the CLI had yet to print is lost,
+# and its run waits for the lease to lapse, as after any lost answer. A claim is sent again while
+# the engine is unavailable or its answer was lost, but not once the engine says it is stopping,
+# in the refusal's message or, from a door that has stopped serving, in its hint: a draining
+# engine takes no more claims, so this sets `stopping`.
+claim_run() {
+  local code pair hint draining="the engine is stopping" args=()
+  for pair in "${pairs[@]}"; do
+    args+=(--functions="$pair")
+  done
+  [ -z "$lease_seconds" ] || args+=(--lease-seconds "$lease_seconds")
+  answer='{}'
+  message=
+  while [ -z "$stopping" ]; do
+    ironflowx executions claim "${args[@]}" >"$tmp/claim" 2>&1 &
+    claim_pid=$!
+    # A SIGTERM before `claim_pid` was set found nothing to end.
+    [ -z "$stopping" ] || kill "$claim_pid" 2>/dev/null
+    wait "$claim_pid"
+    code=$?
+    # SIGTERM cuts the wait short: the CLI's own status is the one to read.
+    while kill -0 "$claim_pid" 2>/dev/null; do
+      wait "$claim_pid"
+      code=$?
+    done
+    claim_pid=
+    if [ "$code" -eq 0 ]; then
+      answer=$(cat "$tmp/claim")
+      return 0
+    fi
+    [ -z "$stopping" ] || return 0
+    message=$(jq -r .message "$tmp/claim" 2>/dev/null) || message=$(cat "$tmp/claim")
+    [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || return "$code"
+    hint=$(jq -r '.hint // empty' "$tmp/claim" 2>/dev/null)
+    if [ "$code" -eq 8 ] && { [ "$message" = "$draining" ] || [ "$hint" = "$draining" ]; }; then
+      log "$draining"
+      stopping=1
+      return 0
+    fi
+    log "unavailable: $message"
+    sleep 1
+  done
 }
 
 # In a run's turn: a conflict says stop working on the run; any other refusal stops the executor.
@@ -85,10 +181,13 @@ outcome() {
   esac
 }
 
-# The run's turn is over: it ended, or it waits for a retry.
+# The run's turn is over: it ended, or it waits for a retry or through a sleep. The run is the
+# engine's again: nothing more is sent on the lease, and it is not released.
 ended() {
   if jq -e .retry >/dev/null <<<"$answer"; then
     log "retry at $(jq -r .retry.due_at <<<"$answer")"
+  elif jq -e .sleeping >/dev/null <<<"$answer"; then
+    log "sleeping until $(jq -r .sleeping.due_at <<<"$answer")"
   else
     log "run $(jq -r '.ended.run | "\(.run_id) \(.status)"' <<<"$answer")"
   fi
@@ -124,16 +223,34 @@ stop_turn() {
 }
 
 step() {
-  local once='' name code
-  if [ "$1" = --once ]; then
-    once=1
+  local once='' final='' retry_after='' nap='' name code
+  while :; do
+    case $1 in
+      --once) once=1 ;;
+      --final) final=1 ;;
+      --retry-after)
+        retry_after=$2
+        shift
+        ;;
+      --sleep)
+        nap=$2
+        shift
+        ;;
+      *) break ;;
+    esac
     shift
-  fi
+  done
   name=$1
   shift
   position=$((position + 1))
-  must executions begin-step --lease "$lease" --position "$position" --name="$name" ${once:+--once}
-  if jq -e .run >/dev/null <<<"$answer"; then
+  must executions begin-step --lease "$lease" --position "$position" --name="$name" \
+    ${once:+--once} ${nap:+--sleep-seconds "$nap"}
+  if [ -n "$nap" ] && jq -e .run >/dev/null <<<"$answer"; then
+    # An engine before 0.6 ignored the sleep. The wait is not done, so the step fails for good,
+    # where it can be seen.
+    must executions fail-step --lease "$lease" --position "$position" --final \
+      --code sleep_unsupported --message "the engine ignored the sleep"
+  elif jq -e .run >/dev/null <<<"$answer"; then
     # A subshell, so that a step that calls `exit` still has its outcome recorded.
     ("$@") >"$tmp/step" 2>"$tmp/stderr"
     code=$?
@@ -151,7 +268,8 @@ step() {
       # The last line, within the engine's 8,192 bytes and valid UTF-8, with no NUL.
       message=$(tail -n 1 "$tmp/stderr" | tr -d '\000' | head -c 8192 | iconv -c -f UTF-8 -t UTF-8)
       must executions fail-step --lease "$lease" --position "$position" \
-        --message="${message:-$name exited with status $code}"
+        --message="${message:-$name exited with status $code}" ${final:+--final} \
+        ${retry_after:+--retry-after-seconds "$retry_after"}
     fi
   fi
   outcome
@@ -212,10 +330,11 @@ heartbeat() {
 
 stopping=
 run_pid=
-trap 'stopping=1; [ -z "$run_pid" ] || kill "$run_pid" 2>/dev/null' TERM INT
+claim_pid=
+trap 'stopping=1; kill $run_pid $claim_pid 2>/dev/null' TERM INT
 while [ -z "$stopping" ]; do
   log claiming
-  call executions claim --functions="$pair" ${lease_seconds:+--lease-seconds "$lease_seconds"} || {
+  claim_run || {
     code=$?
     log "refused: $message"
     exit "$code"
