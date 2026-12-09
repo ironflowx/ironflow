@@ -45,7 +45,14 @@ static BINARY: OnceLock<PathBuf> = OnceLock::new();
 /// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
 /// package.
 pub fn build() {
-    let out = Command::new(env!("CARGO"))
+    let mut cargo = Command::new(env!("CARGO"));
+    // Run by cargo, this has the toolchain rustup chose in RUSTUP_TOOLCHAIN. Run alone, as
+    // ci/stable.sh runs it, it has not, and rustup would choose again for each rustc by its
+    // directory, which for a dependency is outside this repository: the default toolchain.
+    if let Some(toolchain) = option_env!("RUSTUP_TOOLCHAIN") {
+        cargo.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let out = cargo
         .args(["build", "-p", "ironflowx-bin", "--locked"])
         .arg("--message-format=json")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
