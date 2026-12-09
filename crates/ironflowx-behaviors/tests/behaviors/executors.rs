@@ -133,6 +133,29 @@ impl Executors {
         std::fs::read_to_string(self.dir.path().join(format!("executor-{n}.log"))).unwrap()
     }
 
+    /// Each executor, whether it still runs, and its log, searched for keys first: what a wait
+    /// that ran out has to show for it.
+    fn executors(&self) -> String {
+        let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let mut text = String::new();
+        for (n, child) in self.executors.iter().enumerate() {
+            let state = match waitid(WaitId::Pid(Pid::from_child(child)), peek) {
+                Ok(None) => "running".to_owned(),
+                Ok(Some(status)) => match (status.exit_status(), status.terminating_signal()) {
+                    (Some(code), _) => format!("exited with {code}"),
+                    (None, Some(signal)) => format!("ended by signal {signal}"),
+                    (None, None) => "stopped".to_owned(),
+                },
+                // Reaped by a scenario step.
+                Err(_) => "ended".to_owned(),
+            };
+            let log = self.log(n);
+            self.audit.check(log.as_bytes(), "executor output");
+            text.push_str(&format!("\nexecutor {n}, {state}:\n{log}"));
+        }
+        text
+    }
+
     /// The lines the function wrote.
     fn lines(&self) -> Vec<String> {
         match std::fs::read_to_string(self.dir.path().join("lines")) {
@@ -214,10 +237,9 @@ impl Executors {
 
     /// Waits until the function has written `name` `count` times.
     async fn written(&self, name: &str, count: usize) {
-        until(&format!("{count} {name:?}"), || {
-            (self.count(name) >= count).then_some(())
-        })
-        .await;
+        let what = format!("{count} {name:?}");
+        let written = || (self.count(name) >= count).then_some(());
+        until_seen(&what, || self.executors(), written).await;
     }
 
     async fn journal(&self) -> Vec<JournalEntry> {
@@ -247,7 +269,11 @@ impl Executors {
             if matches!(run.status, RunStatus::Completed | RunStatus::Failed) {
                 return run;
             }
-            assert!(started.elapsed() < LATE, "the run did not end: {run:?}");
+            assert!(
+                started.elapsed() < LATE,
+                "the run did not end: {run:?}{}",
+                self.executors()
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -337,13 +363,23 @@ pub async fn fixtures() {
     drop(release);
 }
 
-async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+async fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
+    until_seen(what, String::new, f).await
+}
+
+/// What `f` gives, asked until it gives it. After `LATE` the wait fails as `what`, with what
+/// `seen` has to show for it.
+async fn until_seen<T>(
+    what: &str,
+    seen: impl Fn() -> String,
+    mut f: impl FnMut() -> Option<T>,
+) -> T {
     let started = Instant::now();
     loop {
         if let Some(value) = f() {
             return value;
         }
-        assert!(started.elapsed() < LATE, "not {what} in time");
+        assert!(started.elapsed() < LATE, "not {what} in time{}", seen());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -638,12 +674,12 @@ async fn fails_with_code(w: &mut Executors, code: String, position: u32, name: S
 
 #[then("it reports a conflict, performs no further step and claims again")]
 async fn stops_when_it_wakes(w: &mut Executors) {
-    until("a conflict, then a claim", || {
+    let stopped = || {
         let log = w.log(0);
         let conflict = log.find("executor: conflict")?;
         log[conflict..].contains("executor: claiming").then_some(())
-    })
-    .await;
+    };
+    until_seen("a conflict, then a claim", || w.executors(), stopped).await;
     assert_eq!(w.count("notify"), 1, "{:?}", w.lines());
 }
 
