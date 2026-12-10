@@ -297,17 +297,18 @@ start '[{"name": "a", "output": 1, "work_seconds": 60}]'
 <your executor> &
 ```
 
-Go through the table in order, since each row leaves no run behind that the next one's executor would claim instead:
+Go through the table in order. The second row takes the run the first one gave back, every later row starts a run of its own with none left over, and the last one revokes the key:
 
 | Rule | Do | Right when |
 |---|---|---|
 | SIGTERM | Send the executor SIGTERM while the step works, then `show` | It exits 0 within 5 seconds, and the run is `queued` with `execution` 1 |
 | A refused heartbeat | Start the executor again, and while the step works run `ironflowx runs relabel --run-id "$run" --code v2 --key-file try/admin.key` | Within `renew_after_seconds` it stops the step, long before the 60 seconds are over, and claims again |
 | A sleep answered `run` | Stop the executor. Begin the sleep's position as work, then start the executor (below) | The run is `failed` with the code `sleep_unsupported` |
-| `Unavailable` | Put a stand-in between the executor and the engine that answers one call with HTTP 503 and `{"code": "unavailable", "message": "try again"}` | It sends the same call again after a pause, and the run completes in execution 1 |
-| A refused output | A run's input is at most 512 KiB too, so no step script can do this. Give the executor code whose step returns a string of 600,000 characters | The run is `failed` in execution 1, with the engine's message, and the step's work ran once |
-| `Unauthenticated`, `PermissionDenied` | While it claims, `ironflowx keys revoke --key-id "$(jq -r .info.key_id <<<"$created")" --key-file try/admin.key`. Then start it with a key made with `--scopes read` | It exits with an error: for the revoked key once the claim's wait is over, up to 20 seconds, and for the other at once |
+| `Unavailable` | Put a stand-in between the executor and the engine that answers the first `CompleteStep` itself, with the refusal below, and passes everything else on. Then `start '[{"name": "a", "output": 1}]'` | It sends the same call again after a pause, and the run completes in execution 1 |
+| A refused output | A run's input is at most 512 KiB too, so no step script can do this. Give the executor code whose step returns a string of 600,000 characters, and start a run of it | The run is `failed` in execution 1, with the engine's message, and the step's work ran once |
+| An engine that is away | `start` a run with a step of 5 seconds. While it works, stop `ironflowx serve` with SIGTERM, wait 5 seconds and serve the same directory again | It sends its call again until the engine is back, and the run completes in execution 1 |
 | `NotFound` | Have the client send a call with the lease `none` | It stops, and does not send the call again |
+| `Unauthenticated`, `PermissionDenied` | While it claims, `ironflowx keys revoke --key-id "$(jq -r .info.key_id <<<"$created")" --key-file try/admin.key`. Then start it with a key made with `--scopes read` | It exits with an error: for the revoked key once the claim's wait is over, up to 20 seconds, and for the other at once |
 
 An engine answers `run` to a sleep when an earlier execution began that position as work. The CLI can be that execution:
 
@@ -318,7 +319,11 @@ ironflowx executions begin-step --lease "$lease" --position 1 --name nap
 ironflowx executions release --lease "$lease"
 ```
 
-Stopping the engine while a step works and serving the same directory again tries more of the protocol at once: the executor's calls get no answer until the engine is back, and the run still completes in the same execution.
+The stand-in's refusal is HTTP 503 with this body. Its `details` make it the engine's: without them, a client that looks for `ErrorInfo` takes it for a proxy's answer, which is the rule for a lost answer and not this one.
+
+```json
+{"code": "unavailable", "message": "try again", "details": [{"type": "ironflowx.v1.ErrorInfo", "value": "Cgt1bmF2YWlsYWJsZRIJdHJ5IGFnYWlu"}]}
+```
 
 ## Before you call it done
 
