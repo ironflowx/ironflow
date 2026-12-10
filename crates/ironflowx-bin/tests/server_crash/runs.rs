@@ -29,7 +29,7 @@ use super::{Process, call, expect_answer, process};
 
 const EXECUTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/executor.py");
 const STEPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/server_crash/steps.py");
-const FUNCTION: &str = "crash";
+pub(super) const FUNCTION: &str = "crash";
 const NAMES: [&str; 3] = ["reserve", "pay", "notify"];
 const RUNS: usize = 4;
 /// Each run appends at least eight records: its claim, three begins, three outcomes and its end.
@@ -37,9 +37,9 @@ const RECORDS: u64 = 8 * RUNS as u64;
 /// The executor's lease, the shortest: a run its killed executor held is claimable 10 s after the
 /// next open (RUN-18).
 const LEASE: &str = "10";
-const WAIT: Duration = Duration::from_secs(15);
+pub(super) const WAIT: Duration = Duration::from_secs(15);
 /// Each writer point a record crosses, in order. A submitter is answered after `after-fsync`.
-const POINTS: [FaultPoint; 4] = [
+pub(super) const POINTS: [FaultPoint; 4] = [
     FaultPoint::BeforeAppend,
     FaultPoint::AfterFsync,
     FaultPoint::AfterAck,
@@ -47,14 +47,14 @@ const POINTS: [FaultPoint; 4] = [
 ];
 
 /// A seeded data directory.
-struct Data {
-    dir: TempDir,
-    seed: Secret,
-    auth: Call,
+pub(super) struct Data {
+    pub(super) dir: TempDir,
+    pub(super) seed: Secret,
+    pub(super) auth: Call,
 }
 
 impl Data {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (_, seed) = generate_seed();
         process::write_seed(&dir.path().join("seed"), &seed);
@@ -70,16 +70,16 @@ impl Data {
         self.dir.path().join("seed")
     }
 
-    fn work(&self) -> PathBuf {
+    pub(super) fn work(&self) -> PathBuf {
         self.dir.path().join("work")
     }
 
-    fn serve(&self, point: Option<(FaultPoint, u64)>) -> Process {
+    pub(super) fn serve(&self, point: Option<(FaultPoint, u64)>) -> Process {
         Process::serve(&self.root(), Some(&self.seed_file()), point)
     }
 
     /// Deletes the read store, which the next open rebuilds from the log.
-    fn drop_read_store(&self) {
+    pub(super) fn drop_read_store(&self) {
         let mut stores = 0;
         for ledger in fs::read_dir(self.root().join("ledgers")).unwrap() {
             let ledger = ledger.unwrap().path();
@@ -96,10 +96,21 @@ impl Data {
 }
 
 /// Reference executors, killed when dropped; their logs go to stderr if the test is failing.
-struct Executors(Vec<Child>, Vec<PathBuf>);
+pub(super) struct Executors(Vec<Child>, Vec<PathBuf>);
 
 impl Executors {
     fn start(data: &Data, url: &str, key: &Secret, round: usize) -> Self {
+        Self::performing(STEPS, data, url, key, round)
+    }
+
+    /// Two executors that perform `script` as the function's code.
+    pub(super) fn performing(
+        script: &str,
+        data: &Data,
+        url: &str,
+        key: &Secret,
+        round: usize,
+    ) -> Self {
         let logs: Vec<_> = (0..2)
             .map(|n| data.dir.path().join(format!("executor-{round}-{n}.log")))
             .collect();
@@ -114,7 +125,7 @@ impl Executors {
                 .arg("-I")
                 .arg(EXECUTOR)
                 .arg(format!("{FUNCTION}@v1"))
-                .arg(STEPS)
+                .arg(script)
                 .arg(LEASE)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -141,7 +152,7 @@ impl Drop for Executors {
     }
 }
 
-fn step_output(position: u32) -> Vec<u8> {
+pub(super) fn step_output(position: u32) -> Vec<u8> {
     format!("{{\"step\": {position}}}").into_bytes()
 }
 
@@ -167,7 +178,7 @@ async fn start(client: &Client, auth: &Call, tag: &str) -> RunId {
     expect_answer(client.start_run(auth, request).await, "start").run_id
 }
 
-async fn get_run(client: &Client, auth: &Call, run: RunId) -> Run {
+pub(super) async fn get_run(client: &Client, auth: &Call, run: RunId) -> Run {
     let request = GetRunRequest {
         run_id: run.to_string(),
         ..Default::default()
@@ -189,7 +200,7 @@ async fn runs(client: &Client, auth: &Call, status: Option<RunStatus>) -> Vec<Ru
 
 /// A run's whole journal, page by page through `next`, numbered densely from 1 and well formed
 /// (OPR-2).
-async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> {
+pub(super) async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> {
     let mut entries = Vec::new();
     let mut cursor = None;
     loop {
@@ -225,8 +236,9 @@ async fn journal(client: &Client, auth: &Call, run: RunId) -> Vec<JournalEntry> 
 }
 
 /// One creation, first; carried steps from 1 right after a fork's; a begin only once the step
-/// before has its outcome; an outcome only for a step begun and without one; nothing after the
-/// end but a fork of the run.
+/// before has its outcome; an outcome only for a step begun and without one, by the execution that
+/// began it, but for a sleep's, which a later one is told; a retried step or body ends the
+/// execution; nothing after the end but a fork of the run.
 fn well_formed(journal: &[JournalEntry], run: RunId) {
     let mut kinds = journal.iter().map(|entry| &entry.kind);
     assert!(
@@ -239,7 +251,7 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
     // The step last begun, and by which execution; the last execution, and whether it holds the
     // run.
     let (mut recorded, mut begun, mut last, mut holds) = (0, (0, 0), 0, false);
-    let mut ended = false;
+    let (mut asleep, mut ended) = (None, false);
     for kind in kinds {
         // A fork of an ended run is the one entry it gains after its end (RUN-2 extended).
         assert!(
@@ -274,8 +286,11 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
             JournalKind::StepBegan {
                 position,
                 execution,
+                sleep_until,
                 ..
             } => {
+                assert_eq!(asleep, None, "{run}: {kind:?} of an open sleep");
+                asleep = sleep_until.map(|_| *position);
                 assert!(
                     *position == recorded + 1
                         && holds
@@ -293,11 +308,34 @@ fn well_formed(journal: &[JournalEntry], run: RunId) {
                 assert!(
                     holds
                         && *execution == last
-                        && (*position, *execution) == begun
+                        && ((*position, *execution) == begun || asleep == Some(*position))
                         && *position == recorded + 1,
                     "{run}: {kind:?}"
                 );
-                recorded = *position;
+                (recorded, asleep) = (*position, None);
+            }
+            JournalKind::StepFailed {
+                position,
+                execution,
+                due_at,
+                ..
+            } => {
+                assert!(
+                    holds
+                        && (*position, *execution) == begun
+                        && *execution == last
+                        && *position == recorded + 1
+                        && asleep.is_none(),
+                    "{run}: {kind:?}"
+                );
+                match due_at {
+                    Some(_) => holds = false,
+                    None => recorded = *position,
+                }
+            }
+            JournalKind::BodyFailed { execution, .. } => {
+                assert!(holds && *execution == last, "{run}: {kind:?}");
+                holds = false;
             }
             JournalKind::Completed { .. } | JournalKind::Failed { .. } => ended = true,
             _ => {}
@@ -385,21 +423,36 @@ async fn finish(client: &Client, auth: &Call, lease: Lease, tag: &str) {
 }
 
 /// The run a journal adds up to against `GetRun` (OPR-1), by foundation's `replay` rules, in
-/// every field but the lease's deadline, the body failures and the error, which this workload
-/// never moves.
-fn replays(journal: &[JournalEntry], run: &Run) {
+/// every field but the lease's deadline, which a renewal moves and no entry holds.
+pub(super) fn replays(journal: &[JournalEntry], run: &Run) {
     let mut code = None;
     let mut status = RunStatus::Queued;
     let (mut execution, mut steps, mut open) = (0, 0, None);
     let (mut output, mut forked_from, mut created_at, mut ended_at) = (None, None, None, None);
     let (mut input, mut created_by, mut due_at, mut lost_leases) = (None, None, None, 0);
+    let (mut error, mut body_failures) = (None, 0);
+    let (mut deadline, mut step_deadline) = (None, None);
     for entry in journal {
+        // A begin's counts until the next entry that moves the run.
+        if !matches!(
+            entry.kind,
+            JournalKind::ForkTo { .. }
+                | JournalKind::Relabelled {
+                    execution: None,
+                    ..
+                }
+        ) {
+            step_deadline = None;
+        }
         match &entry.kind {
             JournalKind::Created {
-                code: c, input: i, ..
+                code: c,
+                input: i,
+                deadline: d,
+                ..
             } => {
                 code = Some(c.clone());
-                input = i.clone();
+                (input, deadline) = (i.clone(), *d);
                 (created_at, created_by, due_at) =
                     (Some(entry.at), Some(&entry.by), Some(entry.at));
             }
@@ -407,18 +460,24 @@ fn replays(journal: &[JournalEntry], run: &Run) {
                 code: c,
                 source,
                 input: i,
+                deadline: d,
                 ..
             } => {
                 code = Some(c.clone());
-                input = i.clone();
+                (input, deadline) = (i.clone(), *d);
                 forked_from = Some(*source);
                 (created_at, created_by, due_at) =
                     (Some(entry.at), Some(&entry.by), Some(entry.at));
             }
             JournalKind::Carried { position, .. } => steps = steps.max(*position),
-            JournalKind::StepBegan { position, name, .. } => {
+            JournalKind::StepBegan {
+                position,
+                name,
+                deadline: d,
+                ..
+            } => {
                 steps = steps.max(*position);
-                open = Some(name.clone());
+                (open, step_deadline) = (Some(name.clone()), *d);
             }
             JournalKind::Claimed {
                 execution: e,
@@ -444,9 +503,43 @@ fn replays(journal: &[JournalEntry], run: &Run) {
             }
             JournalKind::StepCompleted { .. } => (open, lost_leases) = (None, 0),
             JournalKind::ForkTo { .. } => {}
-            kind @ (JournalKind::StepFailed { .. }
-            | JournalKind::BodyFailed { .. }
-            | JournalKind::Failed { .. }) => panic!("this workload fails nothing: {kind:?}"),
+            JournalKind::StepFailed {
+                error: e,
+                due_at: due,
+                ..
+            } => {
+                (error, lost_leases) = (Some(e.clone()), 0);
+                match due {
+                    // A retried step stays open.
+                    Some(_) => (status, due_at) = (RunStatus::Queued, *due),
+                    None => open = None,
+                }
+            }
+            JournalKind::BodyFailed {
+                error: e,
+                due_at: due,
+                ..
+            } => {
+                (error, lost_leases) = (Some(e.clone()), 0);
+                (status, due_at) = (RunStatus::Queued, Some(*due));
+                body_failures += 1;
+            }
+            JournalKind::Failed {
+                error: e,
+                lost_leases: lost,
+                body_failures: failures,
+                ..
+            } => {
+                // An executor's report ends its losing streak; the engine's own failures do not.
+                let engines = ["step_order", "too_many_steps", "run_timed_out"];
+                let code = e.code.as_deref().and_then(|c| c.strip_prefix("ironflowx."));
+                if !code.is_some_and(|code| engines.contains(&code)) {
+                    lost_leases = 0;
+                }
+                lost_leases = lost.unwrap_or(lost_leases);
+                (error, body_failures) = (Some(e.clone()), *failures);
+                (status, due_at, ended_at) = (RunStatus::Failed, None, Some(entry.at));
+            }
         }
     }
     assert_eq!(
@@ -481,6 +574,17 @@ fn replays(journal: &[JournalEntry], run: &Run) {
         (created_by, due_at, lost_leases),
         (Some(&run.created_by), run.due_at, run.lost_leases),
         "the journal of {} replays to its run's attribution, due time and lost leases",
+        run.run_id
+    );
+    assert_eq!(
+        (error.as_ref(), body_failures, deadline, step_deadline),
+        (
+            run.error.as_ref(),
+            run.body_failures,
+            run.deadline,
+            run.step_deadline
+        ),
+        "the journal of {} replays to its run's error, body failures and deadlines",
         run.run_id
     );
     assert_eq!(
