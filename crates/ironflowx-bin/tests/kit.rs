@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 mod children;
 
+use std::io::Read as _;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -227,6 +229,54 @@ fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
         "{}",
         FOLLOWS.stderr
     );
+}
+
+/// SIGTERM can land just before the claim's wait begins, and interrupt nothing. A Python executor
+/// that only raises from its handler then exits when the claim is answered, up to 20 seconds late.
+/// `lost_wake.py` makes that certain, and the engine here never answers.
+fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
+    let lost_wake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/lost_wake.py");
+    let engine = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = Command::new("python3");
+    command
+        .args([lost_wake, executor])
+        .env(
+            "IRONFLOWX_URL",
+            format!("http://{}", engine.local_addr().unwrap()),
+        )
+        .env("IRONFLOWX_KEY", "key")
+        .env("IRONFLOWX_FUNCTIONS", "kit@v1")
+        .stdin(Stdio::null());
+    let mut child = children::spawn(command).unwrap();
+    let (mut claim, _) = engine.accept().unwrap();
+    assert_ne!(claim.read(&mut [0; 1024]).unwrap(), 0);
+    // It has sent its claim: by now it waits for the answer.
+    std::thread::sleep(Duration::from_millis(300));
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let late = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > late {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{executor} did not exit within 5 s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0), "{executor}");
+}
+
+#[test]
+fn a_sigterm_that_interrupts_nothing_still_ends_the_subjects_claim() {
+    a_sigterm_that_interrupts_nothing_still_ends_the_claim(SUBJECT);
+}
+
+#[test]
+fn a_sigterm_that_interrupts_nothing_still_ends_executor_pys_claim() {
+    let executor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/executor.py");
+    a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor);
 }
 
 /// TEN-3: the key a subject is given is delivered in its `IRONFLOWX_KEY` alone. The subject here

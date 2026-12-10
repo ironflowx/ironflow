@@ -205,6 +205,11 @@ def claims():
 def main():
     global turn
     signal.signal(signal.SIGTERM, on_term)
+    # Python runs on_term between two bytecodes: a SIGTERM that lands just before a wait's system
+    # call begins interrupts nothing, and on_term would run once a claim is answered, 20 seconds
+    # later. The next tick ends the wait.
+    signal.signal(signal.SIGALRM, lambda signum, frame: None)
+    signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
     try:
         for claim in claims():
             turn = Turn(claim)
