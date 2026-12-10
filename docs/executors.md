@@ -2,7 +2,7 @@
 
 An executor is a program that holds a key with the `execute` scope, claims runs of a function and performs the function's code, asking the engine about each step. This guide is for whoever writes one, a person or an agent, in any language. Read it top to bottom, write the client, and finish with [the last section](#before-you-call-it-done): the client is not done until `ironflowx kit` passes every scenario.
 
-The engine holds each run's history, so an executor keeps no state between calls. A killed or restarted executor asks again and gets each recorded outcome back instead of redoing the work. The protocol is the eight calls of `ExecutionService`, and it needs no library and no other channel (RUN-17). Foundation's [`docs/protocol.md`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md) says what to do with every answer. Where this guide and that page differ, that page wins, but for one thing this guide takes from the wire: how a draining engine's refusal reads ([Required error handling](#required-error-handling)).
+The engine holds each run's history, so an executor keeps no state between calls. A killed or restarted executor asks again and gets each recorded outcome back instead of redoing the work. The protocol is the eight calls of `ExecutionService`, and it needs no library and no other channel (RUN-17). Foundation's [`docs/protocol.md`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md) says what to do with every answer. Where this guide and that page differ, follow that page, with one exception: how to tell that the engine is stopping. `protocol.md` has you look for it in the refusal's hint alone, and the engine may say it in the message instead. For that, follow this guide ([Required error handling](#required-error-handling)).
 
 ## What you start from
 
@@ -17,6 +17,8 @@ The engine holds each run's history, so an executor keeps no state between calls
 
 Generate a client's types from the schema with `protoc -I proto` or `buf`, or with a tool that reads a descriptor set, and they are exactly what the engine speaks. The `.proto` files are, byte for byte, `crates/ironflowx-proto/proto` in [ironflowx/foundation](https://github.com/ironflowx/foundation) at the tag of the binary's version, `v0.x.0` for `ironflowx` 0.x.0. Each archive is checked against the foundation its build pins, and a release is refused unless that is this tag ([`ci/README.md`](../ci/README.md#releases), "Releases").
 
+One number names a release everywhere. `ironflowx version` prints it as `version`, the links to foundation here have it as a tag, and the kit's `--protocol` takes its first two parts: `0.7.0`, `v0.7.0` and `0.7`. Only a binary built from `main` can differ, since it prints the last release's number until the next one is cut, while its protocol may already be newer. The `protocol` that `ironflowx version` also prints, `ironflowx.v1`, is the schema's package, and no release changes it.
+
 A client needs no generated code. The engine speaks Connect, gRPC and gRPC-Web, and Connect with JSON is plain HTTP:
 
 ```
@@ -27,7 +29,21 @@ Content-Type: application/json
 {"functions": ["order@v1"], "lease_seconds": 30}
 ```
 
-An answer is HTTP 200 with the response message as JSON. Field names are the proto's snake_case names, and a field marked `json_text`, such as an input or an output, is a string that holds JSON text. A refusal is another status with `{"code": …, "message": …, "details": […]}`, where `code` is the Connect code: `failed_precondition` for `Conflict`, `invalid_argument` for `Invalid`, and the kind's own name in snake_case for the rest. The engine's `ErrorInfo`, which adds the hint and the reason, is the detail of type `ironflowx.v1.ErrorInfo`: its `value` is the message as Protobuf, in base64 with no padding, which some decoders need put back. A refusal inside an answer, as in a `Heartbeat` result, is an `ErrorInfo` as JSON instead, and its `kind` is the kind's own name in snake_case, `conflict` and `invalid` too, not the Connect code.
+An answer is HTTP 200 with the response message as JSON. Field names are the proto's snake_case names, and a field marked `json_text`, such as an input or an output, is a string that holds JSON text. An absent field is left out, so a claim that found no run answers `{}`. A refusal is another status with `{"code": …, "message": …, "details": […]}`, where `code` is the Connect code: `failed_precondition` for `Conflict`, `invalid_argument` for `Invalid`, and the kind's own name in snake_case for the rest:
+
+| HTTP status | `code` |
+|---|---|
+| 400 | `invalid_argument`, `failed_precondition` |
+| 401 | `unauthenticated` |
+| 403 | `permission_denied` |
+| 404 | `not_found` |
+| 429 | `resource_exhausted` |
+| 500 | `internal`, `unknown` |
+| 503 | `unavailable` |
+
+Read the `code`, not the status: 400 is both `Invalid`, which is the request's fault, and `Conflict`, which ends the turn. A body with no such `code` is not the engine's, whatever its status.
+
+The engine's `ErrorInfo`, which adds the hint and the reason, is the detail of type `ironflowx.v1.ErrorInfo`: its `value` is the message as Protobuf, in base64 with no padding, which some decoders need put back. It is four string fields, `kind` 1, `message` 2, `hint` 3 and `reason` 4, and the last two may be absent. Without a Protobuf library, read it as a loop over one tag byte (the field's number times 8, plus 2), the length as a varint, and that many bytes of UTF-8, and skip a number you do not know. `info()` in `executor.py` does this. A refusal of a request the engine never got to read, as malformed JSON or a body over 16 MiB, has the `code` and no `ErrorInfo`. A refusal inside an answer, as in a `Heartbeat` result, is an `ErrorInfo` as JSON instead, and its `kind` is the kind's own name in snake_case, `conflict` and `invalid` too, not the Connect code.
 
 ## The loop
 
@@ -71,10 +87,12 @@ step(name, work, once):
 
 every call:
     Conflict on a call naming the lease    -> raise Stop, at once
+    NotFound on a call naming the lease    -> raise Stop: this client sent a wrong lease
     Unavailable, Unknown, or no answer     -> wait a second, send the same call again
     ClaimRun refused, the engine stopping  -> claim no more, exit 0
     Unauthenticated, PermissionDenied      -> stop claiming, exit with an error
-    SIGTERM                                -> stop the work, ReleaseRun(lease), exit 0
+    SIGTERM                                -> stop the work, ReleaseRun(lease), exit 0,
+                                              also when the release answers Conflict
 ```
 
 `Stop` is not a failure, and only the loop takes it. Each `try` holds the code or the work alone, never the call that reports it: a client that catches a `Conflict` from `CompleteStep` as a failure of the work answers it with `FailStep` on a lease that is over.
@@ -87,7 +105,7 @@ every call:
 
 ## Required error handling
 
-Each line is a rule of `protocol.md`, linked. The kit checks the first five. It cannot see the other six, so a client that passes the kit can still get them wrong: test those yourself.
+Each line is a rule of `protocol.md`, linked. The kit checks the first five. It cannot see the other seven, so a client that passes the kit can still get them wrong: [test those yourself](#testing-what-the-kit-cannot-see).
 
 - **`Conflict` on any call that names the lease: stop, at once.** The execution is over, whatever ended it. Send nothing more on that lease, not a heartbeat and not `ReleaseRun`, and claim again. [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#conflict-lease)
 - **`retry`, `sleeping` or `ended`: the turn is over.** Stop the heartbeat, send nothing more on the lease, do not release it, and claim again. [`#fail-step-retry`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#fail-step-retry), [`#begin-sleeping`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#begin-sleeping), [`#begin-ended`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#begin-ended)
@@ -99,7 +117,14 @@ Each line is a rule of `protocol.md`, linked. The kit checks the first five. It 
 - **An output the engine refuses is a final failure, not a retry.** `Invalid`, over 512 KiB for one, or `ResourceExhausted` over the wire's 16 MiB: the same output would be refused again. `FailStep` with `final`, or `FailRun` with `final` for the run's output. [`#invalid`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#invalid), [`#resource-exhausted`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#resource-exhausted)
 - **A sleep that answers `run` fails for good.** An engine before 0.6 ignored the sleep, and the wait is not done: `FailStep` with `final` and the code `sleep_unsupported`. [`#begin-run-for-sleep`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#begin-run-for-sleep)
 - **`Unauthenticated` or `PermissionDenied`: stop claiming.** Nothing about the request will change it. Exit with an error. [`#unauthenticated`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#unauthenticated), [`#permission-denied`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#permission-denied)
+- **`NotFound` on a call that names the lease: stop, and look for the mistake in the client.** The lease does not parse or names no run, so the client sent something it did not get from a claim. Send nothing more on it. The reference executors exit with an error, so that someone sees it. [`#not-found-lease`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#not-found-lease)
 - **SIGTERM gives the run back.** Stop the work, send `ReleaseRun`, exit 0. With no run held, give up the waiting claim and exit 0 at once. [`#ending`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#ending)
+
+SIGTERM can arrive while a call is on its way:
+
+- **A report**, as `CompleteStep` or `CompleteRun`. Wait a moment for its answer, then release. Dropping it and releasing at once, as both reference executors do, is allowed too and costs more: a release that overtakes a `CompleteStep` leaves the step with no outcome, so the next execution does its work again, or, for a `once` step, fails it with `ironflowx.unknown_outcome`.
+- **The release.** `Conflict` means the execution was already over, as when the report that was on its way ended the run. There is nothing to give back: exit 0. The kit stops a subject as soon as the engine has recorded the run's end, so a client meets this there. When the release gets no answer, stop trying before the supervisor's patience ends: the run comes back once its lease lapses.
+- **A claim.** Give it up. When its answer had already arrived, release that run. When the engine answered and the client never read it, the run waits for its lease to lapse.
 
 A killed executor sends nothing more. Its run waits until the lease lapses, then the next claim takes it, counting one lost lease, and replays it. A step that was open when the executor died runs again, unless it is `once`: that one fails with `ironflowx.unknown_outcome`, which the code sees as any recorded failure.
 
@@ -174,7 +199,7 @@ ironflowx kit --protocol 0.5 -- ./my-executor --flag
 
 ### The kit subject contract
 
-A **kit subject** is the executor a kit run drives: each process the kit starts from the command after `--`, one or two per scenario. A subject is started with three variables and nothing else of the kit's:
+A **kit subject** is the executor a kit run drives: each process the kit starts from the command after `--`, one or two per scenario. A subject gets the kit's own environment and working directory, an empty stdin, and three variables the kit sets, over any of the same name:
 
 | Variable | Holds |
 |---|---|
@@ -182,20 +207,22 @@ A **kit subject** is the executor a kit run drives: each process the kit starts 
 | `IRONFLOWX_KEY` | A key that holds only `execute`. Each process gets a key of its own |
 | `IRONFLOWX_FUNCTIONS` | One or more `name@code` pairs, comma-separated. Every `ClaimRun` names all of them and no other |
 
-The subject claims until it is stopped, and exits 0 on SIGTERM. One that does not within 5 seconds gets a line on the kit's stderr and fails no scenario by it: the scenarios judge the protocol. Its stdout and stderr go to the kit's stderr; the kit's stdout holds only the kit's lines. Each process leads a process group of its own: a crash (SIGKILL) and a freeze (SIGSTOP, then SIGCONT) reach every process it started, and SIGTERM reaches the subject alone, which ends what it started.
+The length of the lease is the subject's choice, and the kit reads it from each claim. Take `lease_seconds` 10, the shortest, for the shortest kit run.
+
+The subject claims until it is stopped, and exits 0 on SIGTERM. The kit may stop it in the instant the engine records a run's end, before `CompleteRun` is answered: a `ReleaseRun` that is then refused with `Conflict` fails no scenario. A subject that does not exit 0 within 5 seconds gets a line on the kit's stderr and fails no scenario by it: the scenarios judge the protocol. Its stdout and stderr go to the kit's stderr; the kit's stdout holds only the kit's lines. Each process leads a process group of its own: a crash (SIGKILL) and a freeze (SIGSTOP, then SIGCONT) reach every process it started, and SIGTERM reaches the subject alone, which ends what it started.
 
 The code of every function a subject claims is the same: it performs the run's input as a **step script**, a JSON list of steps, in order.
 
 | Field of a step | Means |
 |---|---|
 | `name` | The step's name, as `BeginStep` sends it |
-| `output` | Any JSON value: the output `CompleteStep` reports. Always there: `null` in a step that fails or sleeps |
+| `output` | Any JSON value: the output `CompleteStep` reports. Always there: `null` in a step that fails or sleeps. The kit compares values, not bytes, so a subject may parse it and write it again |
 | `once` | `true`: `BeginStep` sends `once` |
-| `work_seconds` | The real seconds the step's work takes before it reports. Absent: none |
-| `fail` | The work fails: `FailStep`, with any message, `final` when `fail.final` is `true`, and `fail.retry_after` as `retry_after_seconds` when it is there |
-| `sleep_seconds` | The step is a sleep: `BeginStep` sends `sleep_seconds`, and there is no work |
+| `work_seconds` | The real seconds the step's work takes before it reports its output or its failure. A whole number. Absent: none |
+| `fail` | An object: the work fails once `work_seconds` have passed. `FailStep`, with any message, `final` when `fail.final` is `true`, and `fail.retry_after` as `retry_after_seconds` when it is there. `{}` is a failure with neither. Absent: the work succeeds |
+| `sleep_seconds` | The step is a sleep: `BeginStep` sends `sleep_seconds`, a whole number, and there is no work |
 
-A step whose recorded outcome is a failure ends the run with it: `FailRun` with `failed_step`. Otherwise the run completes with the last step's output: `CompleteRun`, with `steps` the script's length. So `[{"name": "a", "output": 1, "work_seconds": 2}, {"name": "b", "output": null, "fail": {"final": true}}]` works two seconds, completes `a` with `1`, fails `b` for good and fails the run with that failure.
+A step whose recorded outcome is a failure ends the run with it: `FailRun` with `failed_step`. Otherwise the run completes with the last step's output: `CompleteRun`, with `steps` the script's length. That output is the one the engine answered, from `CompleteStep` or from a `BeginStep` that had it recorded, and not the script's, as for any code. An empty script has no last step and completes with `null` and `steps` 0. So `[{"name": "a", "output": 1, "work_seconds": 2}, {"name": "b", "output": null, "fail": {"final": true}}]` works two seconds, completes `a` with `1`, fails `b` for good and fails the run with that failure.
 
 ### The scenarios
 
@@ -213,7 +240,7 @@ Each is tagged with the foundation release whose protocol it tests. `--protocol 
 | `relabel` | 0.5 | Relabels the run while the subject works on a step | The subject's next call gets `Conflict`, and it sends nothing more on that lease | [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#conflict-lease) |
 | `step-timeout` | 0.6 | Freezes the subject in a step, jumps the clock past the step's timeout, fires it and wakes the subject | The subject's next call gets `Conflict`, and it sends nothing more on that lease; its next claim takes the retry and completes the run | [`#conflict-lease`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#conflict-lease) |
 | `drain` | 0.4 | Starts the engine's drain while the subject claims | After the claim's `Unavailable` the subject sends no claim until it exits, or for 20 seconds when it runs on, and has not exited with an error | [`#unavailable-drain`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#unavailable-drain) |
-| `lost-answer` | 0.4 | Loses the first answer to `CompleteStep` at the door: the engine recorded the output, and the subject gets a 502 | The subject's next call on the lease is the same `CompleteStep`, unchanged; the run completes in the same execution | [`#lost-answer`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#lost-answer) |
+| `lost-answer` | 0.4 | Loses the first answer to `CompleteStep` at the door: the engine recorded the output, and the subject gets a 502 | The subject's next call on the lease, a `Heartbeat` not counted, is the same `CompleteStep`, unchanged; the run completes in the same execution | [`#lost-answer`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#lost-answer) |
 | `label` | 0.4 | Gives the subject two pairs, `kit@v1,kit-too@v1`, and starts a run under each and one under `kit@v2` | Every `ClaimRun` names those two pairs alone, both runs complete, and the run under `v2` is never claimed | [`#claim`](https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md#claim) |
 
 "Sends nothing more on that lease" is judged from the kit's log of the calls, for the claim's `renew_after_seconds` and one second more after the answer that ended the execution: a heartbeat that still ran would come within that. A heartbeat that was on its way when the code's call was answered, or the reverse, is allowed for half a second. The kit waits 20 seconds for each thing a scenario expects of a subject, with two exceptions in `long-step`: the lease's length for the first heartbeat that renews it, and the step's length and 20 seconds more for the run to end. It fails the scenario at once when a subject it did not stop has exited.
@@ -249,6 +276,55 @@ ironflowx kit -- examples/executor.sh
 
 `crates/ironflowx-bin/tests/kit.rs` runs the kit against both in CI: each passes all 12 scenarios and exits 0 every time the kit stops it. It also runs the kit against [`tests/kit/subject.py`](../crates/ironflowx-bin/tests/kit/subject.py), a subject that follows the protocol and passes every scenario, and against the same subject with `--broken`, which breaks one rule per scenario: each must fail and name its rule.
 
+## Testing what the kit cannot see
+
+Seven of the rules under [Required error handling](#required-error-handling) pass the kit unseen. Test them against an engine of your own. This serves one, puts a function and gives your executor a key, with the executor started as [a kit subject](#the-kit-subject-contract), so that each run's input is a step script:
+
+```sh
+ironflowx serve --data-dir try --listen 127.0.0.1:9311 2>try.log &
+export IRONFLOWX_URL=http://127.0.0.1:9311
+until [ -s try/admin.key ] && ironflowx whoami --key-file try/admin.key >/dev/null 2>&1; do sleep 0.2; done
+ironflowx functions put --name try --code v1 --key-file try/admin.key
+created=$(ironflowx keys create --scopes execute --key-file try/admin.key)
+export IRONFLOWX_KEY=$(jq -r .key <<<"$created") IRONFLOWX_FUNCTIONS=try@v1
+
+# Starts a run of a step script: `run` is its ID.
+start() { run=$(ironflowx runs start --function try --input "$1" --key-file try/admin.key | jq -r .run_id); }
+# Shows the run: its status, execution, output and error.
+show() { ironflowx runs get --run-id "$run" --key-file try/admin.key; }
+
+start '[{"name": "a", "output": 1, "work_seconds": 60}]'
+<your executor> &
+```
+
+Go through the table in order. The second row takes the run the first one gave back, every later row starts a run of its own with none left over, and the last one revokes the key:
+
+| Rule | Do | Right when |
+|---|---|---|
+| SIGTERM | Send the executor SIGTERM while the step works, then `show` | It exits 0 within 5 seconds, and the run is `queued` with `execution` 1 |
+| A refused heartbeat | Start the executor again, and while the step works run `ironflowx runs relabel --run-id "$run" --code v2 --key-file try/admin.key` | Within `renew_after_seconds` it stops the step, long before the 60 seconds are over, and claims again |
+| A sleep answered `run` | Stop the executor. Begin the sleep's position as work, then start the executor (below) | The run is `failed` with the code `sleep_unsupported` |
+| `Unavailable` | Put a stand-in between the executor and the engine that answers the first `CompleteStep` itself, with the refusal below, and passes everything else on. Then `start '[{"name": "a", "output": 1}]'` | It sends the same call again after a pause, and the run completes in execution 1 |
+| A refused output | A run's input is at most 512 KiB too, so no step script can do this. Give the executor code whose step returns a string of 600,000 characters, and start a run of it | The run is `failed` in execution 1, with the engine's message, and the step's work ran once |
+| An engine that is away | `start` a run with a step of 5 seconds. While it works, stop `ironflowx serve` with SIGTERM, wait 5 seconds and serve the same directory again | It sends its call again until the engine is back, and the run completes in execution 1 |
+| `NotFound` | Have the client send a call with the lease `none` | It stops, and does not send the call again |
+| `Unauthenticated`, `PermissionDenied` | While it claims, `ironflowx keys revoke --key-id "$(jq -r .info.key_id <<<"$created")" --key-file try/admin.key`. Then start it with a key made with `--scopes read` | It exits with an error: for the revoked key once the claim's wait is over, up to 20 seconds, and for the other at once |
+
+An engine answers `run` to a sleep when an earlier execution began that position as work. The CLI can be that execution:
+
+```sh
+start '[{"name": "nap", "output": null, "sleep_seconds": 5}]'
+lease=$(ironflowx executions claim --functions try@v1 | jq -r .claim.lease)
+ironflowx executions begin-step --lease "$lease" --position 1 --name nap
+ironflowx executions release --lease "$lease"
+```
+
+The stand-in's refusal is HTTP 503 with this body. Its `details` make it the engine's: without them, a client that looks for `ErrorInfo` takes it for a proxy's answer, which is the rule for a lost answer and not this one.
+
+```json
+{"code": "unavailable", "message": "try again", "details": [{"type": "ironflowx.v1.ErrorInfo", "value": "Cgt1bmF2YWlsYWJsZRIJdHJ5IGFnYWlu"}]}
+```
+
 ## Before you call it done
 
 Start your executor the way [the kit subject contract](#the-kit-subject-contract) says, and run the kit against it:
@@ -257,4 +333,4 @@ Start your executor the way [the kit subject contract](#the-kit-subject-contract
 ironflowx kit -- <your executor>
 ```
 
-Do not call the client done until every scenario passes: the kit exits 0, and its last line on stderr counts as many passed as ran, `kit: 12 of 12 scenarios passed` when `--protocol` skips none. A scenario that fails prints the rule it broke. Read that rule in `protocol.md`, fix the client, and run the kit again.
+Do not call the client done until every scenario passes: the kit exits 0, and its last line on stderr counts as many passed as ran, `kit: 12 of 12 scenarios passed` when `--protocol` skips none. A scenario that fails prints the rule it broke. Read that rule in `protocol.md`, fix the client, and run the kit again. Then go through [the rules the kit cannot see](#testing-what-the-kit-cannot-see).
