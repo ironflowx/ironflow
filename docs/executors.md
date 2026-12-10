@@ -151,7 +151,7 @@ Where a kit scenario catches one, it is named.
 - **Rejecting unknown fields.** A later engine adds fields to its answers. A JSON parser that refuses them breaks on the next release.
 - **Judging the lease by the clock.** `lease_until` against the executor's clock says nothing. The engine's answers say when to stop. A step's `timeout_at` is different: end the work by it, and let the engine's answer end the turn.
 - **Reporting a timeout.** A `FailStep` at `timeout_at` records the executor's message where the code and the operator look for `ironflowx.step_timed_out`.
-- **Slow exit.** The kit, like any supervisor, sends SIGTERM and expects exit 0 within 5 seconds, also in the middle of a 20-second claim.
+- **Slow exit.** The kit, like any supervisor, sends SIGTERM and expects exit 0 within 5 seconds, also in the middle of a 20-second claim. A handler that only sets a flag, or that the language runs between two of its own instructions, as Python does, has a gap: a signal that lands just before the claim's wait begins interrupts nothing, and the executor exits only once the claim is answered. Have something else end the wait: a cancelled request, or a second signal, as `interrupt` in `examples/executor.py` sends.
 
 ## The reference executors
 

@@ -1,9 +1,11 @@
 //! The local recovery command's refusals and delivery.
 
+#[allow(dead_code)]
+mod children;
+
 use std::fs::Permissions;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -36,7 +38,7 @@ fn recovery_does_not_create_a_missing_data_directory() {
     std::fs::write(&file, b"not a directory").unwrap();
     for dir in [temp.path().join("missing"), file.join("child")] {
         for args in [&[][..], &["--stdout"][..]] {
-            let error = refusal(recovery(&dir).args(args).output().unwrap(), 2);
+            let error = refusal(children::output(recovery(&dir).args(args)).unwrap(), 2);
             assert_eq!(
                 error,
                 json!({
@@ -57,7 +59,7 @@ fn recovery_refuses_a_regular_file_as_the_data_directory() {
     std::fs::write(&file, b"keep me").unwrap();
     for args in [&[][..], &["--stdout"][..]] {
         assert_eq!(
-            refusal(recovery(&file).args(args).output().unwrap(), 2),
+            refusal(children::output(recovery(&file).args(args)).unwrap(), 2),
             json!({
                 "code": "invalid",
                 "message": "the data path is not a directory",
@@ -73,7 +75,10 @@ fn recovery_refuses_an_unfinished_bootstrap() {
     let dir = tempfile::tempdir().unwrap();
     for args in [&[][..], &["--stdout"][..]] {
         assert_eq!(
-            refusal(recovery(dir.path()).args(args).output().unwrap(), 2),
+            refusal(
+                children::output(recovery(dir.path()).args(args)).unwrap(),
+                2
+            ),
             json!({
                 "code": "invalid",
                 "message": "the bootstrap is not finished",
@@ -94,7 +99,7 @@ async fn recovery_distinguishes_wrong_format_from_a_control_plane_fault() {
     db.execute_batch("UPDATE meta SET format = 1").unwrap();
     drop(db);
     assert_eq!(
-        refusal(recovery(dir.path()).output().unwrap(), 1),
+        refusal(children::output(recovery(dir.path())).unwrap(), 1),
         json!({
             "code": "internal",
             "message": "control plane: another format version",
@@ -102,7 +107,7 @@ async fn recovery_distinguishes_wrong_format_from_a_control_plane_fault() {
         })
     );
     std::fs::write(&control, b"not a database").unwrap();
-    let error = refusal(recovery(dir.path()).output().unwrap(), 8);
+    let error = refusal(children::output(recovery(dir.path())).unwrap(), 8);
     assert_eq!(error["code"], "unavailable");
     assert_eq!(error["retryable"], true);
     assert_eq!(
@@ -118,7 +123,7 @@ async fn a_failed_probe_leaves_no_recovered_key() {
     let opened = Engine::open(dir.path(), HostClock, None).await.unwrap();
     let admin = opened.minted.unwrap();
     std::fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
-    let out = recovery(dir.path()).output();
+    let out = children::output(recovery(dir.path()));
     std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
 
     let error = refusal(out.unwrap(), 1);
@@ -149,7 +154,7 @@ fn failed_probe_prints_only_the_safe_directory_locator() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
         let argument = if absolute { &dir } else { Path::new(name) };
-        let out = recovery(argument).current_dir(temp.path()).output();
+        let out = children::output(recovery(argument).current_dir(temp.path()));
         std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
 
         let error = refusal(out.unwrap(), 1);
@@ -192,16 +197,16 @@ fn a_short_probe_write_keeps_its_diagnostic_path_safe() {
         let dir = temp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         // Ignore SIGXFSZ so the 85-byte write reports EFBIG after creating the temporary.
-        let out = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
             .arg(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "a_short_probe_write_keeps_its_diagnostic_path_safe",
             ])
-            .env(ROOT, &dir)
-            .output()
-            .unwrap();
+            .env(ROOT, &dir);
+        let out = children::output(command).unwrap();
         assert_eq!(out.status.code(), Some(1));
         let error: Value = serde_json::from_slice(&out.stderr).expect("one stderr envelope");
         let locator = if printable {
@@ -227,18 +232,18 @@ async fn stdout_recovery_works_offline_and_leaves_an_occupied_destination_alone(
     let file = dir.path().join("admin.key");
     let missing = dir.path().join("no-target");
     std::os::unix::fs::symlink(&missing, &file).unwrap();
-    let refusal = refusal(recovery(dir.path()).output().unwrap(), 2);
+    let refusal = refusal(children::output(recovery(dir.path())).unwrap(), 2);
     assert_eq!(refusal["code"], "invalid");
     assert_eq!(
         refusal["hint"],
         "use --stdout to recover without changing admin.key"
     );
 
-    let out = recovery(dir.path())
+    let mut command = recovery(dir.path());
+    command
         .env("IRONFLOWX_DATA_DIR", dir.path().join("ignored"))
-        .arg("--stdout")
-        .output()
-        .unwrap();
+        .arg("--stdout");
+    let out = children::output(command).unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(std::fs::read_link(&file).unwrap(), missing);
     assert!(!missing.exists());
@@ -263,16 +268,16 @@ async fn a_broken_stdout_reports_the_committed_key_id() {
     let bootstrap = opened.minted.unwrap();
     let bootstrap_id = key_id(&bootstrap).unwrap();
 
-    let (out, reader) = UnixStream::pair().unwrap();
+    let (out, reader) = children::pair().unwrap();
     drop(reader);
-    let error = refusal(
-        recovery(dir.path())
-            .arg("--stdout")
-            .stdout(Stdio::from(OwnedFd::from(out)))
-            .output()
-            .unwrap(),
-        1,
-    );
+    let mut command = recovery(dir.path());
+    command
+        .arg("--stdout")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(out)))
+        .stderr(Stdio::piped());
+    let child = children::spawn(command).unwrap();
+    let error = refusal(child.wait_with_output().unwrap(), 1);
     let records = keys(&opened.engine, bootstrap).await;
     assert_eq!(records.len(), 2);
     let (id, origin) = records[0];
@@ -304,7 +309,7 @@ fn an_uninspectable_data_directory_is_unavailable_in_both_modes() {
     std::fs::create_dir_all(&dir).unwrap();
     for args in [&[][..], &["--stdout"][..]] {
         std::fs::set_permissions(&parent, Permissions::from_mode(0o600)).unwrap();
-        let out = recovery(&dir).args(args).output();
+        let out = children::output(recovery(&dir).args(args));
         std::fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
         let cause = std::io::Error::from(rustix::io::Errno::ACCESS);
         assert_eq!(
@@ -326,7 +331,7 @@ fn an_uninspectable_destination_is_refused_without_echoing_the_directory_name() 
     let dir = temp.path().join(seed.expose());
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, Permissions::from_mode(0o600)).unwrap();
-    let out = recovery(&dir).output();
+    let out = children::output(recovery(&dir));
     std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
 
     let error = refusal(out.unwrap(), 8);

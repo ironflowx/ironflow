@@ -1,5 +1,7 @@
 //! The CLI, as a process, calling the HTTP door of a recording `Operations`.
 
+#[allow(dead_code)]
+mod children;
 #[path = "../../../vendor/foundation/crates/ironflowx-doors/tests/common/mod.rs"]
 #[allow(dead_code)]
 mod common;
@@ -8,7 +10,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -105,7 +107,7 @@ impl Served {
 
     /// Runs `command`, which must succeed: the key it sent.
     fn key_sent(&self, command: &mut Command) -> Option<String> {
-        let out = command.output().unwrap();
+        let out = children::output(command).unwrap();
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let mut keys = self.operations.take();
         assert_eq!(keys.len(), 1);
@@ -125,7 +127,7 @@ const LIST_EVENTS: &[&str] = &["events", "list"];
 #[test]
 fn every_field_that_is_not_optional_is_printed() {
     let served = Served::answering(Ok(whoami()));
-    let out = served.whoami().output().unwrap();
+    let out = children::output(served.whoami()).unwrap();
     assert_eq!(
         stdout(&out),
         concat!(
@@ -140,7 +142,7 @@ fn every_field_that_is_not_optional_is_printed() {
         expires_at: None,
         ..whoami()
     }));
-    let out = served.whoami().output().unwrap();
+    let out = children::output(served.whoami()).unwrap();
     assert_eq!(
         stdout(&out),
         concat!(
@@ -242,7 +244,7 @@ fn each_command_prints_its_operations_answer() {
     ] {
         let mut command = command(args);
         command.env("IRONFLOWX_URL", &served.url);
-        let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+        let out = children::output(command.env("IRONFLOWX_KEY", KEY)).unwrap();
         assert_eq!(stdout(&out), format!("{answer}\n"));
         assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
         assert_eq!(served.operations.take_requests(), [request]);
@@ -382,7 +384,7 @@ fn each_command_prints_its_operations_answer() {
     for (args, request, pointer, answer) in runs {
         let mut command = command(args);
         command.env("IRONFLOWX_URL", &served.url);
-        let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+        let out = children::output(command.env("IRONFLOWX_KEY", KEY)).unwrap();
         assert_eq!(
             (out.status.code(), &*out.stderr),
             (Some(0), &[][..]),
@@ -640,7 +642,7 @@ fn a_request_is_what_its_flags_or_its_json_give() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
+        let mut child = children::spawn(&mut command).unwrap();
         // One that reads none of it can end first.
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
         let out = child.wait_with_output().unwrap();
@@ -931,7 +933,7 @@ fn what_is_no_request_is_a_usage_error() {
             .env("IRONFLOWX_URL", &served.url)
             .env("IRONFLOWX_KEY", KEY)
             .current_dir(dir.path());
-        let out = command.output().unwrap();
+        let out = children::output(&mut command).unwrap();
         assert_eq!(envelope(&out), expected, "{args:?}");
     }
     assert!(served.operations.take().is_empty());
@@ -947,7 +949,7 @@ fn stored_data_that_repeats_the_callers_key_is_not_printed() {
     let call = |args: &[&str], key: &str| {
         let mut command = command(args);
         command.env("IRONFLOWX_URL", &served.url);
-        command.env("IRONFLOWX_KEY", key).output().unwrap()
+        children::output(command.env("IRONFLOWX_KEY", key)).unwrap()
     };
     let message = "the answer is not printed, since it repeats the key the CLI was given";
     let refused = json!({"code": "internal", "message": message, "retryable": false});
@@ -1040,7 +1042,7 @@ fn json_text_that_is_no_json_is_not_printed() {
         served.holds(event, None);
         for args in [GET_EVENT, LIST_EVENTS] {
             let mut command = command(args);
-            let out = command.env("IRONFLOWX_URL", &served.url).output().unwrap();
+            let out = children::output(command.env("IRONFLOWX_URL", &served.url)).unwrap();
             let message = "the answer holds JSON text that is no JSON";
             let refused = json!({"code": "internal", "message": message, "retryable": false});
             assert_eq!(envelope(&out), (refused, 1), "{data}");
@@ -1075,7 +1077,7 @@ fn data_with_a_content_type_is_printed_as_text() {
             (LIST_EVENTS, format!("{{\"events\":[{printed}]}}\n")),
         ] {
             let mut command = command(args);
-            let out = command.env("IRONFLOWX_URL", &served.url).output().unwrap();
+            let out = children::output(command.env("IRONFLOWX_URL", &served.url)).unwrap();
             assert_eq!(stdout(&out), printed, "{args:?} {data:?}");
             assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
         }
@@ -1103,7 +1105,7 @@ fn a_key_is_not_created_with_the_callers_in_its_label() {
     ] {
         let mut command = command(&[&["keys", "create"], args].concat());
         command.env("IRONFLOWX_URL", &served.url);
-        let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+        let out = children::output(command.env("IRONFLOWX_KEY", KEY)).unwrap();
         let sent = served.operations.take_requests();
         if refused {
             assert_eq!(envelope(&out), invalid(message), "{args:?}");
@@ -1123,11 +1125,16 @@ fn a_key_is_not_created_with_the_callers_in_its_label() {
 /// SRV-11: what an agent branches on where no engine answers: whether the call may have run.
 #[test]
 fn a_state_change_no_engine_answers_is_unknown() {
-    // Takes each connection and closes it.
+    // Takes each connection and ends it: a close would not, if another test's child had a copy.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dropped = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || listener.incoming().for_each(drop));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    // Under the lock, since its close is what refuses: a copy would keep the port open.
+    let listener = children::alone(|| TcpListener::bind("127.0.0.1:0")).unwrap();
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     for (args, hint) in [
@@ -1161,7 +1168,7 @@ fn a_state_change_no_engine_answers_is_unknown() {
         let call = |url: &str| {
             let mut command = command(args);
             command.env("IRONFLOWX_URL", url);
-            let out = command.env("IRONFLOWX_KEY", KEY).output().unwrap();
+            let out = children::output(command.env("IRONFLOWX_KEY", KEY)).unwrap();
             let (envelope, exit) = envelope(&out);
             let code = envelope["code"].as_str().unwrap().to_owned();
             let retryable = envelope["retryable"].as_bool().unwrap();
@@ -1227,7 +1234,7 @@ fn a_server_the_systems_store_does_not_trust_is_unavailable() {
             command.env("SSL_CERT_FILE", roots);
         }
         command.args(["--url", url]).env("IRONFLOWX_KEY", KEY);
-        command.output().unwrap()
+        children::output(&mut command).unwrap()
     };
     for args in [
         ["events", "emit"],
@@ -1261,6 +1268,8 @@ fn a_server_the_systems_store_does_not_trust_is_unavailable() {
 
 /// What `command` prints on a terminal, which must succeed.
 fn on_a_terminal(mut command: Command) -> String {
+    // It has no close-on-exec, so every child started while it is open has a copy. Nothing waits
+    // for its close: the read below ends once no one has the other end, which std opens with it.
     let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&terminal).unwrap();
     unlockpt(&terminal).unwrap();
@@ -1271,7 +1280,7 @@ fn on_a_terminal(mut command: Command) -> String {
         .open(OsStr::from_bytes(name.as_bytes()))
         .unwrap();
     command.stdout(end).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+    let mut child = children::spawn(&mut command).unwrap();
     // Its copy of the terminal's end.
     drop(command);
     let mut terminal = File::from(terminal);
@@ -1368,7 +1377,7 @@ fn every_kind_is_one_envelope_and_one_exit_code() {
             if let Some(hint) = hint {
                 expected["hint"] = json!(hint);
             }
-            let out = served.whoami().output().unwrap();
+            let out = children::output(served.whoami()).unwrap();
             assert_eq!(envelope(&out), (expected, exit));
         }
     }
@@ -1409,7 +1418,7 @@ fn a_key_an_answer_repeats_is_not_printed() {
     ] {
         let mut command = served.whoami();
         command.env("IRONFLOWX_KEY", sent);
-        let mut output = || command.output().unwrap();
+        let mut output = || children::output(&mut command).unwrap();
         // A message or a hint, whichever repeats it.
         for (in_message, in_hint) in [(true, true), (true, false), (false, true)] {
             let text = |repeats| format!("no '{}'", if repeats { repeated } else { "key" });
@@ -1562,7 +1571,10 @@ fn a_usage_error_is_an_envelope() {
     ] {
         let mut command = command(args);
         command.current_dir(dir.path());
-        assert_eq!(envelope(&command.output().unwrap()), unread(message));
+        assert_eq!(
+            envelope(&children::output(&mut command).unwrap()),
+            unread(message)
+        );
     }
     assert!(!data_dir.exists() && !dir.path().join(".ironflowx").exists());
 }
@@ -1588,7 +1600,7 @@ fn help_is_text() {
         (&["version", "--help"], "Usage: ironflowx version"),
         (&["serve", "--help"], "Usage: ironflowx serve [OPTIONS]"),
     ] {
-        let out = command(args).env("IRONFLOWX_KEY", KEY).output().unwrap();
+        let out = children::output(command(args).env("IRONFLOWX_KEY", KEY)).unwrap();
         assert!(stdout(&out).contains(usage), "{}", stdout(&out));
         assert!(!stdout(&out).contains(KEY));
         assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
@@ -1657,7 +1669,10 @@ fn a_key_file_that_cannot_be_read_is_a_usage_error() {
             .arg("--key-file")
             .arg(path);
         let message = format!("cannot read the file --key-file names: {why}");
-        assert_eq!(envelope(&command.output().unwrap()), invalid(&message));
+        assert_eq!(
+            envelope(&children::output(&mut command).unwrap()),
+            invalid(&message)
+        );
     }
     assert!(served.operations.take().is_empty());
 }
@@ -1681,12 +1696,18 @@ fn the_engine_is_the_one_the_flag_or_else_the_variable_names() {
         let mut variable = command(&["whoami"]);
         variable.env("IRONFLOWX_URL", given);
         let message = format!("IRONFLOWX_URL is not {form}");
-        assert_eq!(envelope(&variable.output().unwrap()), invalid(&message));
+        assert_eq!(
+            envelope(&children::output(&mut variable).unwrap()),
+            invalid(&message)
+        );
     }
     let mut flag = command(&["whoami", "--url", "http://u:pw@h"]);
     flag.env("IRONFLOWX_URL", &served.url);
     let message = format!("--url is not {form}");
-    assert_eq!(envelope(&flag.output().unwrap()), invalid(&message));
+    assert_eq!(
+        envelope(&children::output(&mut flag).unwrap()),
+        invalid(&message)
+    );
     assert!(served.operations.take().is_empty());
 }
 
@@ -1707,9 +1728,11 @@ fn a_call_is_given_30_seconds() {
             head.extend(byte);
         }
         let _ = stream.write_all(b"HTTP/1.1 503 x\r\n\r\n");
+        // The end of the answer. A close is not, if another test's child has a copy.
+        let _ = stream.shutdown(Shutdown::Both);
         String::from_utf8(head).unwrap().to_lowercase()
     });
-    let out = command(&["whoami", "--url", &url]).output().unwrap();
+    let out = children::output(command(&["whoami", "--url", &url])).unwrap();
     // If it never called, this ends the wait.
     drop(TcpStream::connect(addr));
     let head = head.join().unwrap();
@@ -1732,9 +1755,9 @@ fn an_answer_that_cannot_be_printed_is_a_failure() {
         (create, Some(lost)),
     ] {
         // A pipe nothing reads.
-        let (reader, writer) = std::io::pipe().unwrap();
+        let (reader, writer) = children::pipe().unwrap();
         drop(reader);
-        let child = command.stdout(writer).stderr(Stdio::piped()).spawn();
+        let child = children::spawn(command.stdout(writer).stderr(Stdio::piped()));
         drop(command);
         let (envelope, exit) = envelope(&child.unwrap().wait_with_output().unwrap());
         let message = "cannot write to stdout: Broken pipe (os error 32)";
@@ -1789,10 +1812,8 @@ fn a_short_write_leaves_only_the_response_prefix() {
     }
 
     let served = Served::answering(Ok(whoami()));
-    let created = command(&["keys", "create"])
-        .env("IRONFLOWX_URL", &served.url)
-        .output()
-        .unwrap();
+    let created =
+        children::output(command(&["keys", "create"]).env("IRONFLOWX_URL", &served.url)).unwrap();
     assert_eq!(created.status.code(), Some(0));
     assert!(created.stderr.is_empty());
 
@@ -1821,7 +1842,7 @@ fn a_short_write_leaves_only_the_response_prefix() {
             "recover" => child.env(RECOVER, dir.path()),
             _ => &mut child,
         };
-        let out = child.output().unwrap();
+        let out = children::output(&mut child).unwrap();
         let mut capture = file.reopen().unwrap();
         capture.seek(SeekFrom::Start(START)).unwrap();
         let mut bytes = Vec::new();
@@ -1871,10 +1892,10 @@ fn a_short_write_leaves_only_the_response_prefix() {
 
 #[test]
 fn version_names_the_commit_it_was_built_from() {
-    let head = Command::new("git").args(["rev-parse", "HEAD"]).output();
+    let head = children::output(Command::new("git").args(["rev-parse", "HEAD"]));
     let head = head.ok().filter(|out| out.status.success());
     let head = head.map(|out| String::from_utf8(out.stdout).unwrap().trim().to_owned());
-    let out = command(&["version"]).output().unwrap();
+    let out = children::output(command(&["version"])).unwrap();
     let version: Value = serde_json::from_str(stdout(&out)).unwrap();
     let expected = json!({
         "version": env!("CARGO_PKG_VERSION"),

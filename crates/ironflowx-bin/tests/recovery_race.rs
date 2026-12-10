@@ -1,6 +1,7 @@
 //! Two recoveries pass file preflight before either delivers a key (SRV-7).
 
 #[allow(dead_code)]
+#[expect(clippy::disallowed_methods, reason = "`files` is not called here")]
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
 mod leak;
 
@@ -31,6 +32,10 @@ fn hold_recovery(_: EnvRef, id: KeyId, secret: Option<&Secret>) {
     assert_eq!(go, [1]);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "no other thread starts a child: this is the binary's one test, with no harness"
+)]
 fn recover_at_gate(
     dir: &Path,
     path: &Path,
