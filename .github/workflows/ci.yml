@@ -49,11 +49,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --features ironflowx-bin/__fault-points -- -D warnings
 
   # ci/conformance.sh runs these same steps against a foundation checkout; keep the two alike.
+  # The job takes about 13 minutes; the bound is for a hang (#53).
   test:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - run: cargo test --workspace --locked

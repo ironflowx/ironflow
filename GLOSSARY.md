@@ -24,6 +24,10 @@ _Avoid_: conformance kit, conformance tests, compliance suite
 The executor a run of the executor test kit drives: each process the kit starts from the command it was given, under the kit subject contract.
 _Avoid_: executor under test, target, SUT
 
+**Scenario step**:
+A Given, When or Then line of a behavior scenario. "Step" alone is a function's step, as foundation's glossary has it.
+_Avoid_: step (alone, for this), test step
+
 **Step script**:
 The input of a run that the executor test kit starts: a JSON list of steps, which a kit subject performs in order.
 _Avoid_: scenario script, test plan

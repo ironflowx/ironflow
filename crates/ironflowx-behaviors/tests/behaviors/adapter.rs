@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cucumber::gherkin::Scenario;
+use cucumber::gherkin::{Feature, Scenario};
 use ironflowx_core::{Clock, Timestamp};
 use ironflowx_operations::Engine;
 use ironflowx_proto::{
@@ -21,15 +21,33 @@ use ironflowx_proto::{
     RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
+use super::binary::{Served as Binary, client};
 use super::output::Audit;
-use super::serve::Served as Binary;
 
 /// How many scenarios run at once against the binary, each with one of its own to start.
 pub const BINARIES: usize = 8;
 
+/// The tag `BEHAVIORS_TAG` names, without its `@`: `@XTR-006` for one scenario, or `@XTR`, on the
+/// `Feature:` line, for all of `executors.feature`. The run takes only what carries it, and
+/// foundation's `ci/stable.sh`, vendored, repeats such a run. Empty or unset, every scenario runs.
+pub fn tag() -> Option<String> {
+    let tag = std::env::var("BEHAVIORS_TAG").ok()?;
+    let tag = tag.trim_start_matches('@');
+    (!tag.is_empty()).then(|| tag.to_owned())
+}
+
+fn has(tags: &[String], tag: &str) -> bool {
+    tags.iter().any(|t| t == tag)
+}
+
+/// Whether a tagged run takes a scenario: it carries the tag, or its feature does.
+pub fn tagged(feature: &Feature, scenario: &Scenario) -> bool {
+    tag().is_none_or(|tag| has(&feature.tags, &tag) || has(&scenario.tags, &tag))
+}
+
 /// Whether a scenario runs against the binary: not one tagged `@local`.
 pub fn runs_remotely(scenario: &Scenario) -> bool {
-    !scenario.tags.iter().any(|tag| tag == "local")
+    !has(&scenario.tags, "local")
 }
 
 /// Foundation's name for `BINARIES`, which its vendored runner uses.
@@ -136,18 +154,25 @@ pub const CLOCK: &[(&str, &str)] = &[
     ("TMR-038", ""),
 ];
 
-/// Whether a case of foundation's run files runs against the binary: not `@local`, and not in
-/// `CLOCK`. Foundation's runner calls it, with `remote` always true here.
-pub fn selected(scenario: &Scenario, remote: bool) -> bool {
-    assert!(remote, "foundation's run files run against the binary only");
+/// Whether a case of foundation's run files can run on the binary: not `@local`, and not in
+/// `CLOCK`.
+pub fn on_binary(scenario: &Scenario) -> bool {
     let clock = CLOCK.iter().any(|(id, example)| {
-        scenario.tags.iter().any(|tag| tag == id)
+        has(&scenario.tags, id)
             && scenario
                 .steps
                 .iter()
                 .any(|step| step.value.contains(example))
     });
     runs_remotely(scenario) && !clock
+}
+
+/// Whether a case of foundation's run files runs: one the binary can run and that, in a tagged
+/// run, carries the tag. Foundation's runner calls it, with `remote` always true here, and with no
+/// feature: none of foundation's files has a tag on its `Feature:` line.
+pub fn selected(scenario: &Scenario, remote: bool) -> bool {
+    assert!(remote, "foundation's run files run against the binary only");
+    on_binary(scenario) && tag().is_none_or(|tag| has(&scenario.tags, &tag))
 }
 
 /// How many binaries failed their stop and its key audit (TEN-3). Counted apart, since foundation's
@@ -200,7 +225,7 @@ impl Adapter {
         let served = start.await.unwrap();
         let key = std::fs::read_to_string(key_file).unwrap();
         let key = key.strip_suffix('\n').expect("a newline").to_owned();
-        let client = Client::new(&served.url()).unwrap();
+        let client = client(&served.url());
         let mut audit = Audit::default();
         audit.file_key(&key);
         let remote = Remote {

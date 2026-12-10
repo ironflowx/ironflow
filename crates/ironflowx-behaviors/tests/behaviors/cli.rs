@@ -2,21 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use cucumber::gherkin::Step;
 use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
 use ironflowx_proto::wire::FILE_DESCRIPTOR_SET;
-use ironflowx_proto::{Call, Client, Operations as _, WhoamiRequest};
+use ironflowx_proto::{Call, Operations as _, WhoamiRequest};
 use prost_reflect::DescriptorPool;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::binary::{Served, client, command, output, serve_command};
 use super::output::{Audit, Delivery};
-use super::serve::{Served, command, serve_command};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 22;
@@ -88,18 +87,11 @@ impl Cli {
             assert_eq!(value, None, "it only drops variables");
             shell.env_remove(name);
         }
-        let mut child = shell
-            .current_dir(self.dir.path())
-            .envs(&self.variables)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // One that reads none of it can end first.
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        let out = child.wait_with_output().unwrap();
+        shell.current_dir(self.dir.path()).envs(&self.variables);
         let mut words = args.split_whitespace();
+        // The command's name: an argument after it may be a key.
+        let what = format!("ironflowx {}", words.clone().next().unwrap_or_default());
+        let out = output(&mut shell, Some(stdin.as_bytes()), &what).unwrap();
         let delivery = match (words.next(), words.next()) {
             (Some("keys"), Some("create")) => Some(Delivery::Create),
             (Some("seed"), Some("generate")) => Some(Delivery::SeedOrRecovery),
@@ -406,7 +398,8 @@ fn fails(w: &mut Cli, exit: i32, code: String) {
     regex = r#"^stdout is a JSON object with "version", "commit" and "protocol" "ironflowx.v1"$"#
 )]
 fn version(w: &mut Cli) {
-    let head = Command::new("git").args(["rev-parse", "HEAD"]).output();
+    let mut git = Command::new("git");
+    let head = output(git.args(["rev-parse", "HEAD"]), None, "git rev-parse");
     let head = head.ok().filter(|out| out.status.success());
     let commit = head.map_or_else(
         || "unknown".into(),
@@ -962,7 +955,7 @@ async fn use_seed(w: &mut Cli) {
     let mut cmd = serve_command(&dir, "127.0.0.1:0");
     let served = Served::start_command(cmd.env("IRONFLOWX_SEED", key));
     served.ready();
-    let client = Client::new(&served.url()).unwrap();
+    let client = client(&served.url());
     let cx = Call::with_key(Secret::new(key.to_owned()));
     let me = client.whoami(&cx, WhoamiRequest {}).await.unwrap();
     assert_eq!(me.key_id.unwrap().to_string(), seed["key_id"]);
@@ -980,10 +973,13 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
             Box::pin(async {})
         })
         .fail_on_skipped()
-        .run(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/behaviors/cli.feature"
-        ))
+        .filter_run(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/behaviors/cli.feature"
+            ),
+            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+        )
         .await;
     let passed = writer.scenarios_stats().passed;
     (writer.execution_has_failed(), passed)

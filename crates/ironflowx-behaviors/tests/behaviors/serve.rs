@@ -2,14 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connectrpc::client::{
@@ -25,186 +21,18 @@ use ironflowx_proto::wire::{
     op_error,
 };
 use ironflowx_proto::{
-    Call, Client, EmitBatchResponse, EmitResponse, ListEventsRequest, ListKeysRequest, OpError,
-    Operation, Operations as _,
+    Call, EmitBatchResponse, EmitResponse, ListEventsRequest, ListKeysRequest, OpError, Operation,
+    Operations as _,
 };
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Signal, kill_process};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::binary::{CALL, Served, client, command, get, output, post_json, serve_command, until};
 use super::output::{Audit, Delivery};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
-
-const LATE: Duration = Duration::from_secs(30);
-
-static BINARY: OnceLock<PathBuf> = OnceLock::new();
-
-/// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
-/// package.
-pub fn build() {
-    let out = Command::new(env!("CARGO"))
-        .args(["build", "-p", "ironflowx-bin", "--locked"])
-        .arg("--message-format=json")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "ironflowx-bin builds");
-    let binary = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|m| m["target"]["name"] == "ironflowx" && m["target"]["kind"][0] == "bin")
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .expect("cargo names the binary");
-    BINARY.set(binary).expect("built once");
-}
-
-/// The binary, with no variable of ours set.
-pub fn command() -> Command {
-    let mut command = Command::new(BINARY.get().expect("the binary is built"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("IRONFLOWX_") {
-            command.env_remove(name);
-        }
-    }
-    command
-}
-
-/// A started `ironflowx serve`, killed when dropped, and what it has logged.
-pub struct Served {
-    child: Child,
-    stdout: File,
-    log: Arc<Mutex<Vec<String>>>,
-    /// Ends once the whole log is in `log`.
-    reader: Option<JoinHandle<()>>,
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Served {
-    /// Scans the live engine, then stops it with SIGTERM and checks the entire output and disk.
-    pub fn stop(mut self, data_dir: &Path, audit: &Audit) -> String {
-        self.ready();
-        audit.directory(data_dir);
-        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
-        let status = until("stopped", || self.child.try_wait().unwrap());
-        assert_eq!(status.code(), Some(0));
-        self.finished(data_dir, audit)
-    }
-
-    fn finished(mut self, data_dir: &Path, audit: &Audit) -> String {
-        self.reader.take().unwrap().join().unwrap();
-        self.stdout.rewind().unwrap();
-        let mut stdout = Vec::new();
-        self.stdout.read_to_end(&mut stdout).unwrap();
-        assert!(stdout.is_empty(), "TEN-3: serve stdout");
-        let log = self.log();
-        audit.diagnostics(log.as_bytes(), "serve stderr");
-        audit.directory(data_dir);
-        log
-    }
-
-    pub fn start(data_dir: &Path, listen: &str) -> Self {
-        Self::start_command(&mut serve_command(data_dir, listen))
-    }
-
-    pub fn start_command(command: &mut Command) -> Self {
-        let stdout = tempfile::tempfile().unwrap();
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone().unwrap())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        let log = Arc::<Mutex<Vec<String>>>::default();
-        let kept = log.clone();
-        let reader = std::thread::spawn(move || {
-            for line in stderr.lines() {
-                let line = line.expect("serve stderr is UTF-8");
-                kept.lock().unwrap().push(line);
-            }
-        });
-        Self {
-            child,
-            stdout,
-            log,
-            reader: Some(reader),
-        }
-    }
-
-    pub fn log(&self) -> String {
-        self.log.lock().unwrap().join("\n")
-    }
-
-    /// The URLs of the `listening` lines so far.
-    fn listening(&self) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        log.iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|line| line["fields"]["message"] == "listening")
-            .map(|line| line["fields"]["url"].as_str().expect("a URL").to_owned())
-            .collect()
-    }
-
-    pub fn url(&self) -> String {
-        until("listening", || self.listening().into_iter().next())
-    }
-
-    /// Waits until `/ready` answers 200.
-    pub fn ready(&self) {
-        let url = self.url();
-        until("ready", || (get(&url, "/ready") == 200).then_some(()));
-    }
-}
-
-fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let started = Instant::now();
-    loop {
-        if let Some(value) = f() {
-            return value;
-        }
-        assert!(started.elapsed() < LATE, "not {what} in time");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// The status `GET <path>` answers, with no key.
-fn get(url: &str, path: &str) -> u16 {
-    let addr = url.strip_prefix("http://").expect("an http URL");
-    let mut stream = TcpStream::connect(addr).unwrap();
-    write!(stream, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    let status = answer.split(' ').nth(1).expect("a status");
-    status.parse().unwrap()
-}
-
-/// What the RPC answers, as the JSON it sends.
-fn post_json(url: &str, rpc: &str, key: &str, body: &str) -> Value {
-    let addr = url.strip_prefix("http://").expect("an http URL");
-    let mut stream = TcpStream::connect(addr).unwrap();
-    let length = body.len();
-    write!(
-        stream,
-        "POST /{rpc} HTTP/1.0\r\nauthorization: Bearer {key}\r\n\
-         content-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
-    )
-    .unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
-    assert!(head.starts_with("HTTP/1.0 200 "), "{head}");
-    serde_json::from_str(body).unwrap()
-}
 
 #[derive(World)]
 #[world(init = Self::new)]
@@ -325,7 +153,7 @@ impl Serve {
     }
 
     fn refused(&mut self, cmd: &mut Command) {
-        let out = cmd.output().unwrap();
+        let out = output(cmd, None, "a serve that must refuse").unwrap();
         assert!(!out.status.success(), "serve must refuse");
         self.audit.output(&out, None);
         self.audit.directory(&self.data_dir());
@@ -371,8 +199,9 @@ impl Serve {
         self.served.take().unwrap().stop(&data_dir, &self.audit)
     }
 
+    /// Each call through it ends within `CALL`, as a `client`'s does.
     fn config(&self) -> ClientConfig {
-        ClientConfig::new(self.served().url().parse().unwrap())
+        ClientConfig::new(self.served().url().parse().unwrap()).with_default_timeout(CALL)
     }
 
     /// What a client of `protocol` is made of.
@@ -403,7 +232,7 @@ impl Serve {
 
     /// Creates a key with the scopes `names` quotes, with the admin key; its text.
     async fn create(&mut self, names: &str) -> String {
-        let client = Client::new(&self.served().url()).unwrap();
+        let client = client(&self.served().url());
         let cx = Call::with_key(Secret::new(self.key().to_owned()));
         let scopes = names.split('"').skip(1).step_by(2);
         let request = ironflowx_proto::CreateKeyRequest {
@@ -490,7 +319,7 @@ fn public_endpoint(w: &mut Serve, path: String) {
 #[then(regex = r#"^"ironflowx describe" lists neither$"#)]
 fn no_health_operations(w: &mut Serve) {
     w.read_key();
-    let out = command().arg("describe").output().unwrap();
+    let out = output(command().arg("describe"), None, "ironflowx describe").unwrap();
     w.audit.output(&out, None);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
@@ -542,7 +371,7 @@ fn log_names(w: &mut Serve, name: String) {
 )]
 async fn key_scopes(w: &mut Serve) {
     w.read_key();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let me = client.whoami(&cx, ironflowx_proto::WhoamiRequest {}).await;
     let me = me.unwrap();
@@ -793,7 +622,7 @@ fn resource_exhausted(w: &mut Serve) {
 
 #[then("the observer lists no events")]
 async fn observer_lists_none(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let key = w.observer_key.clone().expect("an observer");
     let request = ListEventsRequest {
         limit: None,
@@ -869,7 +698,7 @@ fn second_is_error(w: &mut Serve, message: String) {
 #[then(r#"with the key in "admin.key", listing keys shows no key with origin "recovered""#)]
 #[then("listing keys shows only the bootstrap key")]
 async fn only_the_bootstrap_key(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client.list_keys(&cx, ListKeysRequest::default()).await;
     let page = page.unwrap();
@@ -879,22 +708,14 @@ async fn only_the_bootstrap_key(w: &mut Serve) {
     assert_eq!(page.next, None);
 }
 
-pub fn serve_command(data_dir: &Path, listen: &str) -> Command {
-    let mut cmd = command();
-    cmd.args([
-        "serve",
-        "--log-level",
-        "trace",
-        "--listen",
-        listen,
-        "--data-dir",
-    ])
-    .arg(data_dir);
-    cmd
-}
-
 fn new_seed(audit: &mut Audit) -> String {
-    let out = command().args(["seed", "generate"]).output().unwrap();
+    let seed = &mut command();
+    let out = output(
+        seed.args(["seed", "generate"]),
+        None,
+        "ironflowx seed generate",
+    )
+    .unwrap();
     assert_eq!(out.status.code(), Some(0));
     audit.output(&out, Some(Delivery::SeedOrRecovery));
     assert!(out.stderr.is_empty(), "seed generation wrote stderr");
@@ -930,7 +751,7 @@ fn no_key_file(w: &mut Serve) {
 #[then("the kept key still authenticates")]
 #[then(r#"the seed key authenticates with scopes "read", "write", "admin" and "execute""#)]
 async fn authenticates(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let key = w.seed.as_deref().or(w.key.as_deref()).unwrap();
     let cx = Call::with_key(Secret::new(key.to_owned()));
     let me = client
@@ -947,7 +768,7 @@ async fn authenticates(w: &mut Serve) {
 #[given("the engine is served and its bootstrap key revoked itself")]
 async fn revoked_bootstrap(w: &mut Serve) {
     served_with_key(w);
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let key_id = w.key()[4..40].to_owned();
     client
@@ -973,7 +794,7 @@ fn recover(w: &mut Serve, stdout: bool) {
     if stdout {
         cmd.arg("--stdout");
     }
-    let out = cmd.output().unwrap();
+    let out = output(&mut cmd, None, "ironflowx recover-key").unwrap();
     if out.status.success() && !stdout {
         w.read_published_key();
     }
@@ -1011,7 +832,7 @@ async fn check_recovery(w: &mut Serve, stdout: bool) {
 
 #[then(r#"listing keys shows it with origin "recovered""#)]
 async fn recovered_origin(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client
         .list_keys(&cx, ListKeysRequest::default())
@@ -1286,7 +1107,7 @@ async fn revoked_seed(w: &mut Serve) {
     generated_seed(w);
     serve_seed(w, "as the value of IRONFLOWX_SEED".into());
     w.served().ready();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let seed = w.seed.as_ref().unwrap();
     let a = Call::with_key(Secret::new(seed.to_owned()));
     let k = client
@@ -1330,7 +1151,7 @@ fn seed_warning(w: &mut Serve) {
 
 #[then("key A is refused as an invalid key")]
 async fn old_seed_refused(w: &mut Serve) {
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.seed.as_ref().unwrap().to_owned()));
     let error = client
         .whoami(&cx, ironflowx_proto::WhoamiRequest {})
@@ -1356,10 +1177,13 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
             Box::pin(async {})
         })
         .fail_on_skipped()
-        .run(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/behaviors/serve.feature"
-        ))
+        .filter_run(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/behaviors/serve.feature"
+            ),
+            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+        )
         .await;
     let passed = writer.scenarios_stats().passed;
     (writer.execution_has_failed(), passed)
@@ -1368,7 +1192,7 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
 #[given("the engine is served and a client emitted 100 events and saw each acknowledged")]
 async fn acknowledged_events(w: &mut Serve) {
     served_with_key(w);
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     for _ in 0..100 {
         let event = client
@@ -1393,7 +1217,7 @@ async fn acknowledged_events(w: &mut Serve) {
 fn signal(w: &mut Serve) {
     w.audit.directory(&w.data_dir());
     w.signalled = Some(Instant::now());
-    kill_process(Pid::from_child(&w.served().child), Signal::TERM).unwrap();
+    kill_process(w.served().pid(), Signal::TERM).unwrap();
 }
 
 #[then("serve exits with code 0 within 11 seconds")]
@@ -1405,7 +1229,7 @@ async fn stopped(w: &mut Serve) {
             Instant::now() <= deadline,
             "serve did not stop within 11 seconds"
         );
-        if let Some(status) = served.child.try_wait().unwrap() {
+        if let Some(status) = served.exited() {
             assert_eq!(status.code(), Some(0));
             served.finished(&w.data_dir(), &w.audit);
             return;
@@ -1418,7 +1242,7 @@ async fn stopped(w: &mut Serve) {
 async fn still_there(w: &mut Serve) {
     served_again(w);
     w.served().ready();
-    let client = Client::new(&w.served().url()).unwrap();
+    let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client
         .list_events(

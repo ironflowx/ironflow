@@ -1,0 +1,430 @@
+//! The `ironflowx` binary as the features start it: built once, then served as an engine whose
+//! output goes to files, or run as a command that answers and exits. Each wait on it has an end
+//! (#53).
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, Write as _};
+use std::net::{TcpStream, ToSocketAddrs as _};
+use std::os::unix::fs::FileExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use ironflowx_proto::Client;
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use serde_json::Value;
+
+use super::output::Audit;
+use super::wait::poll;
+use super::watchdog::{Begun, Started, Watchdog};
+
+const LATE: Duration = Duration::from_secs(30);
+
+/// How long a command that answers and exits has to do both.
+const ANSWER: Duration = Duration::from_secs(60);
+
+/// How long the engine has to answer a call of a scenario step. None of them waits there.
+pub const CALL: Duration = Duration::from_secs(30);
+
+/// A client of the engine at `url`, whose every call ends within `CALL`.
+pub fn client(url: &str) -> Client {
+    Client::new(url).unwrap().with_timeout(CALL)
+}
+
+static BINARY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
+/// package.
+pub fn build() {
+    let mut cargo = Command::new(env!("CARGO"));
+    // Run by cargo, this has the toolchain rustup chose in RUSTUP_TOOLCHAIN. Run alone, as
+    // ci/stable.sh runs it, it has not, and rustup would choose again for each rustc by its
+    // directory, which for a dependency is outside this repository: the default toolchain.
+    if let Some(toolchain) = option_env!("RUSTUP_TOOLCHAIN") {
+        cargo.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let out = cargo
+        .args(["build", "-p", "ironflowx-bin", "--locked"])
+        .arg("--message-format=json")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ironflowx-bin builds");
+    let binary = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|m| m["target"]["name"] == "ironflowx" && m["target"]["kind"][0] == "bin")
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("cargo names the binary");
+    BINARY.set(binary).expect("built once");
+}
+
+fn binary() -> &'static Path {
+    BINARY.get().expect("the binary is built")
+}
+
+/// `program`, with no variable of ours set.
+fn unset(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("IRONFLOWX_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// The binary, with no variable of ours set.
+pub fn command() -> Command {
+    unset(binary())
+}
+
+/// What `serve` is given to serve `data_dir` at `listen`.
+fn serve_args(data_dir: &Path, listen: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["serve", "--log-level", "trace", "--listen", listen]
+        .map(Into::into)
+        .into();
+    args.extend(["--data-dir".into(), data_dir.into()]);
+    args
+}
+
+pub fn serve_command(data_dir: &Path, listen: &str) -> Command {
+    let mut cmd = command();
+    cmd.args(serve_args(data_dir, listen));
+    cmd
+}
+
+/// The admin key the engine that serves `data_dir` published there.
+pub fn admin_key(data_dir: &Path) -> String {
+    let key = std::fs::read_to_string(data_dir.join("admin.key")).unwrap();
+    key.strip_suffix('\n').expect("a newline").to_owned()
+}
+
+/// A started `ironflowx serve`, killed when dropped, and what it has logged.
+pub struct Served {
+    child: Child,
+    stdout: File,
+    log: Mutex<Log>,
+}
+
+/// What the engine has written to stderr: a file, read as it grows. Not a pipe: on macOS std
+/// makes one and only then sets its ends close-on-exec, so a child another thread starts in
+/// between holds them, and a reader gets no end-of-file until that child has exited too (#53).
+struct Log {
+    file: File,
+    /// The whole lines read so far.
+    lines: Vec<String>,
+    /// Where in the file the next line starts.
+    next: u64,
+}
+
+impl Log {
+    /// Reads the lines written since the last call; at the `end`, once the engine has exited, also
+    /// a last one with no newline. It reads at a place of its own: the engine writes at the file's.
+    fn read(&mut self, end: bool) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let at = self.next + bytes.len() as u64;
+            let read = self.file.read_at(&mut chunk, at).unwrap();
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let newline = bytes.iter().rposition(|byte| *byte == b'\n');
+        let whole = if end {
+            bytes.len()
+        } else {
+            newline.map_or(0, |at| at + 1)
+        };
+        let text = std::str::from_utf8(&bytes[..whole]).expect("serve stderr is UTF-8");
+        self.lines.extend(text.lines().map(str::to_owned));
+        self.next += whole as u64;
+    }
+
+    /// The last `count` of the lines read.
+    fn tail(&self, count: usize) -> String {
+        self.lines[self.lines.len().saturating_sub(count)..].join("\n")
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Served {
+    /// Scans the live engine, then stops it with SIGTERM and checks the entire output and disk.
+    pub fn stop(mut self, data_dir: &Path, audit: &Audit) -> String {
+        // Asked before each probe: an engine that exits between two of them is reported as gone,
+        // not as a probe with no answer.
+        until("ready", || {
+            if let Some(gone) = self.gone(audit) {
+                panic!("{gone}");
+            }
+            self.listens().and_then(|url| ready_at(&url).then_some(()))
+        });
+        audit.directory(data_dir);
+        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+        let status = until("stopped", || self.exited());
+        assert_eq!(status.code(), Some(0));
+        self.finished(data_dir, audit)
+    }
+
+    /// If the engine has exited with no stop of ours: how, and the end of its log, audited first.
+    /// A scenario whose engine is gone fails for another reason, which would otherwise be all it
+    /// says.
+    fn gone(&mut self, audit: &Audit) -> Option<String> {
+        let status = self.exited()?;
+        let mut log = self.log.lock().unwrap();
+        log.read(true);
+        audit.diagnostics(log.lines.join("\n").as_bytes(), "serve stderr");
+        let end = log.tail(20);
+        Some(format!(
+            "the engine had exited before its stop, with {status}. Its log ends:\n{end}"
+        ))
+    }
+
+    /// How the engine exited, if it has: for a caller that signalled it and waits elsewhere. It is
+    /// reaped by this.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().unwrap()
+    }
+
+    /// Checks the entire output and disk of an engine that has exited; its log.
+    pub fn finished(mut self, data_dir: &Path, audit: &Audit) -> String {
+        self.log.lock().unwrap().read(true);
+        self.stdout.rewind().unwrap();
+        let mut stdout = Vec::new();
+        self.stdout.read_to_end(&mut stdout).unwrap();
+        assert!(stdout.is_empty(), "TEN-3: serve stdout");
+        let log = self.log();
+        audit.diagnostics(log.as_bytes(), "serve stderr");
+        audit.directory(data_dir);
+        log
+    }
+
+    pub fn start(data_dir: &Path, listen: &str) -> Self {
+        Self::start_command(&mut serve_command(data_dir, listen))
+    }
+
+    pub fn start_command(command: &mut Command) -> Self {
+        let stdout = tempfile::tempfile().unwrap();
+        let stderr = tempfile::tempfile().unwrap();
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone().unwrap())
+            .stderr(stderr.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let log = Log {
+            file: stderr,
+            lines: Vec::new(),
+            next: 0,
+        };
+        Self {
+            child,
+            stdout,
+            log: Mutex::new(log),
+        }
+    }
+
+    /// What `f` makes of the lines logged so far.
+    fn lines<T>(&self, f: impl FnOnce(&[String]) -> T) -> T {
+        let mut log = self.log.lock().unwrap();
+        log.read(false);
+        f(&log.lines)
+    }
+
+    pub fn log(&self) -> String {
+        self.lines(|lines| lines.join("\n"))
+    }
+
+    /// The engine's process, for a signal or a watchdog. It is this `Served`'s to reap.
+    pub fn pid(&self) -> Pid {
+        Pid::from_child(&self.child)
+    }
+
+    /// The URLs of the `listening` lines so far.
+    pub fn listening(&self) -> Vec<String> {
+        self.lines(|lines| lines.iter().filter_map(|line| listening(line)).collect())
+    }
+
+    /// The URL the engine listens at, once it has logged one: for a caller that waits elsewhere.
+    pub fn listens(&self) -> Option<String> {
+        self.listening().into_iter().next()
+    }
+
+    pub fn url(&self) -> String {
+        until("listening", || self.listens())
+    }
+
+    /// Waits until `/ready` answers 200.
+    pub fn ready(&self) {
+        let url = self.url();
+        until("ready", || (get(&url, "/ready") == 200).then_some(()));
+    }
+}
+
+/// The URL of a `listening` line of the log, if `line` is one.
+fn listening(line: &str) -> Option<String> {
+    let line = serde_json::from_str::<Value>(line).ok()?;
+    (line["fields"]["message"] == "listening")
+        .then(|| line["fields"]["url"].as_str().expect("a URL").to_owned())
+}
+
+/// What `command` writes and how it exits, as `Command::output` gives them, but through files and
+/// within `ANSWER`: no pipe for another process to hold (`Log`), and no wait without an end. One
+/// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
+/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing.
+pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(stdin.map_or_else(Stdio::null, |_| Stdio::piped()))
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    if let Some(stdin) = stdin {
+        // One that reads none of it can end first.
+        let _ = child.stdin.take().expect("a pipe").write_all(stdin);
+    }
+    let Some(status) = poll(ANSWER, || child.try_wait().transpose()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{what} did not exit in {ANSWER:?}");
+    };
+    let status = status?;
+    let mut out = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    // The command wrote at the place it shares with these, which is now each one's end.
+    stdout.rewind()?;
+    stdout.read_to_end(&mut out.stdout)?;
+    stderr.rewind()?;
+    stderr.read_to_end(&mut out.stderr)?;
+    Ok(out)
+}
+
+/// What `f` gives, asked until it gives it. After `LATE` the wait fails as `what`.
+pub fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
+    poll(LATE, f).unwrap_or_else(|| panic!("not {what} in time"))
+}
+
+/// A started engine on cases made for it, under a watchdog: a stop that waited for another
+/// process is failed by it, and not left to hang the run.
+pub fn fixtures() {
+    let what = "the fixtures of a started engine";
+    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
+    let scenarios = watchdog.scenarios();
+    let stop = "the stop of an engine whose stderr another process holds";
+    held_stderr(&scenarios.begin(stop.into()));
+    gone_engine(&scenarios.begin("the report of an engine that is gone".into()));
+}
+
+/// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
+/// shell started first, in its process group. A child another thread starts while std makes a
+/// pipe is such a process on macOS (`Log`). The stop must not wait for it.
+fn held_stderr(fixture: &Begun) {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut cmd = unset("sh");
+    cmd.args(["-c", r#"sleep 600 & exec "$@""#, "sh"])
+        .arg(binary())
+        .args(serve_args(&data_dir, "127.0.0.1:0"))
+        .process_group(0);
+    let served = Served::start_command(&mut cmd);
+    let group = served.pid();
+    fixture.started(Started::Group(group));
+    served.ready();
+    let mut audit = Audit::default();
+    audit.file_key(&admin_key(&data_dir));
+    served.stop(&data_dir, &audit);
+    // The sleep, which the stop left running: the group is still its own.
+    fixture.ended(Started::Group(group));
+    kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
+}
+
+/// An engine that is gone before its stop says how it went, and what it logged last.
+fn gone_engine(fixture: &Begun) {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut served = Served::start(&data_dir, "127.0.0.1:0");
+    fixture.started(Started::Process(served.pid()));
+    served.ready();
+    // The log's end is in the report, so it is searched for the key the engine published.
+    let mut audit = Audit::default();
+    audit.file_key(&admin_key(&data_dir));
+    assert_eq!(served.gone(&audit), None, "a live engine");
+    kill_process(served.pid(), Signal::KILL).unwrap();
+    // `gone` reaps it.
+    fixture.ended(Started::Process(served.pid()));
+    let gone = until("gone", || served.gone(&audit));
+    let (how, log) = gone.split_once('\n').expect("a log");
+    assert_eq!(
+        how,
+        "the engine had exited before its stop, with signal: 9 (SIGKILL). Its log ends:"
+    );
+    assert!(log.lines().any(|line| listening(line).is_some()), "{log}");
+}
+
+/// What the binary at `url` answers to `request`, an HTTP/1.0 one. Connecting, the write and each
+/// read have `LATE` to end, so a binary that does not answer fails the wait instead of holding it.
+fn exchange(url: &str, request: &str) -> io::Result<String> {
+    let addr = url.strip_prefix("http://").expect("an http URL");
+    let addr = addr.to_socket_addrs()?.next().expect("an address");
+    let mut stream = TcpStream::connect_timeout(&addr, LATE)?;
+    stream.set_read_timeout(Some(LATE))?;
+    stream.set_write_timeout(Some(LATE))?;
+    stream.write_all(request.as_bytes())?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
+/// The answer, or the failure of the wait for it, which names what was `asked` and no header of
+/// it: one may hold a key.
+fn answered<T>(answer: io::Result<T>, asked: &str, url: &str) -> T {
+    answer.unwrap_or_else(|e| panic!("no answer to {asked} from {url} in {LATE:?}: {e}"))
+}
+
+/// The status `GET <path>` answers, with no key, if the binary answers.
+fn status(url: &str, path: &str) -> io::Result<u16> {
+    let answer = exchange(url, &format!("GET {path} HTTP/1.0\r\n\r\n"))?;
+    let status = answer.split(' ').nth(1).and_then(|code| code.parse().ok());
+    status.ok_or_else(|| io::Error::other("an answer with no status"))
+}
+
+/// The status `GET <path>` answers, with no key.
+pub fn get(url: &str, path: &str) -> u16 {
+    answered(status(url, path), &format!("GET {path}"), url)
+}
+
+/// Whether `/ready` answers 200 at `url` by now. An engine that gives no answer is not ready: for
+/// a caller that waits, and asks again.
+pub fn ready_at(url: &str) -> bool {
+    matches!(status(url, "/ready"), Ok(200))
+}
+
+/// What the RPC answers, as the JSON it sends.
+pub fn post_json(url: &str, rpc: &str, key: &str, body: &str) -> Value {
+    let length = body.len();
+    let request = format!(
+        "POST /{rpc} HTTP/1.0\r\nauthorization: Bearer {key}\r\n\
+         content-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
+    );
+    let answer = answered(exchange(url, &request), &format!("POST /{rpc}"), url);
+    let (head, body) = answer.split_once("\r\n\r\n").expect("an answer");
+    assert!(head.starts_with("HTTP/1.0 200 "), "{head}");
+    serde_json::from_str(body).unwrap()
+}

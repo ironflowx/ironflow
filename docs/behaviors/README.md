@@ -46,7 +46,9 @@ Against the binary, "a fresh environment" and "a fresh engine directory" are a b
 
 The runner is the `cucumber` crate, in an unpublished workspace crate (D20), `crates/ironflowx-behaviors`. It runs the files in place; they are not copied at run time. It fails unless the `.feature` files here and in `vendor/foundation/docs/behaviors/` are exactly those its `SCENARIOS` table names, each with that many scenario declarations (before outline expansion), so a new scenario updates its count and a new file is added there. Each file runs on its own World, a started binary each. The runner checks the number of passing cases, counting each outline example separately. Its step definitions are foundation's, the in-process branch included, so that the runner stays a copy of foundation's; here only the binary's half runs.
 
-The behavior suites start `serve` at `--log-level trace`, including for remote calls. They capture stdout and stderr separately. Successful `keys create`, `recover-key --stdout` and `seed generate` each deliver a credential in the top-level JSON `key` field with its matching ID. The searches in [TEN-3](../invariants.md) cover the other output and the data directory before and after shutdown. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
+The behavior suites start `serve` at `--log-level trace`, including for remote calls. They capture stdout and stderr separately, each in a temporary file and not a pipe ([below](#a-hang-of-executorsfeature-on-macos)). Successful `keys create`, `recover-key --stdout` and `seed generate` each deliver a credential in the top-level JSON `key` field with its matching ID. The searches in [TEN-3](../invariants.md) cover the other output and the data directory before and after shutdown. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
+
+**A tagged run.** With `BEHAVIORS_TAG` set to a tag, as `@XTR-006`, the runner takes only the scenarios that carry it, checks that as many passed as the files have, and prints `behaviors: N tagged scenarios passed`. This is foundation's contract, and its `ci/stable.sh` is vendored in [`vendor/foundation/ci/`](../../vendor/foundation/ci/stable.sh) to repeat such a run. Here a tag on a `Feature:` line counts for each of that file's scenarios: `@XTR` runs all of `executors.feature`, with both executors.
 
 ## Key changes under concurrent suite load
 
@@ -60,9 +62,51 @@ On app revision `d5bc75b`, four concurrent runs of `serve.feature` reproduced th
 
 The serve, events and tenancy runners share a limit of eight concurrent binary scenarios. With that limit, all 47 serve scenarios passed in each of four concurrent runs.
 
+## A hang of `executors.feature` on macOS
+
+For [issue #53](https://github.com/ironflowx/ironflow/issues/53): on macOS a run of `executors.feature` now and then stopped, for over an hour or for good, with every process idle.
+
+**The cause.** The After hook stopped the scenario's engine on the thread that runs every scenario, and `Served` then joined the thread that read the engine's stderr pipe, which ended at end-of-file. On macOS, Rust's std makes a pipe with `pipe()` and only then sets close-on-exec on its two ends; on Linux one `pipe2` does both. A child that another thread starts in between inherits both ends. `executors.feature` had such threads: each scenario's engine started on a thread of its own while the scenario thread started executors. The reader then got end-of-file only when that child had exited too, and the child was another scenario's, which only the blocked thread would stop.
+
+That thread also prints. The last line of a hung log was the last one printed, and named no scenario step that hung.
+
+**What holds now.**
+
+| | |
+|---|---|
+| A started binary's output | Its stdout and its stderr each go to a temporary file, which is close-on-exec from its open. `Served` reads the whole lines of stderr as the file grows, and waits on no other process |
+| Teardown | The After hook of `executors.feature` kills the executors and stops the engine on a thread of its own, and waits 90 seconds at most. A wait that runs out fails with the scenario and what it waited for, and kills what the teardown had not come to reap. The engine starts on the thread that runs the scenarios, so one thread starts every process of the feature. Each probe of its readiness is on a thread of its own, so a probe that waits for an answer holds no other scenario |
+| The socket probes | `GET /ready` and the JSON post connect, write and read with a bound of 30 seconds, and one that runs out says what it asked and of which address |
+| Calls and commands | A scenario step's call to the engine has 30 seconds, in every feature: through the client (`client` in `binary.rs`) and through the Connect clients of `serve.feature`. A command that answers and exits has 60, and its output goes to files as an engine's does. Those are each command of `cli.feature`, `describe`, `seed generate`, `recover-key` and a `serve` that must refuse. One that outlasts its bound is killed and fails by its name |
+| A run of the feature | Each run of `executors.feature`, one per executor, has 10 minutes, kept by a thread outside the runtime (`watchdog.rs`). When they run out it prints the run and the scenarios begun and not finished, kills the engines and executor groups they started, and exits 1. No scenario step reaps an executor: one that has exited or was killed is seen and left until the teardown, which takes each process off the watchdog's list before it reaps it. So nothing kills an ID that another process may have by then |
+| An engine that is gone | A stop that finds its engine exited, before the stop or between two of its probes, fails with the exit status and the end of the engine's log, searched for keys first |
+| CI | The `test` job has `timeout-minutes: 45` |
+
+**The fixtures.** At its start the runner stops an engine whose stderr a `sleep` still holds: its shell started the `sleep` first, in the engine's process group, as a leaked pipe's holder would be. The stop must not wait for it. With a pipe, it did, and the fixtures' watchdog failed the run after 60 seconds. Other fixtures check the watchdog, a scenario's kill of what it started and has not reaped, the waits with a bound (`wait.rs`), the state an executor is seen in, and the report of an engine killed before its stop.
+
+**Repeating it.** From the repository's root, on macOS:
+
+```sh
+BEHAVIORS_TAG=@XTR RUNS=200 P=4 vendor/foundation/ci/stable.sh ironflowx-behaviors behaviors
+```
+
+`stable.sh` builds the test binary once and runs it `RUNS` times, `P` at once, and stops at the first run that fails. It sets no bound of its own on a run, so a hang ends by the watchdog, as a failure. It kills only the test binaries when it stops, so the engines and executors of the runs it cut short stay behind, and need killing by hand.
+
+**What the repeats showed.** On a Mac with Apple silicon, macOS 27 and Rust 1.100.0, 4 runs at once:
+
+| Code | Runs | Result |
+|---|---|---|
+| Before the fix, with the watchdog and the tag filter | 5 passed, and the sixth hung | The watchdog ended it after 10 minutes and named four scenarios of the Bash run. A stack sample had the scenario thread in `finish`, `Served::stop` and `Served::finished`, joining the reader. `lsof` showed another scenario's engine holding both ends of the stderr pipe of an engine that had exited |
+| After | 200, 50 of them as a job of launchd | All passed |
+| After the second review's fixes, which changed the teardown | 100 | All passed |
+
+One run failed between the two, and it was no hang. After 62 passes on the commit before the last, the Bash run of XTR-002 timed out. The killed executor's run kept its first lease for 150 seconds, so the second executor never claimed it. The failure printed only the run, and the executors' logs went with the scenario's directory, so its cause is not known ([issue #75](https://github.com/ironflowx/ironflow/issues/75)). Since then a wait on an executor that runs out prints each executor's state and log. The failure did not come back in the 300 runs since, nor in 400 runs of XTR-002 alone, 32 at once.
+
+**What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover.
+
 ## Conventions
 
-- Tags: a stable ID with its file's prefix in the table above (`@HOST-nnn`, `@CLI-nnn`, `@XTR-nnn` here; foundation's `@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn`, `@EXE-nnn`, `@JRN-nnn`, `@FRK-nnn`, `@XPL-nnn`) and the release that added it, as `@release-0.1`; `@door:cli` on every scenario of `cli.feature`. IDs are never reused.
+- Tags: a stable ID with its file's prefix in the table above (`@HOST-nnn`, `@CLI-nnn`, `@XTR-nnn` here; foundation's `@EVT-nnn`, `@ACC-nnn`, `@FUN-nnn`, `@EXE-nnn`, `@JRN-nnn`, `@FRK-nnn`, `@XPL-nnn`) and the release that added it, as `@release-0.1`; `@door:cli` on every scenario of `cli.feature`; `@XTR` on the `Feature:` line of `executors.feature`, for a tagged run of the whole file. IDs are never reused.
 - A quoted table cell is a JSON string literal after Gherkin unescaping. A data cell is the JSON sent, byte for byte.
 - A data or metadata cell that starts `built:` describes its input (`built: 128 nested arrays`, `built: a string holding the byte 0xFF`), and the step builds it: a feature file is UTF-8 and cannot hold an invalid byte itself. A description the step does not know fails the step; it is never sent as data.
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent.
