@@ -204,6 +204,16 @@ started_by() {
   done
 }
 
+# Sends process $1 SIGSTOP until it holds: macOS loses one that lands while the process is still
+# starting its program. One that has ended, or is exiting (E, on macOS), starts no other process.
+freeze() {
+  while kill -STOP "$1" 2>/dev/null; do
+    case $(ps -o stat= -p "$1" 2>/dev/null) in '' | [TtZ]* | *E*) return 0 ;; esac
+    sleep 0.05
+  done
+  return 1
+}
+
 # Stops a process and every process under it, each frozen first so that it starts no other. Each
 # is sent SIGTERM once the processes under it have ended, its parent still frozen, so that none
 # outlives its parent: in launchd's session, where launchd's jobs run, macOS counts a process
@@ -212,7 +222,7 @@ started_by() {
 # listed again until none is left. Returns once all but $1 have ended.
 stop_tree() {
   local child children
-  kill -STOP "$1" 2>/dev/null || return 0
+  freeze "$1" || return 0
   while
     children=$(started_by "$1")
     [ -n "$children" ]
