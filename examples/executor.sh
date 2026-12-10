@@ -18,7 +18,7 @@
 # shares this script's names: a function it defines under one of them, as `step`, `call` or
 # `log`, is replaced.
 # IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
-# for the CLI. Besides bash and jq it needs ps and pgrep.
+# for the CLI. Besides bash and jq it needs ps.
 #
 # With no argument it is a kit subject, for `ironflowx kit -- examples/executor.sh`
 # (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -194,21 +194,35 @@ ended() {
   exit 0
 }
 
+# The processes $1 started that have not ended, one a line. ps lists a process that is exiting
+# until it has ended; macOS's pgrep leaves it out (ironflow#80).
+started_by() {
+  local pid ppid stat
+  ps -A -o pid=,ppid=,stat= | while read -r pid ppid stat; do
+    case $stat in Z*) continue ;; esac
+    [ "$ppid" != "$1" ] || echo "$pid"
+  done
+}
+
 # Stops a process and every process under it, each frozen first so that it starts no other. Each
 # is sent SIGTERM once the processes under it have ended, its parent still frozen, so that none
 # outlives its parent: in launchd's session, where launchd's jobs run, macOS counts a process
 # that ends after its parent as one leaving the group, and with a process of the group frozen it
-# then sends the whole group, this executor too, SIGHUP (ironflow#69). Returns once all but $1
-# have ended.
+# then sends the whole group, this executor too, SIGHUP (ironflow#69). The processes under it are
+# listed again until none is left. Returns once all but $1 have ended.
 stop_tree() {
   local child children
   kill -STOP "$1" 2>/dev/null || return 0
-  children=$(pgrep -P "$1")
-  for child in $children; do
-    stop_tree "$child"
-  done
-  for child in $children; do
-    until gone "$child"; do sleep 0.1; done
+  while
+    children=$(started_by "$1")
+    [ -n "$children" ]
+  do
+    for child in $children; do
+      stop_tree "$child"
+    done
+    for child in $children; do
+      until gone "$child"; do sleep 0.1; done
+    done
   done
   kill -TERM "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null

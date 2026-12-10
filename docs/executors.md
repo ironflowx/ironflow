@@ -6,10 +6,10 @@ Two reference executors implement the loop below and nothing more:
 
 | File | Speaks | Needs |
 |---|---|---|
-| [`examples/executor.sh`](../examples/executor.sh) | The `ironflowx` CLI | bash, `ironflowx` on `PATH`, `jq`, `ps`, `pgrep` |
+| [`examples/executor.sh`](../examples/executor.sh) | The `ironflowx` CLI | bash, `ironflowx` on `PATH`, `jq`, `ps` |
 | [`examples/executor.py`](../examples/executor.py) | Connect JSON over HTTP | Python 3's standard library |
 
-Each is also a kit subject: started with no argument, it performs step scripts, and it passes every scenario of [the executor test kit](#the-executor-test-kit), which CI runs against both. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses. `executor.py` is the walkthrough: its comments number the five parts of the loop below and name, by its anchor, the rule of foundation's `docs/protocol.md` each line follows. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`.
+Each is also a kit subject: started with no argument, it performs step scripts, and it passes every scenario of [the executor test kit](#the-executor-test-kit), which CI runs against both. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses. `executor.py` is the walkthrough: its comments number the five parts of the loop below and name, by its anchor, the rule of foundation's `docs/protocol.md` each line follows. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged, with the stop of [#80](https://github.com/ironflowx/ironflow/issues/80) in `executor.sh` (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`.
 
 ## The schema
 
