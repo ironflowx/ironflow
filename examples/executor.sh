@@ -18,7 +18,8 @@
 # `main` returns 75, as `step ... || return` does, the run fails with the last failed step's error;
 # another nonzero status is a failure of the body. A step that starts processes should end them on
 # SIGTERM. FILE shares this script's names: a function it defines under one of them, as `step`,
-# `call` or `log`, is replaced.
+# `call` or `log`, is replaced, and a variable such as `lease`, `position` or `answer` is the
+# executor's.
 # IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
 # for the CLI. Besides bash and jq it needs ps.
 #
@@ -222,9 +223,9 @@ freeze() {
 # that ends after its parent as one leaving the group, and with a process of the group frozen it
 # then sends the whole group, this executor too, SIGHUP (ironflow#69). The processes under it are
 # listed again until none is left. With $2, KILL, each is sent that instead. Returns once all but
-# $1 have ended.
+# $1 have ended. `stop_by` is when the whole tree must have ended: 10 seconds after the first call.
 stop_tree() {
-  local child children
+  local child children stop_by=${stop_by:-$((SECONDS + 10))}
   freeze "$1" || return 0
   while
     children=$(started_by "$1")
@@ -233,29 +234,38 @@ stop_tree() {
     for child in $children; do
       stop_tree "$child" "${2-}"
     done
-    for child in $children; do
-      wait_gone "$child"
-    done
+    # shellcheck disable=SC2086 # one word each
+    wait_gone $children
   done
   kill -"${2:-TERM}" "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null
 }
 
-# Waits until process $1, stopped by `stop_tree`, has ended. One that ignores SIGTERM, or is not
-# done with it after 10 seconds, is killed with every process under it, so that no step holds the
-# executor for good.
+# Waits until the processes "$@", each just stopped by `stop_tree`, have ended. One that has not by
+# `stop_by`, or within a second if that has passed, is killed with every process under it, so that
+# none that ignores SIGTERM holds the executor for good.
 wait_gone() {
-  local end=$((SECONDS + 10))
-  until gone "$1"; do
-    [ "$SECONDS" -le "$end" ] || stop_tree "$1" KILL
-    sleep 0.1
+  local pid end=$((SECONDS + 1))
+  [ "$end" -ge "$stop_by" ] || end=$stop_by
+  for pid; do
+    until gone "$pid"; do
+      [ "$SECONDS" -le "$end" ] || stop_tree "$pid" KILL
+      sleep 0.1
+    done
   done
+}
+
+# Stops process $1 and every process under it, and returns once all have ended.
+end_tree() {
+  local stop_by=$((SECONDS + 10))
+  stop_tree "$1"
+  wait_gone "$1"
 }
 
 # Stops the turn, then waits until none of its processes is left, a step's shutdown handler
 # included, so that no work goes on once the run is given back.
 stop_turn() {
-  stop_tree "$1"
+  end_tree "$1"
   wait "$1"
   exit 143
 }
@@ -280,8 +290,7 @@ step_work() {
     (
       sleep "$step_left"
       : >"$tmp/overdue"
-      stop_tree "$step_pid"
-      wait_gone "$step_pid"
+      end_tree "$step_pid"
     ) &
     step_timer=$!
   fi
@@ -305,7 +314,7 @@ step_work() {
 # none is sent. It may do so late, up to the lease's length after its own start, so the lease is
 # renewed until the engine says that the execution is over.
 step_overdue() {
-  log "timeout: step $position, $name"
+  log "timeout: step $position, $step_name"
   while :; do
     must executions heartbeat --leases "$lease"
     if jq -e '.results[0].error' >/dev/null <<<"$answer"; then
@@ -317,13 +326,13 @@ step_overdue() {
 }
 
 step() {
-  local once='' final='' retry_after='' step_timeout='' nap='' name code
+  local step_once='' step_final='' step_retry_after='' step_timeout='' step_nap='' step_name step_code
   while :; do
     case $1 in
-      --once) once=1 ;;
-      --final) final=1 ;;
+      --once) step_once=1 ;;
+      --final) step_final=1 ;;
       --retry-after)
-        retry_after=$2
+        step_retry_after=$2
         shift
         ;;
       --timeout)
@@ -331,43 +340,48 @@ step() {
         shift
         ;;
       --sleep)
-        nap=$2
+        step_nap=$2
         shift
         ;;
       *) break ;;
     esac
     shift
   done
-  name=$1
+  # The engine would refuse it, and a refusal stops the executor.
+  if [ -n "$step_nap" ] && [ -n "$step_once$step_timeout" ]; then
+    echo "a sleep takes no --once and no --timeout" >&2
+    return 2
+  fi
+  step_name=$1
   shift
   position=$((position + 1))
-  must executions begin-step --lease "$lease" --position "$position" --name="$name" \
-    ${once:+--once} ${nap:+--sleep-seconds "$nap"} \
+  must executions begin-step --lease "$lease" --position "$position" --name="$step_name" \
+    ${step_once:+--once} ${step_nap:+--sleep-seconds "$step_nap"} \
     ${step_timeout:+--timeout-seconds "$step_timeout"}
-  if [ -n "$nap" ] && jq -e .run >/dev/null <<<"$answer"; then
+  if [ -n "$step_nap" ] && jq -e .run >/dev/null <<<"$answer"; then
     # An engine before 0.6 ignored the sleep. The wait is not done, so the step fails for good,
     # where it can be seen.
     must executions fail-step --lease "$lease" --position "$position" --final \
       --code sleep_unsupported --message "the engine ignored the sleep"
   elif jq -e .run >/dev/null <<<"$answer"; then
     step_work "$@"
-    code=$?
-    if [ "$code" -eq 0 ]; then
+    step_code=$?
+    if [ "$step_code" -eq 0 ]; then
       [ -s "$tmp/step" ] || echo null >"$tmp/step"
       call executions complete-step --lease "$lease" --position "$position" --output "@$tmp/step"
-      code=$?
-      if [ "$code" -eq 2 ] || [ "$code" -eq 7 ]; then
+      step_code=$?
+      if [ "$step_code" -eq 2 ] || [ "$step_code" -eq 7 ]; then
         # The output was refused: record the failure, final, rather than run the step again.
         must executions fail-step --lease "$lease" --position "$position" --message="$message" --final
-      elif [ "$code" -ne 0 ]; then
-        refused "$code"
+      elif [ "$step_code" -ne 0 ]; then
+        refused "$step_code"
       fi
     else
       # The last line, within the engine's 8,192 bytes and valid UTF-8, with no NUL.
       message=$(tail -n 1 "$tmp/stderr" | tr -d '\000' | head -c 8192 | iconv -c -f UTF-8 -t UTF-8)
       must executions fail-step --lease "$lease" --position "$position" \
-        --message="${message:-$name exited with status $code}" ${final:+--final} \
-        ${retry_after:+--retry-after-seconds "$retry_after"}
+        --message="${message:-$step_name exited with status $step_code}" ${step_final:+--final} \
+        ${step_retry_after:+--retry-after-seconds "$step_retry_after"}
     fi
   fi
   outcome

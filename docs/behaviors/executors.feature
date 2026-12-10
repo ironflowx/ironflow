@@ -77,4 +77,4 @@ Feature: An executor in any language
     Given function "long" whose step "work" starts a child that sleeps 60 seconds
     And a reference executor of "long@v1" with a 10 second lease waits in step "work" of a run
     When the operator relabels the run to "v2"
-    Then within 15 seconds the child has ended and the executor logs a conflict
+    Then within 8 seconds the child has ended and the executor logs a conflict

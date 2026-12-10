@@ -15,7 +15,8 @@ step(name, fn, once=False) performs one step: it returns what fn() returns, the 
 raises StepFailed with the step's error. With final=True a failure of fn is the step's last, and
 retry_after_seconds=N has the engine wait that long before the retry. At the step's timeout,
 timeout_seconds=N or the function's, TimedOut is raised in fn, and the engine fails the attempt,
-whatever fn does with it: while a step has a timeout, SIGALRM and ITIMER_REAL are the executor's.
+whatever fn does with it. It is raised again every 10 seconds until fn has ended, a `finally` of
+fn's included. While a step has a timeout, SIGALRM and ITIMER_REAL are the executor's.
 step(name, sleep_seconds=N) is a sleep: the run waits in the engine, and the code goes on in a
 later turn. When main lets a StepFailed out, the run fails with that step's error. SIGTERM raises
 Stopping wherever the turn is, in a step too: a step that starts processes should end them in a
@@ -123,7 +124,7 @@ class Draining(Exception):
 stopping = False
 in_turn = False
 # Doing the work of a step that has a deadline, and whether that has passed: until the work has
-# ended, its cleanup included, nothing else interrupts it.
+# ended, its cleanup included, only the deadline's own timer interrupts it.
 working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
@@ -152,7 +153,7 @@ def on_lost(signum, frame):
 def on_deadline(signum, frame):
     """The deadline of the step passed: stop its work, unless the turn is stopping already."""
     global timed_out
-    if working and in_turn and not timed_out:
+    if working and in_turn:
         timed_out = True
         raise TimedOut
 
@@ -172,16 +173,18 @@ def work(fn, deadline):
     global working
     if deadline is None:
         return json.dumps(fn())
+    # For this step alone: the code may have a handler of its own.
+    theirs = signal.signal(signal.SIGALRM, on_deadline)
     try:
-        # Again for each step: an earlier one may have set a handler of its own.
-        signal.signal(signal.SIGALRM, on_deadline)
         working = True
-        # At least a moment: 0 would set no timer.
-        signal.setitimer(signal.ITIMER_REAL, max(until(deadline), 0.001))
+        # At least a moment: 0 would set no timer. Then every 10 seconds, which is how long the
+        # work has to end: cleanup that waits for good must not hold the executor.
+        signal.setitimer(signal.ITIMER_REAL, max(until(deadline), 0.001), 10)
         return json.dumps(fn())
     finally:
         working = False
         signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, theirs or signal.SIG_DFL)
 
 
 def well_formed(method, answer):
@@ -329,9 +332,10 @@ class Turn:
         `ironflowx.step_timed_out`: a failure sent before it does would stand in that one's place,
         so none is sent. It may do so late, up to the lease's length after its own start, so the
         lease is renewed until the engine says that the execution is over."""
-        global timed_out, in_turn
+        global timed_out, working, in_turn
         log(f"timeout: step {self.position}, {name}")
-        timed_out = False
+        # `working` too: the deadline may have passed just as the work ended.
+        timed_out = working = False
         if stopping:
             # SIGTERM came while the work was ending.
             in_turn = False
@@ -353,17 +357,20 @@ class Turn:
         timeout_seconds=None,
         sleep_seconds=None,
     ):
+        if sleep_seconds is not None and (once or timeout_seconds is not None):
+            # The engine would refuse it, and a refusal stops the executor.
+            raise ValueError("a sleep takes no once and no timeout_seconds")
         # 3. A step. Ask before doing anything: the answer says whether the work is still to do.
         self.position += 1
         position = self.position
         begin = {"position": position, "name": name}
         if sleep_seconds is None:
             begin["once"] = once
+            if timeout_seconds is not None:
+                begin["timeout_seconds"] = timeout_seconds
         else:
             # A sleep is a step with no work, and takes no `once` and no timeout (#steps).
             begin["sleep_seconds"] = sleep_seconds
-        if timeout_seconds is not None:
-            begin["timeout_seconds"] = timeout_seconds
         answer = self.ask("BeginStep", **begin)
         if "run" in answer:
             # 4. `run`: do the work now, then report its outcome at the same position
