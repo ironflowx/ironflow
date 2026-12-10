@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
-# Usage: ci/executors.sh [<dir>]   (default: examples)
+# Usage: ci/executors.sh [<dir> [<0.5-dir>]]   (default: examples ci/fixtures/executors-v0.5)
 # OPR-9, the app's half: the reference executors stay byte for byte the files ironflow#64 merged,
 # which made them kit subjects, with the stop of ironflow#80 in executor.sh and a SIGTERM that
 # always ends the wait in executor.py, so a change to the step protocol cannot hide in them.
-# ci/executors.sha256 holds their digests.
-# <dir> stands in for examples/, for the fixture.
+# TMR-9: the 0.5 executors stay byte for byte those of the tag v0.5.0, so what they prove is that
+# an executor written for 0.5 still works.
+# ci/executors.sha256 and ci/executors-v0.5.sha256 hold their digests.
+# <dir> and <0.5-dir> stand in for the default directories, for the fixture.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dir=${1:-examples}
 status=0
-while read -r sum name; do
-  if [ "$(shasum -a 256 <"$dir/$name" | cut -d' ' -f1)" != "$sum" ]; then
-    echo "executors: $dir/$name differs from the reference executor"
-    status=1
-  fi
-done <ci/executors.sha256
-[ "$status" -ne 0 ] || echo "executors: both match"
+
+# check <dir> <digests> <whose>: each file <digests> names is, in <dir>, <whose> reference executor.
+check() {
+  local sum name
+  while read -r sum name; do
+    if [ "$(shasum -a 256 <"$1/$name" | cut -d' ' -f1)" != "$sum" ]; then
+      echo "executors: $1/$name differs from $3 reference executor"
+      status=1
+    fi
+  done <"$2"
+}
+
+check "${1:-examples}" ci/executors.sha256 "today's"
+check "${2:-ci/fixtures/executors-v0.5}" ci/executors-v0.5.sha256 "release 0.5's"
+[ "$status" -ne 0 ] || echo "executors: all four match"
 exit $status
