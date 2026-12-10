@@ -1,6 +1,12 @@
 //! `ironflowx serve`, as a process.
 
+#[allow(dead_code)]
+mod children;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`files` is called under the lock"
+)]
 mod leak;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -65,11 +71,8 @@ impl Served {
     }
 
     fn from_command(mut command: Command) -> Self {
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = children::spawn(command).unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap());
         let mut listening = String::new();
         let addr: SocketAddr = loop {
@@ -125,7 +128,7 @@ fn logged(path: &Path) -> String {
 
 /// Runs a start that must fail: its exit code and its log.
 fn refused(data_dir: &Path, listen: &str) -> (Option<i32>, String) {
-    refusal(command(data_dir, listen).output().unwrap())
+    refusal(children::output(command(data_dir, listen)).unwrap())
 }
 
 fn refusal(out: Output) -> (Option<i32>, String) {
@@ -430,7 +433,7 @@ async fn one_client_gets_each_keys_own_answer_and_no_key_is_kept() {
     let log = served.stop();
     let all = || [&admin, read, revoked].map(String::as_str);
     assert_eq!(leak(&log, all()), None);
-    let files = files(dir.path());
+    let files = children::alone(|| files(dir.path()));
     let held = |file: &&(_, _)| leak_in(file, all()).is_some();
     let held: Vec<_> = files.iter().filter(held).collect();
     assert_eq!(held, [&("admin.key".into(), format!("{admin}\n"))]);
@@ -507,13 +510,12 @@ fn wait_for(path: &Path) {
 /// `serve` under `umask`.
 fn under_umask(umask: &str, data_dir: &Path) -> Child {
     let shell = "umask $2; exec \"$0\" serve --listen 127.0.0.1:0 --data-dir \"$1\"";
-    Command::new("sh")
-        .args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
         .arg(data_dir)
         .arg(umask)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::null());
+    children::spawn(cmd).unwrap()
 }
 
 #[test]
@@ -562,14 +564,9 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
             "malformed seed: a key is ixk_<key-id>_<secret>",
         ),
     ] {
-        let (code, log) = refusal(
-            binary()
-                .arg("serve")
-                .current_dir(dir.path())
-                .env(variable, "")
-                .output()
-                .unwrap(),
-        );
+        let mut cmd = binary();
+        cmd.arg("serve").current_dir(dir.path()).env(variable, "");
+        let (code, log) = refusal(children::output(cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains(expected), "{log}");
     }
@@ -584,7 +581,7 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
             cmd.env("IRONFLOWX_SEED", secret);
             "malformed seed"
         };
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains(expected), "{log}");
         assert!(!log.contains(secret), "{log}");
@@ -599,7 +596,7 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
         } else {
             cmd.env("IRONFLOWX_SEED_FILE", "missing");
         }
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains("supply only one seed source"), "{log}");
     }
@@ -609,11 +606,9 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
 #[tokio::test]
 async fn generated_seeds_authenticate_without_creating_a_key_file() {
     let dir = private();
-    let generated = binary()
-        .args(["seed", "generate"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
+    let mut cmd = binary();
+    cmd.args(["seed", "generate"]).current_dir(dir.path());
+    let generated = children::output(cmd).unwrap();
     assert_eq!(
         (generated.status.code(), generated.stderr),
         (Some(0), vec![])
@@ -715,7 +710,7 @@ fn log_settings_come_from_the_flag_then_the_variable() {
                 }
                 _ => unreachable!(),
             }
-            let (code, log) = refusal(cmd.output().unwrap());
+            let (code, log) = refusal(children::output(&mut cmd).unwrap());
             assert_eq!(code, Some(8), "{log}");
             let lines: Vec<_> = log.lines().collect();
             if flag == "--log-level" {
@@ -844,7 +839,7 @@ fn a_marked_directory_with_a_key_can_be_retried_after_a_read_error() {
 fn a_destination_lookup_error_is_not_permission_to_mint() {
     let dir = private();
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o600)).unwrap();
-    let out = command(dir.path(), "127.0.0.1:0").output();
+    let out = children::output(command(dir.path(), "127.0.0.1:0"));
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let (code, log) = refusal(out.unwrap());
     assert_eq!(code, Some(8), "{log}");
@@ -859,7 +854,7 @@ fn a_destination_lookup_error_is_not_permission_to_mint() {
 fn a_failed_probe_refuses_before_open_and_leaves_no_files() {
     let dir = private();
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o500)).unwrap();
-    let out = command(dir.path(), "127.0.0.1:0").output();
+    let out = children::output(command(dir.path(), "127.0.0.1:0"));
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let (code, log) = refusal(out.unwrap());
     assert_eq!(code, Some(1), "{log}");
@@ -1049,7 +1044,7 @@ fn listening_uses_the_exact_address_selected_by_flags_and_variables() {
             cmd.env("IRONFLOWX_LISTEN", &variable);
         }
 
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(8), "{log}");
         let envelope: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
         let message = envelope["message"].as_str().unwrap();
@@ -1106,7 +1101,7 @@ fn old_temporary_warnings_use_unambiguous_locators_and_keep_the_files() {
             let mut cmd = command(configured, "127.0.0.1:0");
             cmd.current_dir(parent.path())
                 .args(["--log-format", format]);
-            let (code, log) = refusal(cmd.output().unwrap());
+            let (code, log) = refusal(children::output(&mut cmd).unwrap());
             assert_eq!(code, Some(8), "{log}");
             assert_eq!(
                 log.matches("temporary admin key is kept").count(),
@@ -1161,7 +1156,7 @@ fn a_seeded_stale_start_warns_once_about_each_matching_temporary() {
     std::fs::write(&other, b"unrelated").unwrap();
     let (key, _) = ironflowx_authz::mint(ID.parse().unwrap(), [5; 32]);
     let mut cmd = command(root, "127.0.0.1:0");
-    let (code, log) = refusal(cmd.env("IRONFLOWX_SEED", key.expose()).output().unwrap());
+    let (code, log) = refusal(children::output(cmd.env("IRONFLOWX_SEED", key.expose())).unwrap());
     assert_eq!(code, Some(2), "{log}");
     assert!(log.contains("another install's"), "{log}");
     assert_eq!(
@@ -1206,16 +1201,15 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     let dir = private();
     // Ignore SIGXFSZ so the write reports EFBIG and the host can clean up.
-    let out = Command::new("/bin/sh")
-        .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "a_short_probe_write_refuses_before_open_and_removes_the_source",
         ])
-        .env(ROOT, dir.path())
-        .output()
-        .unwrap();
+        .env(ROOT, dir.path());
+    let out = children::output(cmd).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();

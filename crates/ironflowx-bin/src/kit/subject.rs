@@ -34,6 +34,10 @@ impl Subject {
     /// Starts `command` with the three variables of the contract (A1), `key` a key the kit's
     /// engine made for this process. Its stdout goes to the kit's stderr, beside its own: the
     /// kit's stdout holds only the kit's lines.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the kit gives it no pipe, and no unit test of the library needs a close"
+    )]
     pub fn start(
         command: &[OsString],
         url: &str,
