@@ -329,7 +329,7 @@ turn() {
 # turn runs in the background, so that SIGTERM stops it, and whatever it runs, wherever it is.
 perform() {
   local pid='' stop=''
-  trap 'stop=1; [ -z "$pid" ] || stop_turn "$pid"' TERM
+  trap 'stop=1; [ -z "$pid" ] || stop_turn "$pid"' TERM HUP
   turn "$1" &
   pid=$!
   [ -z "$stop" ] || stop_turn "$pid"
@@ -355,7 +355,9 @@ heartbeat() {
 stopping=
 run_pid=
 claim_pid=
-trap 'stopping=1; kill $run_pid $claim_pid 2>/dev/null' TERM INT
+# SIGHUP stops it too: a terminal sends one when it closes, and macOS can while the turn's
+# processes are being stopped (`stop_tree`).
+trap 'stopping=1; kill $run_pid $claim_pid 2>/dev/null' TERM INT HUP
 while [ -z "$stopping" ]; do
   log claiming
   claim_run || {
