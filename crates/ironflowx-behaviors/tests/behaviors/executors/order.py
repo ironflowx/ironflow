@@ -1,7 +1,7 @@
-"""The function of executors.feature, for examples/executor.py: steps "reserve", "pay" and
-"notify", each writing a line to $XTR_DIR/lines. XTR_PAY says what "pay" does besides: "wait"
-waits for $XTR_DIR/go after the line, "fail" fails, and "large" returns more than a step's output
-may hold."""
+"""The function of executors.feature, for examples/executor.py and release 0.5's, which knows no
+option of `step` but `once`: steps "reserve", "pay" and "notify", each writing a line to
+$XTR_DIR/lines. XTR_PAY says what "pay" does besides: "wait" waits for $XTR_DIR/go after the line,
+"fail" fails, and "large" returns more than a step's output may hold."""
 
 import os
 import time

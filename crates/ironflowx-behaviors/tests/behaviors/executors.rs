@@ -80,6 +80,10 @@ pub const EXECUTORS: [Executor; 4] = [
     Executor::PythonV05,
 ];
 
+fn tagged(scenario: &Scenario, tag: &str) -> bool {
+    scenario.tags.iter().any(|t| t == tag)
+}
+
 impl Executor {
     /// The executor and the function it performs.
     fn files(self) -> (PathBuf, PathBuf) {
@@ -104,14 +108,13 @@ impl Executor {
         ))
     }
 
-    /// Whether this executor performs `scenario`: a 0.5 one, those written for 0.4, as what a
-    /// later release adds is not its to know.
+    /// Whether this executor performs `scenario`: a 0.5 one, those of the releases it knew.
     pub fn performs(self, scenario: &Scenario) -> bool {
-        let tagged = |tag: &str| scenario.tags.iter().any(|t| t == tag);
         match self {
             Self::Bash | Self::Python => true,
             Self::BashV05 | Self::PythonV05 => {
-                tagged("release-0.4") && !self.left_out().is_some_and(|(id, _)| tagged(id))
+                (tagged(scenario, "release-0.4") || tagged(scenario, "release-0.5"))
+                    && !self.left_out().is_some_and(|(id, _)| tagged(scenario, id))
             }
         }
     }
@@ -665,9 +668,6 @@ fn holds(w: &mut Executors, text: String) {
 
 /// Runs `executors.feature` with one executor: whether a scenario failed, and how many passed.
 pub async fn run(parser: super::Unescaped, executor: Executor) -> (bool, usize) {
-    if let Some((scenario, why)) = executor.left_out() {
-        println!("executors.feature ({executor:?}) leaves out {scenario}: {why}");
-    }
     let watchdog = Watchdog::start(format!("executors.feature ({executor:?})"), FEATURE);
     let scenarios = watchdog.scenarios();
     let writer = Executors::cucumber::<&str>()
@@ -698,7 +698,12 @@ pub async fn run(parser: super::Unescaped, executor: Executor) -> (bool, usize) 
                 "/../../docs/behaviors/executors.feature"
             ),
             move |feature, _, scenario| {
-                executor.performs(scenario) && super::adapter::tagged(feature, scenario)
+                let taken = super::adapter::tagged(feature, scenario);
+                let left_out = executor.left_out();
+                if let Some((id, why)) = left_out.filter(|(id, _)| taken && tagged(scenario, id)) {
+                    println!("executors.feature ({executor:?}) leaves out {id}: {why}");
+                }
+                taken && executor.performs(scenario)
             },
         )
         .await;
