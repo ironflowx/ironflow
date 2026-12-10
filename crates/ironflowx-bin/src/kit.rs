@@ -275,5 +275,22 @@ mod tests {
             let ends = format!("| [`{rule}`]({PROTOCOL}{rule}) |");
             assert!(row.ends_with(&ends), "{row}");
         }
+        // Every other page of foundation's that the guide links is at that commit too.
+        let pages = "https://github.com/ironflowx/foundation/blob/";
+        assert_eq!(
+            docs.matches(&format!("{pages}{commit}/")).count(),
+            docs.matches(pages).count(),
+            "a page at another commit"
+        );
+    }
+
+    /// The guide's last word is the kit: a client is not done until every scenario passes.
+    #[test]
+    fn the_guide_ends_with_the_kit_instruction() {
+        let docs = include_str!("../../../docs/executors.md");
+        let (_, last) = docs.rsplit_once("\n## ").expect("a last section");
+        assert!(last.starts_with("Before you call it done\n"), "{last}");
+        assert!(last.contains("ironflowx kit -- <your executor>"), "{last}");
+        assert!(last.contains("until every scenario passes"), "{last}");
     }
 }
