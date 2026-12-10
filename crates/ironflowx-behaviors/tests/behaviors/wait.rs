@@ -39,6 +39,27 @@ pub async fn within<T: Send + 'static>(
     )
 }
 
+/// What `f` gives, how long it took, and the longest its task went without being run meanwhile. The
+/// scenarios share one thread, so one that holds it holds the calls of the others too, and an
+/// engine closes a connection that sends it nothing for long enough (#11, #89).
+pub async fn timed<T>(f: impl Future<Output = T>) -> (T, Duration, Duration) {
+    let mut f = std::pin::pin!(f);
+    let started = Instant::now();
+    let (mut ran, mut held) = (started, Duration::ZERO);
+    loop {
+        let value = tokio::select! {
+            biased;
+            value = &mut f => Some(value),
+            () = tokio::time::sleep(Duration::from_millis(50)) => None,
+        };
+        held = held.max(ran.elapsed());
+        ran = Instant::now();
+        if let Some(value) = value {
+            return (value, started.elapsed(), held);
+        }
+    }
+}
+
 /// Each wait on work made for it: some that ends, and some that would not.
 pub async fn fixtures() {
     let mut asked = 0;
@@ -55,4 +76,20 @@ pub async fn fixtures() {
     let stuck = within(Duration::from_millis(50), move || held.recv().is_ok());
     assert_eq!(stuck.await, None, "work that outlasts its bound");
     drop(release);
+
+    // A thread held for 300 ms during one wait, and one that runs through another.
+    let hold = async { std::thread::sleep(Duration::from_millis(300)) };
+    let (_, (seven, took, held)) = tokio::join!(biased; async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hold.await;
+    }, timed(async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        7
+    }));
+    assert_eq!(seven, 7);
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(
+        held >= Duration::from_millis(250) && held <= took,
+        "{held:?}"
+    );
 }
