@@ -132,7 +132,7 @@ Two reference executors implement the loop above and nothing more:
 | [`examples/executor.sh`](../examples/executor.sh) | The `ironflowx` CLI | bash, `ironflowx` on `PATH`, `jq`, `ps` |
 | [`examples/executor.py`](../examples/executor.py) | Connect JSON over HTTP | Python 3's standard library |
 
-Read `executor.py` first: `main()`, then `Turn`. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged, with the stop of [#80](https://github.com/ironflowx/ironflow/issues/80) in `executor.sh` (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses.
+Read `executor.py` first: `main()`, then `Turn`. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged, with the stop of [#80](https://github.com/ironflowx/ironflow/issues/80) and the `ps` checks of [#75](https://github.com/ironflowx/ironflow/issues/75) in `executor.sh` (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses.
 
 To run a function with one:
 

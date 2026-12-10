@@ -2,6 +2,7 @@
 //! protocol, against the same subject with `--broken`, which breaks one rule per scenario, and
 //! against each reference executor in `examples/`.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -95,18 +96,28 @@ fn text<'a>(line: &'a Value, field: &str) -> &'a str {
 }
 
 fn kit(options: &[&str], subject: &[&str]) -> Kit {
+    kit_with(None, options, subject)
+}
+
+/// The kit with the programs in `programs`, if any, in place of the system's.
+fn kit_with(programs: Option<&Path>, options: &[&str], subject: &[&str]) -> Kit {
     let mut arguments = vec!["kit"];
     arguments.extend(options);
     arguments.push("--");
     arguments.extend(subject);
-    ironflowx(&arguments)
+    ironflowx_with(programs, &arguments)
+}
+
+fn ironflowx(arguments: &[&str]) -> Kit {
+    ironflowx_with(None, arguments)
 }
 
 /// The binary's directory comes first on `PATH`, which a subject inherits: `executor.sh` calls
-/// the CLI by name.
-fn ironflowx(arguments: &[&str]) -> Kit {
+/// the CLI by name. `programs`, if any, comes next.
+fn ironflowx_with(programs: Option<&Path>, arguments: &[&str]) -> Kit {
     let binary = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
     let mut paths = vec![binary.parent().expect("a directory").to_owned()];
+    paths.extend(programs.map(Path::to_owned));
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
@@ -166,6 +177,30 @@ fn executor_py_passes_every_scenario() {
 #[test]
 fn executor_sh_passes_every_scenario() {
     a_reference_executor_passes_every_scenario("executor.sh");
+}
+
+/// A `ps` that fails says nothing of a process: `executor.sh` asks again, and does not take
+/// itself for gone (#75). This one fails the first time it is asked about each process.
+#[test]
+fn executor_sh_asks_again_when_ps_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = dir.path().join("asked");
+    std::fs::create_dir(&asked).unwrap();
+    let ps = format!(
+        "#!/bin/sh\n\
+         if [ \"$1 $2 $3\" = '-o stat= -p' ] && mkdir '{}'/\"$4\" 2>/dev/null; then exit 1; fi\n\
+         exec /bin/ps \"$@\"\n",
+        asked.display()
+    );
+    let path = dir.path().join("ps");
+    std::fs::write(&path, ps).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/executor.sh");
+    let kit = kit_with(Some(dir.path()), &["--protocol", "0.4"], &[executor]);
+    assert_eq!(kit.code, Some(0), "{}{}", kit.stdout, kit.stderr);
+    assert!(!kit.stderr.contains("the contract says"), "{}", kit.stderr);
+    let failed = std::fs::read_dir(&asked).unwrap().count();
+    assert!(failed > 0, "the ps that fails was never asked");
 }
 
 #[test]
