@@ -66,6 +66,7 @@ settings file.
 5. Serve `/health` and the door, the slot `Starting`.
 6. Create the data directory, and what is missing above it, asking for mode `0700`. Warn once about each leftover `admin.key.*.tmp` and keep it. Only a confirmed unmarked bootstrap with an occupied `admin.key` is stale (exit 2). For a seedless start, confirm the unmarked state after seeing the name is occupied, since another host can mark and publish concurrently. A seeded start leaves a bootstrap read error for the open. A seedless start on an unmarked or unreadable bootstrap checks the destination with `symlink_metadata`: an occupied name, including a dangling link, yields the stale refusal or the original read error, respectively. A lookup error other than not found is a refusal. When the destination is absent, probe before opening. If a healthy marked root has an occupied key path and the first read fails transiently, retry the start after the failure clears.
 7. Open with `Engine::open(data_dir, HostClock, seed.as_ref())`. Warn if it revoked an earlier minted key whose secret was lost, or if the supplied seed is revoked. Write a minted key to `admin.key` and log its path. On failure log the minted key ID and the instruction to run `ironflowx recover-key` and revoke that ID, close the engine and exit 1. Set the slot `Open` on success.
+8. Start the timer driver, foundation's `Engine::drive_timers`, on a task of its own beside the accept loop. It fires each step and run timeout as its deadline passes, with no request (TMR-7). Sleeps and retry delays need none: a claim checks their due times. The executor test kit's engine has no driver, since the kit fires what is due after each jump of its clock.
 
 **Pre-mint probe.** Write and sync dummy data in the data directory, hard-link it, then remove
 both probe-created names and sync the directory. Attempt cleanup of each created name even after
@@ -97,12 +98,14 @@ not check the ledger. SQLite can rebuild `control.db-shm` from a WAL left by a c
 
 **Stop.** SIGINT, SIGTERM or `Engine::faulted()` starts a drain (D63, D72).
 First, `Engine::begin_drain` ends claims: a waiting claim answers `Unavailable` at once rather
-than holding the drain up to its limit, and a new claim is refused. The slot then stops
+than holding the drain up to its limit, and a new claim is refused. It ends the timer driver too,
+so a deadline that passes from then on fires after the next start. The slot then stops
 admitting and the listener closes. Existing connections can still receive
 the stopping refusal while requests in flight drain. The host allows up to 10 seconds, including
 time to flush responses and close connections, then drops outstanding request futures, including
-HTTP/2 handlers. It marks the slot closed and awaits `Engine::close_with_state` before shutting
-down the runtime. Closing joins the ledger writer, which finishes queued submissions and the fold; event
+HTTP/2 handlers. It marks the slot closed, joins the timer driver, which holds the engine until it
+ends, and awaits `Engine::close_with_state` before shutting down the runtime. Closing joins the
+ledger writer, which finishes queued submissions and the fold; event
 acknowledgments already followed `fsync`. A dropped read can still hold `read.db` after engine
 close until its blocking query ends or the process exits. A detached control-plane write still
 uses a single SQLite transaction (D48, TEN-11).

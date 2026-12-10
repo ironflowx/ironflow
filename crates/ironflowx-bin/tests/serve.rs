@@ -7,16 +7,16 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ironflowx_cell::new_env_ref;
 use ironflowx_core::{ErrorKind, Scope, Secret};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, ClaimRunRequest, Client, CreateKeyRequest, EmitRequest, KeyStatus,
-    ListEnvironmentsRequest, ListKeysRequest, OpError, Operations as _, RevokeKeyRequest,
-    WhoamiRequest,
+    Call, ClaimRunRequest, Client, CreateKeyRequest, EmitRequest, GetRunRequest, KeyStatus,
+    ListEnvironmentsRequest, ListKeysRequest, OpError, Operations as _, PutFunctionRequest,
+    RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, ControlPlane};
 use leak::{files, leak, leak_in};
@@ -95,6 +95,17 @@ impl Served {
             std::thread::sleep(Duration::from_millis(10));
         }
         served
+    }
+
+    /// Its status once it has exited, which it must by `deadline`; `late` says what held it.
+    fn exits_by(&mut self, deadline: Instant, late: &str) -> ExitStatus {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{late}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Stops it; all it logged. It printed nothing to stdout.
@@ -469,19 +480,75 @@ async fn a_stop_ends_a_waiting_claim_at_once() {
 
     let refused = claim.await.unwrap().unwrap_err();
     assert_eq!(refused.kind, ErrorKind::Unavailable, "{refused:?}");
-    let status = loop {
-        if let Some(status) = served.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            stopped.elapsed() < Duration::from_secs(5),
-            "the claim held the stop"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    let status = served.exits_by(stopped + Duration::from_secs(5), "the claim held the stop");
+    assert_eq!(status.code(), Some(0));
+}
+
+/// Puts a function with a run timeout of `seconds` and starts a run of it: a client, its admin
+/// call and the read of that run.
+async fn timed_run(
+    served: &Served,
+    data_dir: &Path,
+    seconds: u32,
+) -> (Client, Call, GetRunRequest) {
+    let client = Client::new(&format!("http://{}", served.addr)).unwrap();
+    let admin = std::fs::read_to_string(data_dir.join("admin.key")).unwrap();
+    let admin = Call::with_key(Secret::new(admin.trim().to_owned()));
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        run_timeout_seconds: Some(seconds),
+        ..Default::default()
     };
+    client.put_function(&admin, put).await.unwrap();
+    let start = StartRunRequest {
+        function: "charge".into(),
+        ..Default::default()
+    };
+    let run_id = client.start_run(&admin, start).await.unwrap().run_id;
+    let get = GetRunRequest {
+        run_id: run_id.to_string(),
+        ..Default::default()
+    };
+    (client, admin, get)
+}
+
+/// TMR-7 against the binary: a run with a 1 s run timeout, then no call until well past its
+/// deadline. The one read finds it failed by the timer driver within a second of the deadline,
+/// never before it.
+#[tokio::test]
+async fn a_run_timeout_fires_with_no_call() {
+    let dir = private();
+    let served = Served::start(dir.path(), "127.0.0.1:0");
+    let (client, admin, get) = timed_run(&served, dir.path(), 1).await;
+    // Created before this, so its deadline is at most 1 s from here: the read is 2.5 s past it.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let run = client.get_run(&admin, get).await.unwrap();
+    let code = run.error.as_ref().and_then(|e| e.code.as_deref());
+    assert_eq!(
+        (run.status, code),
+        (RunStatus::Failed, Some("ironflowx.run_timed_out"))
+    );
+    let deadline = run.deadline.expect("a deadline").as_millis();
+    let late = run.ended_at.expect("ended").as_millis() - deadline;
     assert!(
-        stopped.elapsed() < Duration::from_secs(5),
-        "the claim held the stop"
+        (0..1_000).contains(&late),
+        "fired {late} ms after its deadline"
+    );
+}
+
+/// A stop ends the timer driver at once: with a deadline an hour away it would otherwise wake only
+/// every 5 s, and hold the stop until then.
+#[tokio::test]
+async fn a_stop_ends_the_timer_driver_at_once() {
+    let dir = private();
+    let mut served = Served::start(dir.path(), "127.0.0.1:0");
+    let _ = timed_run(&served, dir.path(), 3_600).await;
+    let stopped = Instant::now();
+    kill_process(Pid::from_child(&served.child), Signal::TERM).unwrap();
+    let status = served.exits_by(
+        stopped + Duration::from_secs(3),
+        "the timer driver held the stop",
     );
     assert_eq!(status.code(), Some(0));
 }

@@ -59,8 +59,6 @@ pub const SERVED: usize = BINARIES;
 /// text of one of its example's steps. At the pin, through foundation's door opened on the
 /// machine's clock instead, each of these but XPL-017 failed and every other case passed. TMR-006's
 /// row and XPL-025 both passed against the binary in a review's run, as the comments on them say.
-/// TMR-038 is here too, for another reason: it waits real seconds for a served engine's timer
-/// driver to fire, and the binary runs none yet (#52).
 pub const CLOCK: &[(&str, &str)] = &[
     ("FUN-014", ""),
     ("EXE-002", ""),
@@ -149,9 +147,6 @@ pub const CLOCK: &[(&str, &str)] = &[
     // (foundation#362).
     ("TMR-024", ""),
     ("TMR-025", ""),
-    // A run timeout fired by a served engine's timer driver, which the binary does not run yet
-    // (foundation#363, #52).
-    ("TMR-038", ""),
 ];
 
 /// Whether a case of foundation's run files can run on the binary: not `@local`, and not in
@@ -244,8 +239,8 @@ impl Adapter {
     }
 
     /// As [`Self::served`]: foundation's "the engine is served with a host clock" serves its engine
-    /// with `ironflowx-host`, so its timer driver fires; the binary runs no driver yet (#52), so
-    /// TMR-038, the one case that calls this, is in `CLOCK` and does not run against it.
+    /// with `ironflowx-host`, for its timer driver and the machine's clock. The binary has both.
+    /// TMR-038 is the one case that calls this.
     pub async fn hosted(data_dir: &Path) -> (Self, String) {
         Self::served(data_dir).await
     }

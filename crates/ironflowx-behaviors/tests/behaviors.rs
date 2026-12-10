@@ -1019,8 +1019,7 @@ type Counts = (usize, usize);
 
 /// Foundation's run files: foundation's count of the cases that pass through its door, an outline
 /// once per example, and of the `@pending` ones, which must not pass, and how many of the first
-/// `adapter::CLOCK` leaves out, so do not run here: those that need the scenario's clock, and
-/// TMR-038, which needs a timer driver the binary does not run yet.
+/// `adapter::CLOCK` leaves out, so do not run here: those that need the scenario's clock.
 const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
     (
         "functions.feature",
@@ -1059,7 +1058,7 @@ const RUN_FILES: &[(&str, Counts, Counts, usize)] = &[
         "timeouts.feature",
         runs::TIMEOUT_RUNS,
         runs::TIMEOUT_PENDING,
-        21,
+        20,
     ),
 ];
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/behaviors");

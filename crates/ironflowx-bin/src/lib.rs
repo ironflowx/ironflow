@@ -257,11 +257,17 @@ async fn run_with_seed(
         opened = &mut opening => Some(Arc::new(opened?)),
         never = connections.accept(&listener, &door) => match never {},
     };
+    let mut driver = None;
     if let Some(engine) = &opened {
         slot.open(
             Arc::new(logging::Logged(engine.clone())),
             EngineReadiness(engine.clone()),
         );
+        // Fires each timeout as its deadline passes, with no request (TMR-7).
+        driver = Some(tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.drive_timers().await }
+        }));
         tokio::select! {
             biased;
             _ = engine.faulted() => {}
@@ -271,7 +277,7 @@ async fn run_with_seed(
     }
 
     let deadline = drain_deadline(Instant::now());
-    // Stop, step 1: so that no claim's 20 s wait holds the drain up.
+    // Stop, step 1: so that no claim's 20 s wait holds the drain up. It ends the timer driver too.
     if let Some(engine) = &opened {
         engine.begin_drain();
     }
@@ -300,6 +306,11 @@ async fn run_with_seed(
         }
     };
     slot.close();
+    // It holds the engine until it ends. A fault it ended with has failed the ledger, whose state
+    // the close reads.
+    if let Some(driver) = driver {
+        let _ = driver.await;
+    }
     let engine = Arc::into_inner(engine).expect("drain dropped every engine reference");
     if engine.close_with_state().await == LedgerState::Unavailable {
         Err(ServeError::LedgerFault)
@@ -532,6 +543,43 @@ mod tests {
             assert_eq!(opened.lost_secret, finishing);
             opened.engine.close().await;
         }
+    }
+
+    /// On one thread and with no connection open, the host runs on from the drain to the engine's
+    /// close without yielding, so the timer driver still holds the engine there unless the host
+    /// joins it first: taking the engine back would panic, and abort the process.
+    #[tokio::test]
+    async fn a_stop_joins_the_timer_driver_before_the_engine_closes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let host = tokio::spawn({
+            let (data_dir, stop) = (dir.path().to_owned(), stop.clone());
+            async move { run_with_seed(listener, &data_dir, None, &stop).await }
+        });
+        let opening = Instant::now();
+        loop {
+            let mut probe = tokio::net::TcpStream::connect(address).await.unwrap();
+            probe
+                .write_all(b"GET /ready HTTP/1.0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            probe.read_to_string(&mut answer).await.unwrap();
+            if answer.starts_with("HTTP/1.0 200 ") {
+                break;
+            }
+            assert!(opening.elapsed() < Duration::from_secs(30), "{answer}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // For the host to see the probe's connection end.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(3), host).await;
+        ended.expect("the host ended").unwrap().unwrap();
     }
 
     /// SRV-9: each part of the engine's health that keeps `/ready` from 200.
