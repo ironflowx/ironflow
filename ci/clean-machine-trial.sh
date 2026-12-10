@@ -16,7 +16,7 @@ bin=$(command -v "${1:?usage: ci/clean-machine-trial.sh <ironflowx> [<functions-
 bin_dir=$(cd "$(dirname "$bin")" && pwd)
 bin=$bin_dir/$(basename "$bin")
 functions=$(cd "${2:-$repo/crates/ironflowx-behaviors/tests/behaviors/executors}" && pwd)
-for tool in bash jq python3 ps pgrep; do
+for tool in bash jq python3 ps; do
   command -v "$tool" >/dev/null || {
     echo "trial: needs $tool"
     exit 2
