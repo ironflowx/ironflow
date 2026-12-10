@@ -28,7 +28,7 @@ use world::{Halt, World};
 /// The rules a failure's anchor is in: foundation's `docs/protocol.md`, at the commit the root
 /// `Cargo.toml` pins until a foundation tag includes the page. A test holds the three together:
 /// this, the pin, and the links in `docs/executors.md`.
-const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md";
+const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/57fedd67b4ec0b3d5fef7729c72c8165d4a73e63/docs/protocol.md";
 
 /// A foundation release, whose protocol a subject targets: `0.4`, the first with the step
 /// protocol, or a later one.
