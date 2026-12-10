@@ -2,6 +2,11 @@
 //! protocol, against the same subject with `--broken`, which breaks one rule per scenario, and
 //! against each reference executor in `examples/`.
 
+#[allow(dead_code)]
+mod children;
+
+use std::io::Read as _;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -110,12 +115,11 @@ fn ironflowx(arguments: &[&str]) -> Kit {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let output = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .env("PATH", std::env::join_paths(paths).unwrap())
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .args(arguments);
+    let output = children::output(command).unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     Kit {
         code: output.status.code(),
@@ -227,6 +231,54 @@ fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
     );
 }
 
+/// SIGTERM can land just before the claim's wait begins, and interrupt nothing. A Python executor
+/// that only raises from its handler then exits when the claim is answered, up to 20 seconds late.
+/// `lost_wake.py` makes that certain, and the engine here never answers.
+fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
+    let lost_wake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/lost_wake.py");
+    let engine = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = Command::new("python3");
+    command
+        .args([lost_wake, executor])
+        .env(
+            "IRONFLOWX_URL",
+            format!("http://{}", engine.local_addr().unwrap()),
+        )
+        .env("IRONFLOWX_KEY", "key")
+        .env("IRONFLOWX_FUNCTIONS", "kit@v1")
+        .stdin(Stdio::null());
+    let mut child = children::spawn(command).unwrap();
+    let (mut claim, _) = engine.accept().unwrap();
+    assert_ne!(claim.read(&mut [0; 1024]).unwrap(), 0);
+    // It has sent its claim: by now it waits for the answer.
+    std::thread::sleep(Duration::from_millis(300));
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let late = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > late {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{executor} did not exit within 5 s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0), "{executor}");
+}
+
+#[test]
+fn a_sigterm_that_interrupts_nothing_still_ends_the_subjects_claim() {
+    a_sigterm_that_interrupts_nothing_still_ends_the_claim(SUBJECT);
+}
+
+#[test]
+fn a_sigterm_that_interrupts_nothing_still_ends_executor_pys_claim() {
+    let executor = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/executor.py");
+    a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor);
+}
+
 /// TEN-3: the key a subject is given is delivered in its `IRONFLOWX_KEY` alone. The subject here
 /// writes its key to a file and exits, so each scenario starts one and fails as soon as it looks.
 #[test]
@@ -326,14 +378,14 @@ fn a_signal_to_the_kit_ends_its_subject_too() {
     let subject = r#"echo $$ >"$0.tmp" && mv "$0.tmp" "$0" && exec sleep 600"#;
     // Its output goes to files: a subject that outlived the kit would hold a pipe open.
     let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-    let mut kit = Command::new(env!("CARGO_BIN_EXE_ironflowx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    command
         .args(["kit", "--", "sh", "-c", subject])
         .arg(&pid_file)
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&out).unwrap())
-        .stderr(std::fs::File::create(&err).unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(std::fs::File::create(&err).unwrap());
+    let mut kit = children::spawn(command).unwrap();
     let late = Instant::now() + Duration::from_secs(10);
     let subject = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_file) {

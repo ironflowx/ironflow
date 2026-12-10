@@ -18,7 +18,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::leak;
+use crate::{children, leak};
 
 const WAIT: Duration = Duration::from_secs(15);
 const LOST_SECRET: &str = "an earlier start minted a key nobody received; this open revoked it";
@@ -155,17 +155,16 @@ impl Process {
     }
 
     pub fn start(mut command: Command, point: Option<(FaultPoint, u64)>) -> Self {
-        let (socket, theirs) = UnixStream::pair().unwrap();
+        let (socket, theirs) = children::pair().unwrap();
         socket.set_read_timeout(Some(WAIT)).unwrap();
         socket.set_write_timeout(Some(WAIT)).unwrap();
         let config = point.map_or_else(|| "- 1".to_owned(), |(p, n)| format!("{} {n}", p.name()));
-        let mut child = command
+        command
             .env("IFX_SERVER_CRASH", config)
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the real ironflowx");
+            .stderr(Stdio::piped());
+        let mut child = children::spawn(command).expect("spawn the real ironflowx");
         let stdout = Capture::new(child.stdout.take().unwrap());
         let stderr = Capture::new(child.stderr.take().unwrap());
         Self {
