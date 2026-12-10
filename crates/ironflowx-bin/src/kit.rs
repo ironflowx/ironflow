@@ -25,10 +25,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use scenarios::Scenario;
 use world::{Halt, World};
 
-/// The rules a failure's anchor is in: foundation's `docs/protocol.md`, at the commit the root
-/// `Cargo.toml` pins until a foundation tag includes the page. A test holds the three together:
-/// this, the pin, and the links in `docs/executors.md`.
-const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/535161b47b0f0e47e49fd05421eafb919cb9f7c8/docs/protocol.md";
+/// The rules a failure's anchor is in: foundation's `docs/protocol.md`, at the tag of the
+/// foundation release `Cargo.lock` holds. A test holds the three together: this, the lock, and
+/// the links in `docs/executors.md`.
+const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/v0.7.0/docs/protocol.md";
 
 /// A foundation release, whose protocol a subject targets: `0.4`, the first with the step
 /// protocol, or a later one.
@@ -243,18 +243,19 @@ mod tests {
         assert_eq!(early, "the step protocol began in release 0.4");
     }
 
-    /// A pin bump, or a scenario that changes, fails here until the page and the links follow.
+    /// A new foundation release, or a scenario that changes, fails here until the page and the
+    /// links follow. The links name a release's tag, never a commit: an app pair pins a commit
+    /// whose crates still carry the last release's version, so the links stay at that tag.
     #[test]
-    fn the_docs_link_each_scenarios_rule_at_the_foundation_commit_the_workspace_pins() {
-        let commit = PROTOCOL
+    fn the_docs_link_each_scenarios_rule_at_the_tag_of_the_foundation_the_workspace_pins() {
+        let tag = PROTOCOL
             .strip_prefix("https://github.com/ironflowx/foundation/blob/")
             .and_then(|rest| rest.strip_suffix("/docs/protocol.md"))
-            .expect("the page at a commit");
-        let manifest = include_str!("../../../Cargo.toml");
-        assert!(
-            manifest.contains(&format!("rev = \"{commit}\"")),
-            "{commit}"
-        );
+            .expect("the page at a tag");
+        let version = tag.strip_prefix('v').expect("a release's tag");
+        let lock = include_str!("../../../Cargo.lock");
+        let package = format!("name = \"ironflowx-proto\"\nversion = \"{version}\"\n");
+        assert!(lock.contains(&package), "{tag}");
         let docs = include_str!("../../../docs/executors.md");
         let links = docs.matches("/docs/protocol.md").count();
         assert_eq!(
@@ -275,5 +276,22 @@ mod tests {
             let ends = format!("| [`{rule}`]({PROTOCOL}{rule}) |");
             assert!(row.ends_with(&ends), "{row}");
         }
+        // Every other page of foundation's that the guide links is at that tag too.
+        let pages = "https://github.com/ironflowx/foundation/blob/";
+        assert_eq!(
+            docs.matches(&format!("{pages}{tag}/")).count(),
+            docs.matches(pages).count(),
+            "a page at another tag, or at a commit"
+        );
+    }
+
+    /// The guide's last word is the kit: a client is not done until every scenario passes.
+    #[test]
+    fn the_guide_ends_with_the_kit_instruction() {
+        let docs = include_str!("../../../docs/executors.md");
+        let (_, last) = docs.rsplit_once("\n## ").expect("a last section");
+        assert!(last.starts_with("Before you call it done\n"), "{last}");
+        assert!(last.contains("ironflowx kit -- <your executor>"), "{last}");
+        assert!(last.contains("until every scenario passes"), "{last}");
     }
 }
