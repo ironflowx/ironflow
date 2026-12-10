@@ -2,6 +2,9 @@
 //! protocol, against the same subject with `--broken`, which breaks one rule per scenario, and
 //! against each reference executor in `examples/`.
 
+#[allow(dead_code)]
+mod children;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -110,12 +113,11 @@ fn ironflowx(arguments: &[&str]) -> Kit {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let output = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .env("PATH", std::env::join_paths(paths).unwrap())
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .args(arguments);
+    let output = children::output(command).unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     Kit {
         code: output.status.code(),
@@ -326,14 +328,14 @@ fn a_signal_to_the_kit_ends_its_subject_too() {
     let subject = r#"echo $$ >"$0.tmp" && mv "$0.tmp" "$0" && exec sleep 600"#;
     // Its output goes to files: a subject that outlived the kit would hold a pipe open.
     let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-    let mut kit = Command::new(env!("CARGO_BIN_EXE_ironflowx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    command
         .args(["kit", "--", "sh", "-c", subject])
         .arg(&pid_file)
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&out).unwrap())
-        .stderr(std::fs::File::create(&err).unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(std::fs::File::create(&err).unwrap());
+    let mut kit = children::spawn(command).unwrap();
     let late = Instant::now() + Duration::from_secs(10);
     let subject = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_file) {

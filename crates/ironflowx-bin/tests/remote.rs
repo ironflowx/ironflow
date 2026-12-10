@@ -1,6 +1,8 @@
 //! An engine behind the HTTP door, called over the network.
 
 #[allow(dead_code)]
+mod children;
+#[allow(dead_code)]
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/refusals/mod.rs"]
 mod refusals;
 
@@ -343,7 +345,7 @@ async fn the_cli_prints_event_data_as_it_was_sent() {
             .current_dir(files.path())
             .env("IRONFLOWX_URL", format!("http://{addr}"))
             .env("IRONFLOWX_KEY", admin.expose());
-        let out = tokio::task::block_in_place(|| command.output()).unwrap();
+        let out = tokio::task::block_in_place(|| children::output(&mut command)).unwrap();
         assert_eq!(
             (out.status.code(), &*out.stderr),
             (Some(0), &b""[..]),
@@ -508,7 +510,7 @@ async fn a_key_made_with_execute_holds_it_alone() {
             .args(args)
             .env("IRONFLOWX_URL", format!("http://{addr}"))
             .env("IRONFLOWX_KEY", key);
-        tokio::task::block_in_place(|| command.output()).unwrap()
+        tokio::task::block_in_place(|| children::output(&mut command)).unwrap()
     };
     let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
     let out = run(&admin, &["keys", "create", "--scopes", "execute"]);
