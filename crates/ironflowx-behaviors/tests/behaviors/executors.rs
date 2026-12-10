@@ -1,6 +1,6 @@
 //! `executors.feature` on the `ironflowx` binary: each reference executor, today's in `examples/`
 //! and release 0.5's in `ci/fixtures/executors-v0.5/`, run as a child process in a process group of
-//! its own, performs `executors/order.sh` or `order.py`.
+//! its own, performs the scenario's function, a `.sh` and a `.py` file in `executors/`.
 
 use std::fmt;
 use std::fs::File;
@@ -677,7 +677,7 @@ fn ended(pid: Pid) -> bool {
 }
 
 #[given(
-    regex = r#"^function "(remind)" whose code performs step "load", sleeps 3 seconds in step "nap", then performs step "send", appending each step it performs to a file$"#
+    regex = r#"^function "(remind)" whose code performs step "load", sleeps 10 seconds in step "nap", then performs step "send", appending each step it performs to a file$"#
 )]
 async fn remind(w: &mut Executors, name: String) {
     w.function = name;

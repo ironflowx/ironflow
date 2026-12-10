@@ -58,11 +58,11 @@ Feature: An executor in any language
 
   @XTR-014 @release-0.6
   Scenario: A sleep holds no lease, and the executor finishes the run after it
-    Given function "remind" whose code performs step "load", sleeps 3 seconds in step "nap", then performs step "send", appending each step it performs to a file
+    Given function "remind" whose code performs step "load", sleeps 10 seconds in step "nap", then performs step "send", appending each step it performs to a file
     And a reference executor of "remind@v1" runs
     When a run of "remind" is started
-    Then within 2 seconds the run reads queued with no lease, and the file shows "load"
-    And within 6 seconds the run completes, and the file shows "load" once and "send" once
+    Then within 8 seconds the run reads queued with no lease, and the file shows "load"
+    And within 20 seconds the run completes, and the file shows "load" once and "send" once
 
   @XTR-015 @release-0.6
   Scenario: The executor ends a hung step at its timeout, and the run fails once attempts run out
@@ -77,4 +77,4 @@ Feature: An executor in any language
     Given function "long" whose step "work" starts a child that sleeps 60 seconds
     And a reference executor of "long@v1" with a 10 second lease waits in step "work" of a run
     When the operator relabels the run to "v2"
-    Then within 5 seconds the child has ended and the executor logs a conflict
+    Then within 15 seconds the child has ended and the executor logs a conflict

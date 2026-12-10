@@ -7,17 +7,18 @@
 #
 # FILE is bash that defines `main`, the function's code. `main` gets the run's input as JSON in $1,
 # an event's data or a started run's input, and prints the run's output as JSON. In it,
-# `step [--once] [--final] [--retry-after SECONDS] [--timeout SECONDS] NAME COMMAND...` performs
-# one step: COMMAND prints the step's output as JSON and exits 0, or exits nonzero with the
-# failure's message as its last line of stderr. With --final a failure of COMMAND is the step's
-# last, and with --retry-after the engine waits that long before the retry. At the step's timeout,
-# --timeout or the function's, COMMAND and every process under it are sent SIGTERM, and the engine
-# fails the attempt. `step --sleep SECONDS NAME` is a sleep: the run waits in the engine, and the
-# code goes on in a later turn. `step` sets REPLY to the step's output, or to its error and returns
-# 75. When `main` returns 75, as `step ... || return` does, the run fails with the last failed
-# step's error; another nonzero status is a failure of the body. A step that starts processes
-# should end them on SIGTERM. FILE shares this script's names: a function it defines under one of
-# them, as `step`, `call` or `log`, is replaced.
+# `step [--once] [--final] [--retry-after SECONDS] [--timeout SECONDS] NAME COMMAND...` performs one
+# step: COMMAND prints the step's output as JSON and exits 0, or exits nonzero with the failure's
+# message as its last line of stderr. With --final a failure of COMMAND is the step's last, and with
+# --retry-after the engine waits that long before the retry. At the step's timeout, --timeout or the
+# function's, COMMAND and every process under it are sent SIGTERM, and the engine fails the attempt;
+# one that has not ended 10 seconds after a SIGTERM, then or when the executor stops, is sent
+# SIGKILL. `step --sleep SECONDS NAME` is a sleep: the run waits in the engine, and the code goes on
+# in a later turn. `step` sets REPLY to the step's output, or to its error and returns 75. When
+# `main` returns 75, as `step ... || return` does, the run fails with the last failed step's error;
+# another nonzero status is a failure of the body. A step that starts processes should end them on
+# SIGTERM. FILE shares this script's names: a function it defines under one of them, as `step`,
+# `call` or `log`, is replaced.
 # IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
 # for the CLI. Besides bash and jq it needs ps.
 #
@@ -220,7 +221,8 @@ freeze() {
 # outlives its parent: in launchd's session, where launchd's jobs run, macOS counts a process
 # that ends after its parent as one leaving the group, and with a process of the group frozen it
 # then sends the whole group, this executor too, SIGHUP (ironflow#69). The processes under it are
-# listed again until none is left. Returns once all but $1 have ended.
+# listed again until none is left. With $2, KILL, each is sent that instead. Returns once all but
+# $1 have ended.
 stop_tree() {
   local child children
   freeze "$1" || return 0
@@ -229,14 +231,25 @@ stop_tree() {
     [ -n "$children" ]
   do
     for child in $children; do
-      stop_tree "$child"
+      stop_tree "$child" "${2-}"
     done
     for child in $children; do
-      until gone "$child"; do sleep 0.1; done
+      wait_gone "$child"
     done
   done
-  kill -TERM "$1" 2>/dev/null
+  kill -"${2:-TERM}" "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null
+}
+
+# Waits until process $1, stopped by `stop_tree`, has ended. One that ignores SIGTERM, or is not
+# done with it after 10 seconds, is killed with every process under it, so that no step holds the
+# executor for good.
+wait_gone() {
+  local end=$((SECONDS + 10))
+  until gone "$1"; do
+    [ "$SECONDS" -le "$end" ] || stop_tree "$1" KILL
+    sleep 0.1
+  done
 }
 
 # Stops the turn, then waits until none of its processes is left, a step's shutdown handler
@@ -249,39 +262,42 @@ stop_turn() {
 
 # Performs a step's work, "$@": its output in `$tmp/step`, its stderr in `$tmp/stderr`, its exit
 # status returned. At the step's deadline, if the answer to its begin names one, the work is ended,
-# with every process under it, and `step_overdue` ends the turn.
+# with every process under it, and `step_overdue` ends the turn. A variable that is local here or in
+# `step` hides FILE's own of that name from the work, hence the prefixes.
 step_work() {
-  local left work timer code
+  local step_left step_pid step_timer step_code
   # Seconds to the deadline, by this machine's clock: the engine decides when the step has timed
   # out, so a fast clock only ends the work early.
-  left=$(jq -r '.run.timeout_at // empty | capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$")
+  step_left=$(jq -r '.run.timeout_at // empty | capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$")
     | (.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber) - now
     | if . < 0 then 0 else . end' <<<"$answer")
   rm -f "$tmp/overdue"
   # A subshell, so that a step that calls `exit` still has its outcome recorded.
-  ("$@") >"$tmp/step" 2>"$tmp/stderr" &
-  work=$!
-  if [ -n "$left" ]; then
+  # `<&0` is the step's own stdin: bash gives a command in the background an empty one otherwise.
+  ("$@") <&0 >"$tmp/step" 2>"$tmp/stderr" &
+  step_pid=$!
+  if [ -n "$step_left" ]; then
     (
-      sleep "$left"
+      sleep "$step_left"
       : >"$tmp/overdue"
-      stop_tree "$work"
+      stop_tree "$step_pid"
+      wait_gone "$step_pid"
     ) &
-    timer=$!
+    step_timer=$!
   fi
   # Without bash's own line on stderr for a job that a signal ended.
-  wait "$work" 2>/dev/null
-  code=$?
-  if [ -n "$left" ]; then
+  wait "$step_pid" 2>/dev/null
+  step_code=$?
+  if [ -n "$step_left" ]; then
     if [ -e "$tmp/overdue" ]; then
       # Until every process under the work has ended.
-      wait "$timer"
+      wait "$step_timer"
       step_overdue
     fi
-    stop_tree "$timer"
-    wait "$timer" 2>/dev/null
+    stop_tree "$step_timer"
+    wait "$step_timer" 2>/dev/null
   fi
-  return "$code"
+  return "$step_code"
 }
 
 # The step's work was ended at its deadline. The engine fails the attempt, with
@@ -301,7 +317,7 @@ step_overdue() {
 }
 
 step() {
-  local once='' final='' retry_after='' timeout='' nap='' name code
+  local once='' final='' retry_after='' step_timeout='' nap='' name code
   while :; do
     case $1 in
       --once) once=1 ;;
@@ -311,7 +327,7 @@ step() {
         shift
         ;;
       --timeout)
-        timeout=$2
+        step_timeout=$2
         shift
         ;;
       --sleep)
@@ -326,7 +342,8 @@ step() {
   shift
   position=$((position + 1))
   must executions begin-step --lease "$lease" --position "$position" --name="$name" \
-    ${once:+--once} ${nap:+--sleep-seconds "$nap"} ${timeout:+--timeout-seconds "$timeout"}
+    ${once:+--once} ${nap:+--sleep-seconds "$nap"} \
+    ${step_timeout:+--timeout-seconds "$step_timeout"}
   if [ -n "$nap" ] && jq -e .run >/dev/null <<<"$answer"; then
     # An engine before 0.6 ignored the sleep. The wait is not done, so the step fails for good,
     # where it can be seen.
