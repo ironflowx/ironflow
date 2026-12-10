@@ -55,3 +55,26 @@ Feature: An executor in any language
     When the function is started
     Then the run fails with an error that names the limit
     And the file holds "reserve" once and "pay" once
+
+  @XTR-014 @release-0.6
+  Scenario: A sleep holds no lease, and the executor finishes the run after it
+    Given function "remind" whose code performs step "load", sleeps 3 seconds in step "nap", then performs step "send", appending each step it performs to a file
+    And a reference executor of "remind@v1" runs
+    When a run of "remind" is started
+    Then within 2 seconds the run reads queued with no lease, and the file shows "load"
+    And within 6 seconds the run completes, and the file shows "load" once and "send" once
+
+  @XTR-015 @release-0.6
+  Scenario: The executor ends a hung step at its timeout, and the run fails once attempts run out
+    Given function "hang" with step_timeout_seconds 2 and max_attempts 2, whose step "work" starts a child that sleeps 60 seconds
+    And a reference executor of "hang@v1" with a 10 second lease runs
+    When a run of "hang" is started
+    Then within 20 seconds the run reads failed with "ironflowx.step_timed_out" after 2 attempts
+    And no child of the executor is left
+
+  @XTR-016 @release-0.6
+  Scenario: The executor stops at once when a heartbeat says its execution is over
+    Given function "long" whose step "work" starts a child that sleeps 60 seconds
+    And a reference executor of "long@v1" with a 10 second lease waits in step "work" of a run
+    When the operator relabels the run to "v2"
+    Then within 5 seconds the child has ended and the executor logs a conflict
