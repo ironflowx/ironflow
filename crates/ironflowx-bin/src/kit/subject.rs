@@ -159,6 +159,51 @@ mod tests {
 
     use super::*;
 
+    /// A subject that holds a process of its own frozen, as `examples/executor.sh` holds the ones
+    /// it is ending. On SIGTERM it waits for a SIGCONT that came with the signal to land, and
+    /// exits 0 only if that process is frozen still: 7 if it runs, 8 if `ps` shows none. When the
+    /// file `again` appears it freezes the process again, and writes `held`.
+    const HOLDS_A_PROCESS: &str = r#"
+        sleep 30 &
+        child=$!
+        state() { ps -o stat= -p "$child"; }
+        # On macOS a stop that lands while the process is still becoming `sleep` is lost, so it
+        # is sent until it holds.
+        hold() {
+            until case $(state) in T*) true ;; *) false ;; esac; do
+                kill -STOP "$child"
+                sleep 0.05
+            done
+        }
+        hold
+        trap 'sleep 0.3
+            case $(state) in
+                T*) kill -KILL "$child"; exit 0 ;;
+                "") exit 8 ;;
+            esac
+            exit 7' TERM
+        : >"$1/ready"
+        while :; do
+            if [ -e "$1/again" ] && [ ! -e "$1/held" ]; then
+                hold
+                : >"$1/held"
+            fi
+            sleep 0.05
+        done
+    "#;
+
+    /// What a status other than exit 0 of [`HOLDS_A_PROCESS`] says.
+    const NOT_HELD: &str = "exit 7: a SIGCONT woke the subject's process; 8: ps showed none";
+
+    /// Returns once `file` is in `dir`.
+    async fn written(dir: &Path, file: &str) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !dir.join(file).exists() {
+            assert!(Instant::now() < limit, "the subject did not write {file}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Starts `script` under `sh`, with `dir` as its `$1`, and returns once it has written
     /// `ready` there: its trap is then set.
     async fn started(script: &str, dir: &Path) -> Subject {
@@ -166,37 +211,31 @@ mod tests {
         let command = [&command[..], &[dir.as_os_str().to_owned()]].concat();
         let (_, key) = generate_seed();
         let subject = Subject::start(&command, "http://127.0.0.1:1", &key, "kit@v1").unwrap();
-        let limit = Instant::now() + Duration::from_secs(10);
-        while !dir.join("ready").exists() {
-            assert!(Instant::now() < limit, "the subject did not start");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        written(dir, "ready").await;
         subject
     }
 
-    /// The subject here holds a process of its own frozen, as `examples/executor.sh` holds the
-    /// ones it is ending. On SIGTERM it waits for a SIGCONT that came with the signal to land,
-    /// and exits 0 only if that process is frozen still.
     #[tokio::test]
     async fn stop_sends_a_subject_the_kit_did_not_freeze_sigterm_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let script = r#"
-            sleep 30 &
-            child=$!
-            kill -STOP "$child"
-            trap 'sleep 0.3
-                case $(ps -o stat= -p "$child") in T*) kill -KILL "$child"; exit 0 ;; esac
-                exit 7' TERM
-            : >"$1/ready"
-            while :; do sleep 0.05; done
-        "#;
-        let mut subject = started(script, dir.path()).await;
+        let mut subject = started(HOLDS_A_PROCESS, dir.path()).await;
         let status = subject.stop().await.expect("it exits within the limit");
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "a SIGCONT woke the subject's process"
-        );
+        assert_eq!(status.code(), Some(0), "{status}; {NOT_HELD}");
+    }
+
+    /// A subject the kit froze and woke is one it did not freeze: `lost-lease` and `step-timeout`
+    /// stop theirs so.
+    #[tokio::test]
+    async fn stop_sends_a_subject_the_kit_has_woken_sigterm_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut subject = started(HOLDS_A_PROCESS, dir.path()).await;
+        subject.freeze();
+        // This wakes the subject's process too, as it wakes the whole group.
+        subject.thaw();
+        std::fs::write(dir.path().join("again"), "").unwrap();
+        written(dir.path(), "held").await;
+        let status = subject.stop().await.expect("it exits within the limit");
+        assert_eq!(status.code(), Some(0), "{status}; {NOT_HELD}");
     }
 
     /// A scenario that fails between its freeze and its thaw leaves the subject frozen: the stop
@@ -212,6 +251,6 @@ mod tests {
         let mut subject = started(script, dir.path()).await;
         subject.freeze();
         let status = subject.stop().await.expect("it exits within the limit");
-        assert_eq!(status.code(), Some(0));
+        assert_eq!(status.code(), Some(0), "{status}");
     }
 }
