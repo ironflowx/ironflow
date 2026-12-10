@@ -136,6 +136,16 @@ ended() {
   [ "$status" = completed ] || [ "$status" = failed ]
 }
 
+gone() { ! kill -0 -- "-$1" 2>/dev/null; }
+
+# Kills the group $1 with SIGKILL, and waits for all of it, not its leader alone: an engine still
+# dying holds its address.
+crash() {
+  kill -KILL -- "-$1"
+  wait "$1" 2>/dev/null || true
+  until_ok "end of the killed processes" 20 gone "$1"
+}
+
 # One trial: executor $1 (sh or py), and SIGKILL to $2 (nothing, executor or engine) in step 2.
 trial() {
   lang=$1
@@ -152,16 +162,14 @@ trial() {
     until_ok "step 2" 30 written
     # The executor's whole group, the step it was running too, as a crash of its machine would;
     # once reaped, the group is out of `groups`, whose IDs cleanup kills.
-    kill -KILL -- "-$executor_pid"
-    wait "$executor_pid" 2>/dev/null || true
+    crash "$executor_pid"
     groups=("$serve_pid")
     touch "$dir/go"
     executor order "$functions/order"
     ;;
   engine)
     until_ok "step 2" 30 written
-    kill -KILL -- "-$serve_pid"
-    wait "$serve_pid" 2>/dev/null || true
+    crash "$serve_pid"
     groups=("$executor_pid")
     serve "${url#http://}"
     until_ok "ready engine after the kill" 20 ready
@@ -220,8 +228,14 @@ E
     echo "trial: $label: run $run did not complete with \"awake\": $answer"
     return 1
   fi
+  # In whole seconds: the sleep began after the run was made.
+  if ! jq -e 'def s: .[0:19] + "Z" | fromdateiso8601; (.ended_at | s) - (.created_at | s) >= 5' \
+    <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run woke before its 5 seconds were up: $answer"
+    return 1
+  fi
   stop_all
-  echo "trial: $label: run $run slept with no lease and completed"
+  echo "trial: $label: run $run slept 5 seconds with no lease and completed"
 }
 
 # Whether every child process that a step of `child` started has ended.
@@ -240,13 +254,14 @@ step_timeout_trial() {
   label="$1, a step timeout"
   pay=
   engine "$1-step-timeout"
+  : >"$dir/children"
   "$bin" functions put "${admin[@]}" --name child --code v1 --step-timeout-seconds 2 \
     --max-attempts 2 >/dev/null
   run=$("$bin" runs start "${admin[@]}" --function child | jq -r .run_id)
   executor child "$functions/child"
   until_ok "end of run $run" 20 ended
   local attempts
-  attempts=$(grep -c . "$dir/children")
+  attempts=$(grep -c . "$dir/children") || true
   if [ "$attempts" -ne 2 ] ||
     ! jq -e '.error.code == "ironflowx.step_timed_out"' <<<"$answer" >/dev/null; then
     echo "trial: $label: run $run, after $attempts attempts, did not time out on its second: $answer"
