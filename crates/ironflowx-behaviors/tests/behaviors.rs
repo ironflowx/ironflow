@@ -960,8 +960,11 @@ fn tagged_cases(tag: &str) -> usize {
                 continue;
             }
             cases += match *file {
-                // Once with each reference executor.
-                "executors.feature" => executors::LANGUAGES.len(),
+                // Once with each reference executor that performs it.
+                "executors.feature" => {
+                    let performs = |e: &&executors::Executor| e.performs(case);
+                    executors::EXECUTORS.iter().filter(performs).count()
+                }
                 "cli.feature" | "serve.feature" => 1,
                 "events.feature" | "tenancy.feature" => usize::from(runs_remotely(case)),
                 _ => usize::from(adapter::on_binary(case)),
@@ -1165,12 +1168,12 @@ async fn main() {
     }
     let stops = adapter::STOPS_FAILED.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(stops, 0, "binaries that failed their stop or its key audit");
-    for language in executors::LANGUAGES {
-        let ran = executors::run(Unescaped, language).await;
+    for executor in executors::EXECUTORS {
+        let ran = executors::run(Unescaped, executor).await;
         runs.push((
-            format!("executors.feature ({language:?})"),
+            format!("executors.feature ({executor:?})"),
             ran,
-            executors::RUNS,
+            executor.runs(),
         ));
     }
     for (file, (failed, _), _) in &runs {

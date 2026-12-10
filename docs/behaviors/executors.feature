@@ -3,8 +3,9 @@
 # event's run, the executor's process killed alone, the engine's own crash,
 # the failure a step's code reports, a stop and a refused output. The kit
 # checks the rest (../executors.md, "The executor test kit"), so XTR-004,
-# XTR-006, XTR-008 and XTR-010 are retired. Conventions: README.md. The loop
-# they implement: ../executors.md.
+# XTR-006, XTR-008 and XTR-010 are retired. Release 0.5's executors run those
+# tagged @release-0.4 too. Conventions: README.md. The loop they implement:
+# ../executors.md.
 
 @XTR
 Feature: An executor in any language
