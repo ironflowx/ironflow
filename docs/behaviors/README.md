@@ -7,7 +7,7 @@ What a client of the binary observes. Invariants that no single example can show
 | File | Scenarios | IDs |
 |---|---|---|
 | [`cli.feature`](cli.feature) | 14 | Calling CLI-001–002, CLI-013–014 · keys CLI-006–007 · errors CLI-003–004, CLI-015 · describe CLI-008–010 · seeds, version CLI-012, CLI-016 |
-| [`executors.feature`](executors.feature) | 10 | The reference executors, once each: a run to its end XTR-001 · crashes XTR-002–003, XTR-010 · retries XTR-004–005 · leases XTR-006–008 · a refused output XTR-009 |
+| [`executors.feature`](executors.feature) | 6 | The reference executors, once each, in what the executor test kit does not check: an event's run to its end XTR-001 · the executor's process killed alone XTR-002 · the engine's crash XTR-003 · the failure a step's code reports XTR-005 · a stop XTR-007 · a refused output XTR-009 |
 | [`serve.feature`](serve.feature) | 26 | First start and the bootstrap key HOST-001–005, HOST-017–019, HOST-030 · health HOST-006 · starting, stopping, refusing HOST-009–013, HOST-016 · settings HOST-014–015 · the wire HOST-021–027, HOST-029 |
 | [`events.feature`](../../vendor/foundation/docs/behaviors/events.feature), foundation's | 49 | Emit EVT-001–009 · gates EVT-010–017, EVT-038–039 · content type EVT-070–072 · lookup by key and by name EVT-073–077 · batch EVT-020–025 · idempotency EVT-030–037 · reading EVT-040–055 · read your writes EVT-060–062 |
 | [`tenancy.feature`](../../vendor/foundation/docs/behaviors/tenancy.feature), foundation's | 40 | Bootstrap and open ACC-001–018 · authentication ACC-020–024 · scopes ACC-030–032 · creating and listing keys ACC-040–047 · revoking and expiry ACC-050–054 · who emitted ACC-060–061 |
@@ -20,7 +20,7 @@ What a client of the binary observes. Invariants that no single example can show
 | [`sleep.feature`](../../vendor/foundation/docs/behaviors/sleep.feature), foundation's | 12 | A run sleeps TMR-001–010 · a sleeping run explained XPL-022, XPL-026 |
 | [`timeouts.feature`](../../vendor/foundation/docs/behaviors/timeouts.feature), foundation's | 23 | Step timeouts TMR-020–029 · run timeouts TMR-030–039 · timeouts explained XPL-023–025 |
 
-IDs missing from these ranges are unassigned (CLI-005 too), except EVT-005, HOST-028 and CLI-011, which are retired.
+IDs missing from these ranges are unassigned (CLI-005 too), except EVT-005, HOST-028 and CLI-011, which are retired, as are XTR-004, XTR-006, XTR-008 and XTR-010: the executor test kit checks what they did, a retry, a long step, a lost lease and a `once` step across a crash, of each reference executor ([`../executors.md`](../executors.md#the-executor-test-kit)).
 
 ## Foundation's feature files
 
@@ -48,7 +48,7 @@ The runner is the `cucumber` crate, in an unpublished workspace crate (D20), `cr
 
 The behavior suites start `serve` at `--log-level trace`, including for remote calls. They capture stdout and stderr separately, each in a temporary file and not a pipe ([below](#a-hang-of-executorsfeature-on-macos)). Successful `keys create`, `recover-key --stdout` and `seed generate` each deliver a credential in the top-level JSON `key` field with its matching ID. The searches in [TEN-3](../invariants.md) cover the other output and the data directory before and after shutdown. Run the scenarios with `cargo test -p ironflowx-behaviors --locked --test behaviors`.
 
-**A tagged run.** With `BEHAVIORS_TAG` set to a tag, as `@XTR-006`, the runner takes only the scenarios that carry it, checks that as many passed as the files have, and prints `behaviors: N tagged scenarios passed`. This is foundation's contract, and its `ci/stable.sh` is vendored in [`vendor/foundation/ci/`](../../vendor/foundation/ci/stable.sh) to repeat such a run. Here a tag on a `Feature:` line counts for each of that file's scenarios: `@XTR` runs all of `executors.feature`, with both executors.
+**A tagged run.** With `BEHAVIORS_TAG` set to a tag, as `@XTR-007`, the runner takes only the scenarios that carry it, checks that as many passed as the files have, and prints `behaviors: N tagged scenarios passed`. This is foundation's contract, and its `ci/stable.sh` is vendored in [`vendor/foundation/ci/`](../../vendor/foundation/ci/stable.sh) to repeat such a run. Here a tag on a `Feature:` line counts for each of that file's scenarios: `@XTR` runs all of `executors.feature`, with both executors.
 
 ## Key changes under concurrent suite load
 
@@ -112,5 +112,5 @@ One run failed between the two, and it was no hang. After 62 passes on the commi
 - Lengths count UTF-8 bytes. Sizes are the bytes of the JSON as sent.
 - `@local`: the scenario needs a fixture only foundation's in-process adapter has (the clock, a second incarnation, the data directory, what `open` returns), so it does not run here. In the run files, foundation's door has the clock too, so the cases that need it are listed in `adapter::CLOCK` instead.
 - In `serve.feature`, "served" is `ironflowx serve` on the scenario's data directory, on `127.0.0.1:0` unless an address is named; "becomes ready" is `/ready` answering 200. "Over Connect", "over gRPC" and so on use a client for that protocol generated from the proto, not `Client`. A data cell is the JSON itself, unquoted, or `built:` and a description.
-- In `executors.feature`, the function writes each step's name as a line of a file the scenario reads; "waits" is until the scenario lets it go, and a scenario that waits in "pay" has started the run. SIGSTOP and SIGCONT go to the executor's process group, the step it is running included; SIGKILL and SIGTERM go to the executor alone, so what it started must stop without it. XTR-006 also checks that the claim's lease is 10 seconds. "Claims again" and "reports a conflict" are the lines the executor logs.
+- In `executors.feature`, the function writes each step's name as a line of a file the scenario reads; "waits" is until the scenario lets it go, and a scenario that waits in "pay" has started the run. SIGTERM goes to the executor alone, so what it started must stop without it.
 - In `cli.feature`, an envelope is the one line of stderr, with nothing on stdout; "exits with code N" is the process's status; single quotes in a command are the shell's, and `sh` runs it, in the scenario's directory; a key with scopes is one the CLI creates with the bootstrap key; a printed cell is the JSON itself, unquoted.

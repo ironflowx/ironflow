@@ -27,7 +27,7 @@ use super::output::Audit;
 /// How many scenarios run at once against the binary, each with one of its own to start.
 pub const BINARIES: usize = 8;
 
-/// The tag `BEHAVIORS_TAG` names, without its `@`: `@XTR-006` for one scenario, or `@XTR`, on the
+/// The tag `BEHAVIORS_TAG` names, without its `@`: `@XTR-007` for one scenario, or `@XTR`, on the
 /// `Feature:` line, for all of `executors.feature`. The run takes only what carries it, and
 /// foundation's `ci/stable.sh`, vendored, repeats such a run. Empty or unset, every scenario runs.
 pub fn tag() -> Option<String> {

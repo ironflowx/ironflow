@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """A reference executor: Python's standard library over Connect JSON, and nothing else.
 
-It claims the runs of one function, asks the engine about each step and reports it.
-docs/executors.md explains the loop.
+It claims runs, asks the engine about each step and reports it. It is also the walkthrough of
+the loop that docs/executors.md points to: read main() first, then Turn. The comments numbered
+1 to 5 are the loop's five parts, and an anchor such as #conflict-lease names the rule of
+foundation's docs/protocol.md that the line beside it follows.
 
 Usage: executor.py NAME@CODE FILE [LEASE_SECONDS]
+       executor.py
 
 FILE is Python that defines main(input, step), the function's code. `input` is the run's input,
 an event's data or a started run's input, and what main returns is the run's output.
 step(name, fn, once=False) performs one step: it returns what fn() returns, the step's output, or
-raises StepFailed with the step's error. When main lets a StepFailed out, the run fails with that
-step's error. SIGTERM raises Stopping wherever the turn is, in a step too: a step that starts
-processes should end them in a `finally`. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the
-`execute` scope, name the engine and the key, as for the CLI.
+raises StepFailed with the step's error. With final=True a failure of fn is the step's last, and
+retry_after_seconds=N has the engine wait that long before the retry. step(name, sleep_seconds=N)
+is a sleep: the run waits in the engine, and the code goes on in a later turn. When main lets a
+StepFailed out, the run fails with that step's error. SIGTERM raises Stopping wherever the turn
+is, in a step too: a step that starts processes should end them in a `finally`. IRONFLOWX_URL and
+IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as for the CLI.
+
+With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
+(docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
+under 10-second leases, and the code of each is script(), which performs the run's input as a
+step script.
 """
 
+import base64
 import http.client
 import json
 import os
@@ -53,9 +64,12 @@ STATUS = {
     "unavailable": 503,
 }
 
+# What a draining engine says as it refuses a claim.
+DRAINING = "the engine is stopping"
+
 # What each answer holds one of; an answer with none of them is not the engine's.
 ANSWERS = {
-    "BeginStep": {"run", "completed", "failed", "ended"},
+    "BeginStep": {"run", "completed", "failed", "ended", "sleeping"},
     "CompleteStep": {"completed", "failed"},
     "FailStep": {"retry", "failed", "completed"},
     "CompleteRun": {"ended"},
@@ -94,8 +108,14 @@ class Stopping(BaseException):
     """SIGTERM arrived."""
 
 
+class Draining(Exception):
+    """A claim was refused because the engine is stopping."""
+
+
 stopping = False
 in_turn = False
+# Waiting for a claim's answer, which SIGTERM gives up.
+claiming = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
 lost = None
@@ -104,7 +124,7 @@ lost = None
 def on_term(signum, frame):
     global stopping, in_turn
     stopping = True
-    if in_turn:
+    if in_turn or claiming:
         in_turn = False
         raise Stopping
 
@@ -144,10 +164,46 @@ def engines(error, status):
     )
 
 
+def info(error):
+    """The engine's ErrorInfo of a refusal, as {field number: text}. Connect JSON carries it as
+    Protobuf, and each of its fields is a string: kind 1, message 2, hint 3, reason 4."""
+    fields = {}
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict) or detail.get("type") != "ironflowx.v1.ErrorInfo":
+            continue
+        try:
+            value = detail["value"]
+            data = base64.b64decode(value + "=" * (-len(value) % 4))
+            at = 0
+            while at < len(data):
+                # A field of a known number is one byte of tag, then a length and that many bytes.
+                number, kind = data[at] >> 3, data[at] & 7
+                size, shift, at = 0, 0, at + 1
+                while True:
+                    size |= (data[at] & 0x7F) << shift
+                    shift, at = shift + 7, at + 1
+                    if data[at - 1] < 0x80:
+                        break
+                if kind != 2:
+                    break
+                fields[number] = data[at : at + size].decode(errors="replace")
+                at += size
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+    return fields
+
+
+def draining(error):
+    """Whether a claim's refusal says the engine is stopping (#unavailable-drain): the engine in
+    the refusal's message, and a door that has stopped serving in its hint."""
+    return DRAINING in (error.get("message"), info(error).get(3))
+
+
 def call(method, request):
-    """Calls an ExecutionService method. While the engine is unavailable, or its answer was lost,
-    it sends the call again: an execution call sent again repeats no work, and the run of a claim
-    whose answer was lost waits for its lease to lapse."""
+    """Calls an ExecutionService method. While the engine is unavailable (#unavailable), or its
+    answer was lost (#lost-answer), it sends the call again, unchanged: an execution call sent
+    again repeats no work, and the run of a claim whose answer was lost waits for its lease to
+    lapse. Any other refusal is Refused, which the caller reads by its code."""
     body = json.dumps(request).encode()
     if len(body) > 16 << 20:
         raise Refused({"code": "resource_exhausted", "message": "the request exceeds 16 MiB"})
@@ -167,6 +223,10 @@ def call(method, request):
                 code = error["code"] if engines(error, e.code) else None
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 code = None
+            # A draining engine refuses claims, and says so in these words (#unavailable-drain).
+            # Its other calls are still served, and are sent again like any other.
+            if (code, method) == ("unavailable", "ClaimRun") and draining(error):
+                raise Draining from None
             # Otherwise not the engine's answer: the call may or may not have landed.
             if code not in (None, "unavailable", "unknown"):
                 raise Refused(error) from None
@@ -175,9 +235,6 @@ def call(method, request):
         except (OSError, ValueError, http.client.HTTPException) as e:
             log(f"unavailable: {type(e).__name__}")
         time.sleep(1)
-        # Stopping: an idle claim need not wait for the engine.
-        if stopping and method == "ClaimRun":
-            return {}
 
 
 def message(e, name):
@@ -186,8 +243,12 @@ def message(e, name):
 
 
 def ended(answer):
+    """The answers that end the turn (#fail-step-retry, #begin-sleeping, #begin-ended). The run
+    is the engine's again: nothing more is sent on the lease, and it is not released."""
     if "retry" in answer:
         log(f"retry at {answer['retry']['due_at']}")
+    elif "sleeping" in answer:
+        log(f"sleeping until {answer['sleeping']['due_at']}")
     else:
         run = answer["ended"]["run"]
         log(f"run {run['run_id']} {run['status']}")
@@ -195,15 +256,19 @@ def ended(answer):
 
 
 class Turn:
-    """One turn at a claimed run."""
+    """One turn at a claimed run: one execution, under one lease. It holds no history. The code
+    runs from the top every turn, and the engine answers each step it has an outcome for."""
 
     def __init__(self, lease):
         global current
         current = lease
         self.lease = lease
+        # The steps the code has reached this turn, counted from 1 again every turn (#steps).
         self.position = 0
 
     def ask(self, method, **request):
+        """A call that names the lease. Conflict, `failed_precondition` on the wire, says the
+        execution is over, whatever ended it: stop, at once (#conflict-lease)."""
         try:
             return call(method, {"lease": self.lease, **request})
         except Refused as e:
@@ -212,15 +277,39 @@ class Turn:
             log(f"conflict: {e}")
             raise Over from None
 
-    def step(self, name, fn, once=False):
+    def step(
+        self, name, fn=None, once=False, final=False, retry_after_seconds=None, sleep_seconds=None
+    ):
+        # 3. A step. Ask before doing anything: the answer says whether the work is still to do.
         self.position += 1
         position = self.position
-        answer = self.ask("BeginStep", position=position, name=name, once=once)
+        begin = {"position": position, "name": name}
+        if sleep_seconds is None:
+            begin["once"] = once
+        else:
+            # A sleep is a step with no work, and takes no `once` (#steps).
+            begin["sleep_seconds"] = sleep_seconds
+        answer = self.ask("BeginStep", **begin)
         if "run" in answer:
-            try:
-                output = json.dumps(fn())
-            except Exception as e:
-                answer = self.ask("FailStep", position=position, message=message(e, name))
+            # 4. `run`: do the work now, then report its outcome at the same position
+            # (#begin-run). The work may have run before, in a turn that never reported it.
+            failure = {}
+            if sleep_seconds is not None:
+                # An engine before 0.6 ignored the sleep. The wait is not done, so the step fails
+                # for good, where it can be seen (#begin-run-for-sleep).
+                text = "the engine ignored the sleep"
+                failure = {"code": "sleep_unsupported", "message": text, "final": True}
+            else:
+                try:
+                    output = json.dumps(fn())
+                except Exception as e:
+                    failure = {"message": message(e, name)}
+                    if final:
+                        failure["final"] = True
+                    if retry_after_seconds is not None:
+                        failure["retry_after_seconds"] = retry_after_seconds
+            if failure:
+                answer = self.ask("FailStep", position=position, **failure)
             else:
                 try:
                     answer = self.ask("CompleteStep", position=position, output=output)
@@ -228,24 +317,35 @@ class Turn:
                     if e.code not in ("invalid_argument", "resource_exhausted"):
                         raise
                     # The output was refused: record the failure, final, rather than run the step
-                    # again.
+                    # again (#invalid).
                     answer = self.ask("FailStep", position=position, message=str(e), final=True)
+        # A recorded outcome, this turn's or an earlier one's, is the step's result: the first
+        # one reported stands (#begin-completed, #complete-step-completed).
         if "completed" in answer:
             return json.loads(answer["completed"].get("output") or "null")
+        # A recorded failure goes to the code, which handles it or lets it end the run
+        # (#begin-failed, #fail-step-failed).
         if "failed" in answer:
             raise StepFailed(position, answer["failed"]["error"])
+        # `retry`, `sleeping` or `ended`: the turn is over.
         ended(answer)
 
     def perform(self, code, value):
+        # 3. Run the code from the top.
         try:
             output = json.dumps(code(value, self.step))
         except StepFailed as e:
+            # 5. The code let a step's failure through: the run ends with that step's recorded
+            # error, named by its position alone (#ending).
             ended(self.ask("FailRun", failed_step=e.position))
         except Refused:
             raise
         except Exception as e:
+            # 5. The code failed outside any step: a failure of the body, which the engine
+            # retries by the function's policy.
             ended(self.ask("FailRun", message=message(e, "main")))
         try:
+            # 5. The code returned: its output, and how many steps it reached (#ending).
             answer = self.ask("CompleteRun", steps=self.position, output=output)
         except Refused as e:
             if e.code not in ("invalid_argument", "resource_exhausted"):
@@ -255,7 +355,9 @@ class Turn:
 
 
 def heartbeat(lease, every, done):
-    """Renews the lease until a renewal is refused, which stops the turn."""
+    """2. Renews the lease every `renew_after_seconds` while the turn lasts, on a thread of its
+    own, so that a long step keeps the run (#lease). A refused renewal stops the turn
+    (#heartbeat-error)."""
     global lost
     while not done.wait(every):
         try:
@@ -273,6 +375,7 @@ def heartbeat(lease, every, done):
 
 
 def run_input(claim):
+    """The run's input: a started run's `input`, or the data of the event that made it (#claim)."""
     event = claim.get("event")
     if event is None:
         return json.loads(claim.get("input") or "null")
@@ -280,27 +383,80 @@ def run_input(claim):
     return event["data"] if event.get("content_type") else json.loads(event["data"])
 
 
+def script(steps, step):
+    """The code of a kit subject: it performs the run's input, a step script, in order, and
+    returns the last step's output (docs/executors.md, "The kit subject contract")."""
+    output = None
+    for entry in steps:
+        if "sleep_seconds" in entry:
+            output = step(entry["name"], sleep_seconds=entry["sleep_seconds"])
+            continue
+        fail = entry.get("fail")
+
+        def work(entry=entry, fail=fail):
+            time.sleep(entry.get("work_seconds", 0))
+            if fail is not None:
+                raise RuntimeError("the step script fails this step")
+            return entry["output"]
+
+        output = step(
+            entry["name"],
+            work,
+            once=entry.get("once", False),
+            final=bool(fail and fail.get("final")),
+            retry_after_seconds=fail.get("retry_after") if fail else None,
+        )
+    return output
+
+
+def claim_run(request):
+    """1. Claim. The call waits up to 20 seconds for a run that is due, and answers a claim or
+    none (#claim). SIGTERM gives the wait up: a claim the engine answered in that instant is
+    lost, and its run waits for the lease to lapse, as after any lost answer."""
+    global claiming
+    claiming = True
+    try:
+        if stopping:
+            raise Stopping
+        return call("ClaimRun", request).get("claim")
+    finally:
+        claiming = False
+
+
 def main():
     global in_turn
-    if len(sys.argv) not in (3, 4):
-        print("usage: executor.py NAME@CODE FILE [LEASE_SECONDS]", file=sys.stderr)
+    if len(sys.argv) not in (1, 3, 4):
+        print("usage: executor.py [NAME@CODE FILE [LEASE_SECONDS]]", file=sys.stderr)
         sys.exit(2)
     if not KEY or not all("!" <= c <= "~" for c in KEY):
         print("executor: IRONFLOWX_KEY holds a character no key has", file=sys.stderr)
         sys.exit(2)
-    code = runpy.run_path(sys.argv[2])["main"]
-    request = {"functions": [sys.argv[1]]}
-    if len(sys.argv) == 4:
-        request["lease_seconds"] = int(sys.argv[3])
+    if len(sys.argv) == 1:
+        # A kit subject. The shortest lease makes the kit's run the shortest.
+        code = script
+        pairs = os.environ.get("IRONFLOWX_FUNCTIONS")
+        if not pairs:
+            log("IRONFLOWX_FUNCTIONS names the pairs a kit subject claims")
+            sys.exit(2)
+        request = {"functions": pairs.split(","), "lease_seconds": 10}
+    else:
+        code = runpy.run_path(sys.argv[2])["main"]
+        # Each pair is a function and the label of the code held for it: a run under another
+        # label is not this executor's to claim (#claim).
+        request = {"functions": [sys.argv[1]]}
+        if len(sys.argv) == 4:
+            request["lease_seconds"] = int(sys.argv[3])
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     signal.signal(signal.SIGUSR1, on_lost)
     try:
         while not stopping:
             log("claiming")
-            claim = call("ClaimRun", request).get("claim")
+            claim = claim_run(request)
             if not claim:
+                # Nothing was due (#claim-empty): claim again.
                 continue
+            # Every later call about the run names the claim's lease.
             lease = claim["lease"]
             log(f"claimed {lease}")
             done = threading.Event()
@@ -316,9 +472,10 @@ def main():
                 finally:
                     in_turn = False
             except Over:
+                # The turn is over, by an answer that said so: claim again.
                 pass
             except Stopping:
-                # SIGTERM gives the run back, due now, counting nothing against it.
+                # SIGTERM gives the run back, due now, counting nothing against it (#ending).
                 try:
                     call("ReleaseRun", {"lease": lease})
                     log(f"released {lease}")
@@ -326,6 +483,12 @@ def main():
                     log(f"refused: {e}")
             finally:
                 done.set()
+    except Stopping:
+        # SIGTERM while no run was held.
+        pass
+    except Draining:
+        # Claim no more (#unavailable-drain). No run is held, so there is nothing left to do.
+        log("the engine is stopping")
     except Refused as e:
         log(f"refused: {e}")
         sys.exit(1)
