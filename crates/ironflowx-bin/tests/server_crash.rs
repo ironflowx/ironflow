@@ -1,7 +1,10 @@
 //! The real host, on its own clock, killed by a parent that checks the reopened data over RPC.
 
+#[allow(dead_code)]
+mod children;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
 #[allow(dead_code)]
+#[expect(clippy::disallowed_methods, reason = "`files` is not called here")]
 mod leak;
 #[path = "server_crash/process.rs"]
 mod process;

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::process::Output;
-use super::{Process, call, expect_answer, process};
+use super::{Process, call, children, expect_answer, process};
 
 const EXECUTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/executor.py");
 const STEPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/server_crash/steps.py");
@@ -116,7 +116,8 @@ impl Executors {
             .collect();
         let spawn = |log: &PathBuf| {
             let log = fs::File::create(log).unwrap();
-            Command::new("python3")
+            let mut command = Command::new("python3");
+            command
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("IRONFLOWX_URL", url)
@@ -129,9 +130,8 @@ impl Executors {
                 .arg(LEASE)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .expect("spawn python3 with the reference executor")
+                .stderr(log);
+            children::spawn(command).expect("spawn python3 with the reference executor")
         };
         Self(logs.iter().map(spawn).collect(), logs)
     }

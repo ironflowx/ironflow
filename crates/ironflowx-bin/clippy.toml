@@ -1,0 +1,16 @@
+# The root clippy.toml's bans, repeated since clippy configs cannot include one another, and the
+# calls the tests make through tests/children/mod.rs instead (#72). On macOS std makes a pipe or a
+# socket pair and only then sets close-on-exec, so a child another thread starts in between keeps a
+# copy open. The module's lock lets no child start in between.
+disallowed-methods = [
+  { path = "ironflowx_core::SequencedTime::from_event_clock", reason = "only ironflowx-cell produces event time (D17)" },
+  { path = "ironflowx_core::SubmitAs::key", reason = "only the credentials crate attributes a submission to a key (D36)" },
+  { path = "ironflowx_authz::Grant::submit_as", reason = "only the engine attributes a submission to a verified key (D36)" },
+  { path = "ironflowx_authz::KeyDigest::to_stored", reason = "only the control plane stores a key digest (TEN-4)" },
+  { path = "ironflowx_authz::KeyDigest::from_stored", reason = "only the control plane stores a key digest (TEN-4)" },
+  { path = "std::process::Command::spawn", reason = "a child of another test can keep a copy of a descriptor open on macOS (#72): children::spawn" },
+  { path = "std::process::Command::output", reason = "a child of another test can keep a copy of a descriptor open on macOS (#72): children::output" },
+  { path = "std::process::Command::status", reason = "a child of another test can keep a copy of a descriptor open on macOS (#72): children::spawn, then wait" },
+  { path = "std::io::pipe", reason = "a child of another test can keep a copy of a descriptor open on macOS (#72): children::pipe" },
+  { path = "std::os::unix::net::UnixStream::pair", reason = "a child of another test can keep a copy of a descriptor open on macOS (#72): children::pair" },
+]

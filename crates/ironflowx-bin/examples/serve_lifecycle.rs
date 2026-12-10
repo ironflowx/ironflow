@@ -102,6 +102,10 @@ impl Drop for Host {
 }
 
 impl Host {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "no other thread starts a child: one task starts the hosts, one after another"
+    )]
     fn start(root: &Path, mode: &str) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg(mode)
