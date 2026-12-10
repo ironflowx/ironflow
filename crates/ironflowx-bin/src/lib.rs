@@ -34,6 +34,7 @@ use ironflowx_proto::OpError;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
@@ -264,10 +265,11 @@ async fn run_with_seed(
             EngineReadiness(engine.clone()),
         );
         // Fires each timeout as its deadline passes, with no request (TMR-7).
-        driver = Some(tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.drive_timers().await }
-        }));
+        let timers = engine.clone();
+        // Aborted if this future is dropped, so that it does not keep the engine open.
+        driver = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            timers.drive_timers().await
+        })));
         tokio::select! {
             biased;
             _ = engine.faulted() => {}
@@ -545,19 +547,17 @@ mod tests {
         }
     }
 
-    /// On one thread and with no connection open, the host runs on from the drain to the engine's
-    /// close without yielding, so the timer driver still holds the engine there unless the host
-    /// joins it first: taking the engine back would panic, and abort the process.
-    #[tokio::test]
-    async fn a_stop_joins_the_timer_driver_before_the_engine_closes() {
+    /// Starts the host on `data_dir`: its task, once `/ready` answers 200 and it has no connection.
+    async fn hosted(
+        data_dir: &Path,
+        stop: &CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<(), ServeError>> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let stop = CancellationToken::new();
         let host = tokio::spawn({
-            let (data_dir, stop) = (dir.path().to_owned(), stop.clone());
+            let (data_dir, stop) = (data_dir.to_owned(), stop.clone());
             async move { run_with_seed(listener, &data_dir, None, &stop).await }
         });
         let opening = Instant::now();
@@ -575,11 +575,43 @@ mod tests {
             assert!(opening.elapsed() < Duration::from_secs(30), "{answer}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // For the host to see the probe's connection end.
+        // For the host to see the last probe's connection end.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        host
+    }
+
+    /// On one thread and with no connection open, the host runs on from the drain to the engine's
+    /// close without yielding, so the timer driver still holds the engine there unless the host
+    /// joins it first: taking the engine back would panic, and abort the process.
+    #[tokio::test]
+    async fn a_stop_joins_the_timer_driver_before_the_engine_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let host = hosted(dir.path(), &stop).await;
         stop.cancel();
         let ended = tokio::time::timeout(Duration::from_secs(3), host).await;
         ended.expect("the host ended").unwrap().unwrap();
+    }
+
+    /// A caller that drops the host's future gets its data directory back: the timer driver, a task
+    /// of its own, does not keep the engine open.
+    #[tokio::test]
+    async fn a_dropped_host_leaves_no_timer_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = hosted(dir.path(), &CancellationToken::new()).await;
+        host.abort();
+        assert!(host.await.unwrap_err().is_cancelled());
+        let dropped = Instant::now();
+        let opened = loop {
+            match Engine::open(dir.path(), HostClock, None).await {
+                Ok(opened) => break opened,
+                Err(EngineError::Locked) if dropped.elapsed() < Duration::from_secs(10) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        opened.engine.close().await;
     }
 
     /// SRV-9: each part of the engine's health that keeps `/ready` from 200.
