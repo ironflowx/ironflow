@@ -1,22 +1,28 @@
 //! `ironflowx serve`, as a process.
 
+#[allow(dead_code)]
+mod children;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`files` is called under the lock"
+)]
 mod leak;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ironflowx_cell::new_env_ref;
 use ironflowx_core::{ErrorKind, Scope, Secret};
 use ironflowx_operations::{Engine, HostClock};
 use ironflowx_proto::{
-    Call, ClaimRunRequest, Client, CreateKeyRequest, EmitRequest, KeyStatus,
-    ListEnvironmentsRequest, ListKeysRequest, OpError, Operations as _, RevokeKeyRequest,
-    WhoamiRequest,
+    Call, ClaimRunRequest, Client, CreateKeyRequest, EmitRequest, GetRunRequest, KeyStatus,
+    ListEnvironmentsRequest, ListKeysRequest, OpError, Operations as _, PutFunctionRequest,
+    RevokeKeyRequest, RunStatus, StartRunRequest, WhoamiRequest,
 };
 use ironflowx_store::{Bootstrap, ControlPlane};
 use leak::{files, leak, leak_in};
@@ -65,11 +71,8 @@ impl Served {
     }
 
     fn from_command(mut command: Command) -> Self {
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = children::spawn(command).unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap());
         let mut listening = String::new();
         let addr: SocketAddr = loop {
@@ -95,6 +98,17 @@ impl Served {
             std::thread::sleep(Duration::from_millis(10));
         }
         served
+    }
+
+    /// Its status once it has exited, which it must by `deadline`; `late` says what held it.
+    fn exits_by(&mut self, deadline: Instant, late: &str) -> ExitStatus {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{late}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Stops it; all it logged. It printed nothing to stdout.
@@ -125,7 +139,7 @@ fn logged(path: &Path) -> String {
 
 /// Runs a start that must fail: its exit code and its log.
 fn refused(data_dir: &Path, listen: &str) -> (Option<i32>, String) {
-    refusal(command(data_dir, listen).output().unwrap())
+    refusal(children::output(command(data_dir, listen)).unwrap())
 }
 
 fn refusal(out: Output) -> (Option<i32>, String) {
@@ -430,7 +444,7 @@ async fn one_client_gets_each_keys_own_answer_and_no_key_is_kept() {
     let log = served.stop();
     let all = || [&admin, read, revoked].map(String::as_str);
     assert_eq!(leak(&log, all()), None);
-    let files = files(dir.path());
+    let files = children::alone(|| files(dir.path()));
     let held = |file: &&(_, _)| leak_in(file, all()).is_some();
     let held: Vec<_> = files.iter().filter(held).collect();
     assert_eq!(held, [&("admin.key".into(), format!("{admin}\n"))]);
@@ -469,19 +483,72 @@ async fn a_stop_ends_a_waiting_claim_at_once() {
 
     let refused = claim.await.unwrap().unwrap_err();
     assert_eq!(refused.kind, ErrorKind::Unavailable, "{refused:?}");
-    let status = loop {
-        if let Some(status) = served.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            stopped.elapsed() < Duration::from_secs(5),
-            "the claim held the stop"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    let status = served.exits_by(stopped + Duration::from_secs(5), "the claim held the stop");
+    assert_eq!(status.code(), Some(0));
+}
+
+/// Puts a function with a run timeout of `seconds` and starts a run of it: a client, its admin
+/// call and the read of that run.
+async fn timed_run(
+    served: &Served,
+    data_dir: &Path,
+    seconds: u32,
+) -> (Client, Call, GetRunRequest) {
+    let client = Client::new(&format!("http://{}", served.addr)).unwrap();
+    let admin = std::fs::read_to_string(data_dir.join("admin.key")).unwrap();
+    let admin = Call::with_key(Secret::new(admin.trim().to_owned()));
+    let put = PutFunctionRequest {
+        name: "charge".into(),
+        code: "v1".into(),
+        run_timeout_seconds: Some(seconds),
+        ..Default::default()
     };
-    assert!(
-        stopped.elapsed() < Duration::from_secs(5),
-        "the claim held the stop"
+    client.put_function(&admin, put).await.unwrap();
+    let start = StartRunRequest {
+        function: "charge".into(),
+        ..Default::default()
+    };
+    let run_id = client.start_run(&admin, start).await.unwrap().run_id;
+    let get = GetRunRequest {
+        run_id: run_id.to_string(),
+        ..Default::default()
+    };
+    (client, admin, get)
+}
+
+/// TMR-7 against the binary: a run with a 1 s run timeout, then no call until well past its
+/// deadline. The one read finds it failed by the timer driver, never before the deadline. It
+/// bounds how late the fire came: a driver that only woke every 5 s would miss it.
+#[tokio::test]
+async fn a_run_timeout_fires_with_no_call() {
+    let dir = private();
+    let served = Served::start(dir.path(), "127.0.0.1:0");
+    let (client, admin, get) = timed_run(&served, dir.path(), 1).await;
+    // Created before this, so its deadline is at most 1 s from here: the read is 2.5 s past it.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let run = client.get_run(&admin, get).await.unwrap();
+    let code = run.error.as_ref().and_then(|e| e.code.as_deref());
+    assert_eq!(
+        (run.status, code),
+        (RunStatus::Failed, Some("ironflowx.run_timed_out"))
+    );
+    let deadline = run.deadline.expect("a deadline").as_millis();
+    let late = run.ended_at.expect("ended").as_millis() - deadline;
+    assert!(late >= 0, "fired {} ms before its deadline", -late);
+}
+
+/// A stop ends the timer driver at once: with a deadline an hour away it would otherwise wake only
+/// every 5 s, and hold the stop until then.
+#[tokio::test]
+async fn a_stop_ends_the_timer_driver_at_once() {
+    let dir = private();
+    let mut served = Served::start(dir.path(), "127.0.0.1:0");
+    let _ = timed_run(&served, dir.path(), 3_600).await;
+    let stopped = Instant::now();
+    kill_process(Pid::from_child(&served.child), Signal::TERM).unwrap();
+    let status = served.exits_by(
+        stopped + Duration::from_secs(3),
+        "the timer driver held the stop",
     );
     assert_eq!(status.code(), Some(0));
 }
@@ -507,13 +574,12 @@ fn wait_for(path: &Path) {
 /// `serve` under `umask`.
 fn under_umask(umask: &str, data_dir: &Path) -> Child {
     let shell = "umask $2; exec \"$0\" serve --listen 127.0.0.1:0 --data-dir \"$1\"";
-    Command::new("sh")
-        .args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
         .arg(data_dir)
         .arg(umask)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::null());
+    children::spawn(cmd).unwrap()
 }
 
 #[test]
@@ -562,14 +628,9 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
             "malformed seed: a key is ixk_<key-id>_<secret>",
         ),
     ] {
-        let (code, log) = refusal(
-            binary()
-                .arg("serve")
-                .current_dir(dir.path())
-                .env(variable, "")
-                .output()
-                .unwrap(),
-        );
+        let mut cmd = binary();
+        cmd.arg("serve").current_dir(dir.path()).env(variable, "");
+        let (code, log) = refusal(children::output(cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains(expected), "{log}");
     }
@@ -584,7 +645,7 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
             cmd.env("IRONFLOWX_SEED", secret);
             "malformed seed"
         };
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains(expected), "{log}");
         assert!(!log.contains(secret), "{log}");
@@ -599,7 +660,7 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
         } else {
             cmd.env("IRONFLOWX_SEED_FILE", "missing");
         }
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(2), "{log}");
         assert!(log.contains("supply only one seed source"), "{log}");
     }
@@ -609,11 +670,9 @@ fn bad_settings_are_usage_errors_before_any_files_are_written() {
 #[tokio::test]
 async fn generated_seeds_authenticate_without_creating_a_key_file() {
     let dir = private();
-    let generated = binary()
-        .args(["seed", "generate"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
+    let mut cmd = binary();
+    cmd.args(["seed", "generate"]).current_dir(dir.path());
+    let generated = children::output(cmd).unwrap();
     assert_eq!(
         (generated.status.code(), generated.stderr),
         (Some(0), vec![])
@@ -715,7 +774,7 @@ fn log_settings_come_from_the_flag_then_the_variable() {
                 }
                 _ => unreachable!(),
             }
-            let (code, log) = refusal(cmd.output().unwrap());
+            let (code, log) = refusal(children::output(&mut cmd).unwrap());
             assert_eq!(code, Some(8), "{log}");
             let lines: Vec<_> = log.lines().collect();
             if flag == "--log-level" {
@@ -844,7 +903,7 @@ fn a_marked_directory_with_a_key_can_be_retried_after_a_read_error() {
 fn a_destination_lookup_error_is_not_permission_to_mint() {
     let dir = private();
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o600)).unwrap();
-    let out = command(dir.path(), "127.0.0.1:0").output();
+    let out = children::output(command(dir.path(), "127.0.0.1:0"));
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let (code, log) = refusal(out.unwrap());
     assert_eq!(code, Some(8), "{log}");
@@ -859,7 +918,7 @@ fn a_destination_lookup_error_is_not_permission_to_mint() {
 fn a_failed_probe_refuses_before_open_and_leaves_no_files() {
     let dir = private();
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o500)).unwrap();
-    let out = command(dir.path(), "127.0.0.1:0").output();
+    let out = children::output(command(dir.path(), "127.0.0.1:0"));
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let (code, log) = refusal(out.unwrap());
     assert_eq!(code, Some(1), "{log}");
@@ -1049,7 +1108,7 @@ fn listening_uses_the_exact_address_selected_by_flags_and_variables() {
             cmd.env("IRONFLOWX_LISTEN", &variable);
         }
 
-        let (code, log) = refusal(cmd.output().unwrap());
+        let (code, log) = refusal(children::output(&mut cmd).unwrap());
         assert_eq!(code, Some(8), "{log}");
         let envelope: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
         let message = envelope["message"].as_str().unwrap();
@@ -1106,7 +1165,7 @@ fn old_temporary_warnings_use_unambiguous_locators_and_keep_the_files() {
             let mut cmd = command(configured, "127.0.0.1:0");
             cmd.current_dir(parent.path())
                 .args(["--log-format", format]);
-            let (code, log) = refusal(cmd.output().unwrap());
+            let (code, log) = refusal(children::output(&mut cmd).unwrap());
             assert_eq!(code, Some(8), "{log}");
             assert_eq!(
                 log.matches("temporary admin key is kept").count(),
@@ -1161,7 +1220,7 @@ fn a_seeded_stale_start_warns_once_about_each_matching_temporary() {
     std::fs::write(&other, b"unrelated").unwrap();
     let (key, _) = ironflowx_authz::mint(ID.parse().unwrap(), [5; 32]);
     let mut cmd = command(root, "127.0.0.1:0");
-    let (code, log) = refusal(cmd.env("IRONFLOWX_SEED", key.expose()).output().unwrap());
+    let (code, log) = refusal(children::output(cmd.env("IRONFLOWX_SEED", key.expose())).unwrap());
     assert_eq!(code, Some(2), "{log}");
     assert!(log.contains("another install's"), "{log}");
     assert_eq!(
@@ -1206,16 +1265,15 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     let dir = private();
     // Ignore SIGXFSZ so the write reports EFBIG and the host can clean up.
-    let out = Command::new("/bin/sh")
-        .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "a_short_probe_write_refuses_before_open_and_removes_the_source",
         ])
-        .env(ROOT, dir.path())
-        .output()
-        .unwrap();
+        .env(ROOT, dir.path());
+    let out = children::output(cmd).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();

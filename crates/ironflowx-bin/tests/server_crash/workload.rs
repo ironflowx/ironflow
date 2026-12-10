@@ -379,7 +379,10 @@ async fn acknowledged_read_waits_for_fold() {
             .get_event(&auth, GetEventRequest::EventId(id.to_string()))
             .await
     });
-    // Only the observer's read can cross this point, and only with the correct committed head.
+    // Two reads cross this point, each once, and only with the correct committed head: the
+    // observer's, and the timer driver's, which reads at least every 5 s and then waits. So the
+    // second crossing says the observer's read waits, whichever came first.
+    host.at(FaultPoint::ReadWaitingForFold);
     host.at(FaultPoint::ReadWaitingForFold);
     host.release();
     let got = expect_answer(

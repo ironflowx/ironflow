@@ -59,7 +59,8 @@ fn tell(env: EnvRef, id: KeyId, secret: Option<&Secret>) {
 fn at_point(point: FaultPoint) {
     let (name, crossing) = STOP.get().expect("installed point");
     if point == FaultPoint::ReadWaitingForFold {
-        if name == FaultPoint::AfterAck.name() && PARKED.get().is_some() {
+        // Before the writer has parked too: a read can wait on the commit it is about to park at.
+        if name == FaultPoint::AfterAck.name() {
             announce(point);
         }
         return;
