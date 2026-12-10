@@ -7,7 +7,8 @@
 //! Linux sets the flag in the same call.
 //!
 //! It works only if every child of the binary starts here, one that needs nothing closed too,
-//! since that one could hold the copy. `clippy.toml` bans the calls that go around it.
+//! since that one could hold the copy. `clippy.toml` bans the calls that go around it, but not
+//! `TcpListener::bind`: a test that needs its listener closed makes it under [`alone`].
 //!
 //! A socket that `accept` returns is not covered: the thread would hold the lock while it waits. A
 //! test that needs such a connection closed shuts it down, which ends it whoever has a copy.
@@ -20,7 +21,8 @@ use std::sync::{Mutex, PoisonError};
 
 static ALONE: Mutex<()> = Mutex::new(());
 
-/// Runs `f` while no child starts. `f` must not call this module, nor wait on a test's child.
+/// Runs `f` while no child starts. `f` must not call this module, and may wait only for a
+/// child of its own that ends at once.
 pub fn alone<T>(f: impl FnOnce() -> T) -> T {
     // A test that panicked under it has failed by itself, and left nothing half done.
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);

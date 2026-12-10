@@ -36,7 +36,7 @@ impl Subject {
     /// kit's stdout holds only the kit's lines.
     #[expect(
         clippy::disallowed_methods,
-        reason = "not a test's child, and the kit gives it no pipe; no unit test needs a close"
+        reason = "the kit gives it no pipe, and no unit test of the library needs a close"
     )]
     pub fn start(
         command: &[OsString],

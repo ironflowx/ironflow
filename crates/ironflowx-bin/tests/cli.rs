@@ -1129,10 +1129,11 @@ fn a_state_change_no_engine_answers_is_unknown() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dropped = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let _ = stream.unwrap().shutdown(Shutdown::Both);
+        for stream in listener.incoming().flatten() {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     });
+    // Under the lock, since its close is what refuses: a copy would keep the port open.
     let listener = children::alone(|| TcpListener::bind("127.0.0.1:0")).unwrap();
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
@@ -1267,8 +1268,8 @@ fn a_server_the_systems_store_does_not_trust_is_unavailable() {
 
 /// What `command` prints on a terminal, which must succeed.
 fn on_a_terminal(mut command: Command) -> String {
-    // On macOS every child started while this is open has a copy of it. Nothing waits for its
-    // close: the read below ends once no one has the other end, which std opens with close-on-exec.
+    // It has no close-on-exec, so every child started while it is open has a copy. Nothing waits
+    // for its close: the read below ends once no one has the other end, which std opens with it.
     let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
     grantpt(&terminal).unwrap();
     unlockpt(&terminal).unwrap();
