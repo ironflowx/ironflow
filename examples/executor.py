@@ -137,6 +137,22 @@ def on_lost(signum, frame):
         raise Over
 
 
+def interrupt(ran):
+    """Has the main thread run a signal's handler, until `ran` says it has. Python runs one between
+    two bytecodes: a signal that lands just before a wait's system call begins interrupts nothing,
+    and its handler waits too, 20 seconds in a claim. Any later signal ends that wait."""
+    while not ran():
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
+        time.sleep(0.1)
+
+
+def watch(signals):
+    """Reads the number of each signal as it arrives, whatever the main thread does then."""
+    while os.read(signals, 1)[0] not in (signal.SIGTERM, signal.SIGINT):
+        pass
+    interrupt(lambda: stopping)
+
+
 def well_formed(method, answer):
     """One of the method's outcomes, as an object, or a heartbeat's one result; a claim's answer
     may be empty, no claim."""
@@ -370,7 +386,7 @@ def heartbeat(lease, every, done):
                 log(f"{result['error']['kind']}: {result['error']['message']}")
             if not done.is_set():
                 lost = lease
-                os.kill(os.getpid(), signal.SIGUSR1)
+                interrupt(done.is_set)
             return
 
 
@@ -449,6 +465,10 @@ def main():
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     signal.signal(signal.SIGUSR1, on_lost)
+    signals, arrived = os.pipe()
+    os.set_blocking(arrived, False)
+    signal.set_wakeup_fd(arrived, warn_on_full_buffer=False)
+    threading.Thread(target=watch, args=(signals,), daemon=True).start()
     try:
         while not stopping:
             log("claiming")
