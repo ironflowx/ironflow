@@ -129,10 +129,10 @@ Two reference executors implement the loop above and nothing more:
 
 | File | Speaks | Needs |
 |---|---|---|
-| [`examples/executor.sh`](../examples/executor.sh) | The `ironflowx` CLI | bash, `ironflowx` on `PATH`, `jq`, `ps`, `pgrep` |
+| [`examples/executor.sh`](../examples/executor.sh) | The `ironflowx` CLI | bash, `ironflowx` on `PATH`, `jq`, `ps` |
 | [`examples/executor.py`](../examples/executor.py) | Connect JSON over HTTP | Python 3's standard library |
 
-Read `executor.py` first: `main()`, then `Turn`. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses.
+Read `executor.py` first: `main()`, then `Turn`. `ci/executors.sh` keeps both byte for byte the files that [#64](https://github.com/ironflowx/ironflow/issues/64) merged, with the stop of [#80](https://github.com/ironflowx/ironflow/issues/80) in `executor.sh` (OPR-9): a change to either is a change to the protocol's reference, made on purpose with the digests in `ci/executors.sha256`. [`behaviors/executors.feature`](behaviors/executors.feature) runs each of them against the binary for what the kit does not check: an event's run, the executor's process killed alone, the engine's own crash, the failure a step's code reports, a stop, and an output the engine refuses.
 
 To run a function with one:
 
@@ -161,7 +161,7 @@ def main(value, step):
 
 Each takes `NAME@CODE FILE [LEASE_SECONDS]`. `FILE` holds the function's code. For bash it is a `main` that receives the run's input as JSON in `$1`, calls `step [--once] [--final] [--retry-after SECONDS] NAME COMMAND...` for each step and prints the run's output. For Python it is a `main(input, step)` that calls `step(name, fn, once=False, final=False, retry_after_seconds=None)` and returns the output. `--final` or `final=True` makes a failure of the step's code its last, and `--retry-after` or `retry_after_seconds` has the engine wait that long before the retry. A sleep is `step --sleep SECONDS NAME` or `step(name, sleep_seconds=N)`: the run waits in the engine, and the code goes on in a later turn. A step whose failure is final raises `StepFailed` (Python) or returns 75 (bash). Code that lets it through, or returns that 75, fails the run with that step's error, and any other failure of `main` is a failure of the body, retried by the policy. The functions in [`crates/ironflowx-behaviors/tests/behaviors/executors/`](../crates/ironflowx-behaviors/tests/behaviors/executors/) are complete examples. Each executor logs one line per event to stderr, `executor: claimed <lease>`, `executor: conflict: <message>` and so on.
 
-On SIGTERM, bash stops every process the turn started, each once the processes it started have ended, and waits for them to end. Python raises `Stopping` in the step, which must end any process it started. With no run held, each gives up the claim it waits on and exits at once, and releases a claim that was answered as the signal came. On a drain each logs the refusal and exits 0, since it holds no run when it claims, and whatever started the executor starts it again.
+On SIGTERM, and in bash on SIGHUP too, the executor stops its turn and gives the run back. Bash stops every process the turn started, each once the processes it started have ended, and waits for them to end. Python raises `Stopping` in the step, which must end any process it started. With no run held, each gives up the claim it waits on and exits at once, and releases a claim that was answered as the signal came. On a drain each logs the refusal and exits 0, since it holds no run when it claims, and whatever started the executor starts it again.
 
 ## The executor test kit
 

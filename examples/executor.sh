@@ -18,7 +18,7 @@
 # shares this script's names: a function it defines under one of them, as `step`, `call` or
 # `log`, is replaced.
 # IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
-# for the CLI. Besides bash and jq it needs ps and pgrep.
+# for the CLI. Besides bash and jq it needs ps.
 #
 # With no argument it is a kit subject, for `ironflowx kit -- examples/executor.sh`
 # (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -194,21 +194,45 @@ ended() {
   exit 0
 }
 
+# The processes $1 started that have not ended, one a line. ps lists a process that is exiting
+# until it has ended; macOS's pgrep leaves it out (ironflow#80).
+started_by() {
+  local pid ppid stat
+  ps -A -o pid=,ppid=,stat= | while read -r pid ppid stat; do
+    case $stat in Z*) continue ;; esac
+    [ "$ppid" != "$1" ] || echo "$pid"
+  done
+}
+
+# Sends process $1 SIGSTOP until it holds: macOS loses one that lands while the process is still
+# starting its program. One that has ended, or is exiting (E, on macOS), starts no other process.
+freeze() {
+  while kill -STOP "$1" 2>/dev/null; do
+    case $(ps -o stat= -p "$1" 2>/dev/null) in '' | [TtZ]* | *E*) return 0 ;; esac
+    sleep 0.05
+  done
+  return 1
+}
+
 # Stops a process and every process under it, each frozen first so that it starts no other. Each
 # is sent SIGTERM once the processes under it have ended, its parent still frozen, so that none
 # outlives its parent: in launchd's session, where launchd's jobs run, macOS counts a process
 # that ends after its parent as one leaving the group, and with a process of the group frozen it
-# then sends the whole group, this executor too, SIGHUP (ironflow#69). Returns once all but $1
-# have ended.
+# then sends the whole group, this executor too, SIGHUP (ironflow#69). The processes under it are
+# listed again until none is left. Returns once all but $1 have ended.
 stop_tree() {
   local child children
-  kill -STOP "$1" 2>/dev/null || return 0
-  children=$(pgrep -P "$1")
-  for child in $children; do
-    stop_tree "$child"
-  done
-  for child in $children; do
-    until gone "$child"; do sleep 0.1; done
+  freeze "$1" || return 0
+  while
+    children=$(started_by "$1")
+    [ -n "$children" ]
+  do
+    for child in $children; do
+      stop_tree "$child"
+    done
+    for child in $children; do
+      until gone "$child"; do sleep 0.1; done
+    done
   done
   kill -TERM "$1" 2>/dev/null
   kill -CONT "$1" 2>/dev/null
@@ -305,7 +329,7 @@ turn() {
 # turn runs in the background, so that SIGTERM stops it, and whatever it runs, wherever it is.
 perform() {
   local pid='' stop=''
-  trap 'stop=1; [ -z "$pid" ] || stop_turn "$pid"' TERM
+  trap 'stop=1; [ -z "$pid" ] || stop_turn "$pid"' TERM HUP
   turn "$1" &
   pid=$!
   [ -z "$stop" ] || stop_turn "$pid"
@@ -331,7 +355,9 @@ heartbeat() {
 stopping=
 run_pid=
 claim_pid=
-trap 'stopping=1; kill $run_pid $claim_pid 2>/dev/null' TERM INT
+# SIGHUP stops it too: a terminal sends one when it closes, and macOS can while the turn's
+# processes are being stopped (`stop_tree`).
+trap 'stopping=1; kill $run_pid $claim_pid 2>/dev/null' TERM INT HUP
 while [ -z "$stopping" ]; do
   log claiming
   claim_run || {
