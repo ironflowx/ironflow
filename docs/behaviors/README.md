@@ -79,7 +79,7 @@ That thread also prints. The last line of a hung log was the last one printed, a
 | A started binary's output | Its stdout and its stderr each go to a temporary file, which is close-on-exec from its open. `Served` reads the whole lines of stderr as the file grows, and waits on no other process |
 | Teardown | The After hook of `executors.feature` kills the executors and stops the engine on a thread of its own, and waits 90 seconds at most. A wait that runs out fails with the scenario and what it waited for, and kills what the teardown had not come to reap. The engine starts on the thread that runs the scenarios, so one thread starts every process of the feature. Each probe of its readiness is on a thread of its own, so a probe that waits for an answer holds no other scenario |
 | The socket probes | `GET /ready` and the JSON post connect, write and read with a bound of 30 seconds, and one that runs out says what it asked and of which address |
-| Calls and commands | A scenario step's call to the engine has 30 seconds, in every feature: through the client (`client` in `binary.rs`) and through the Connect clients of `serve.feature`. A command that answers and exits has 60, and its output goes to files as an engine's does. Those are each command of `cli.feature`, `describe`, `seed generate`, `recover-key` and a `serve` that must refuse. One that outlasts its bound is killed and fails by its name |
+| Calls and commands | A scenario step's call to the engine has 30 seconds, in every feature: through the client (`client` in `binary.rs`) and through the Connect clients of `serve.feature`. A command that answers and exits has 60, and its output goes to files as an engine's does. Those are each command of `cli.feature`, `describe`, `seed generate`, `recover-key` and a `serve` that must refuse. One that outlasts its bound is killed and fails by its name. A call of `executors.feature` that fails says how long it took, the longest its task went without running, whether the engine runs, and the end of the engine's log; none is sent again ([#89](https://github.com/ironflowx/ironflow/issues/89)) |
 | A run of the feature | Each run of `executors.feature`, one per executor, has 10 minutes, kept by a thread outside the runtime (`watchdog.rs`). When they run out it prints the run and the scenarios begun and not finished, kills the engines and executor groups they started, and exits 1. No scenario step reaps an executor: one that has exited or was killed is seen and left until the teardown, which takes each process off the watchdog's list before it reaps it. So nothing kills an ID that another process may have by then |
 | An engine that is gone | A stop that finds its engine exited, before the stop or between two of its probes, fails with the exit status and the end of the engine's log, searched for keys first |
 | CI | The `test` job has `timeout-minutes: 45` |
@@ -102,9 +102,34 @@ BEHAVIORS_TAG=@XTR RUNS=200 P=4 vendor/foundation/ci/stable.sh ironflowx-behavio
 | After | 200, 50 of them as a job of launchd | All passed |
 | After the second review's fixes, which changed the teardown | 100 | All passed |
 
-One run failed between the two, and it was no hang. After 62 passes on the commit before the last, the Bash run of XTR-002 timed out. The killed executor's run kept its first lease for 150 seconds, so the second executor never claimed it. The failure printed only the run, and the executors' logs went with the scenario's directory, so its cause is not known ([issue #75](https://github.com/ironflowx/ironflow/issues/75)). Since then a wait on an executor that runs out prints each executor's state and log. The failure did not come back in the 300 runs since, nor in 400 runs of XTR-002 alone, 32 at once.
+One run failed between the two, and it was no hang: the Bash run of XTR-002 timed out ([below](#a-run-of-xtr-002-that-no-executor-claimed)).
 
 **What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover.
+
+## A run of XTR-002 that no executor claimed
+
+For [issue #75](https://github.com/ironflowx/ironflow/issues/75): once, on 2026-12-09, after 62 passes on `2326f23`, the Bash run of XTR-002 timed out. The killed executor's run kept its first lease for 150 seconds, so the second executor never claimed it. The failure printed only the run, and the executors' logs went with the scenario's directory. Since then a wait on an executor that runs out prints each executor's state and log.
+
+**The cause was not found.** It has not come back, in the runs below or in the 700 before them (300 of the feature and 400 of XTR-002 alone). What was looked at:
+
+| Candidate | Finding |
+|---|---|
+| `ps` gave `executor.sh` an empty answer before a claim | It fits: the script took an empty answer for its own process being gone, and exited 1 with nothing logged. With a `ps` made to fail once, the script of `2326f23` does that. The real `ps` answered each of 490,000 asks under load, so nothing shows that it happened |
+| A teardown's SIGKILL reached the executor by a process ID used again | Very unlikely: XTR-007 reaped its executor and its teardown signalled the ID after, but the IDs would have had to wrap round and land on that executor within one scenario |
+| The claim hung, or the engine missed the run | Read in the code, not run: the CLI gives each call 30 seconds, and each claim reads the store afresh, so several claims in a row would have had to miss it |
+
+**What holds now.** A claim no longer asks `ps` ([#64](https://github.com/ironflowx/ironflow/issues/64)), and no scenario step reaps an executor. In a turn, `executor.sh` asks `ps` again when it answers nothing for a process that still takes signals, and an executor that its turn's end stops logs the turn's status. `executor_sh_asks_again_when_ps_fails`, in `ironflowx-bin/tests/kit.rs`, runs the kit with a `ps` that fails the first time it is asked about each process.
+
+**What the repeats showed**, on the same Mac:
+
+| Commit | Runs | Result |
+|---|---|---|
+| `320fcec`, with the change to `executor.sh` | 400 of XTR-002, 32 at once | All passed |
+| `320fcec` | 50 of the feature, 4 at once, as a job of launchd | Stopped at run 25: a `GetRun` in the Python run failed with `the engine did not answer: unavailable`, another failure ([#89](https://github.com/ironflowx/ironflow/issues/89)) |
+| `2e28dd2`, where a failed call says more | 125 of the feature, 4 at once, 50 of them as a job of launchd | All passed |
+| `9e0915d`, with `executor.py`'s SIGTERM change ([#91](https://github.com/ironflowx/ironflow/pull/91)) | 75 of the feature, 4 at once | All passed |
+
+These runs came before the binary's timer driver ([#81](https://github.com/ironflowx/ironflow/issues/81)) and before the feature ran with release 0.5's executors ([#83](https://github.com/ironflowx/ironflow/issues/83)). Release 0.5's `executor.sh` still takes an empty answer of `ps` for its own end, before a claim too, and its copy must stay as tagged. A failure like #75's at a later commit reopens it, and its output says which executor, and how it ended.
 
 ## Conventions
 

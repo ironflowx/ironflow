@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cucumber::gherkin::Scenario;
 use cucumber::writer::Stats as _;
@@ -15,7 +15,7 @@ use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
 use ironflowx_proto::{
     Call, Client, CreateKeyRequest, EmitRequest, GetRunJournalRequest, GetRunRequest, JournalEntry,
-    JournalKind, ListRunsRequest, Operations as _, PutFunctionRequest, Run, RunStatus,
+    JournalKind, ListRunsRequest, OpError, Operations as _, PutFunctionRequest, Run, RunStatus,
     StartRunRequest,
 };
 use rustix::process::{
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 use super::binary::{Served, admin_key, client, command, ready_at};
 use super::output::Audit;
-use super::wait::{poll, within};
+use super::wait::{poll, timed, within};
 use super::watchdog::{Begun, Started, Watchdog};
 
 /// Longer than a lapsed 60-second lease and a claim's 20-second wait.
@@ -45,7 +45,7 @@ const SEEN: WaitIdOptions = WaitIdOptions::EXITED
     .union(WaitIdOptions::NOHANG)
     .union(WaitIdOptions::NOWAIT);
 
-/// Whether the executor `pid` runs, and how it ended if it does not.
+/// Whether the process `pid`, a child, runs, and how it ended if it does not.
 fn state(pid: Pid) -> String {
     match waitid(WaitId::Pid(pid), SEEN | WaitIdOptions::STOPPED) {
         Ok(None) => "running".to_owned(),
@@ -210,6 +210,37 @@ impl Executors {
         text
     }
 
+    /// The answer to the call `what`. One that fails says what its error does not (#89): how long
+    /// it took, whether another scenario held the thread, and what the engine did meanwhile.
+    async fn call<T>(&self, what: &str, call: impl Future<Output = Result<T, OpError>>) -> T {
+        let (answer, took, held) = timed(call).await;
+        answer.unwrap_or_else(|e| {
+            self.audit.op_error(&e);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            panic!(
+                "{what} failed after {took:?}, at {} ms since 1970, and its task once went {held:?} \
+                 without running: {e:?}{}",
+                now.as_millis(),
+                self.engine_report()
+            )
+        })
+    }
+
+    /// Whether the engine runs, and the end of its log, searched for keys first.
+    fn engine_report(&self) -> String {
+        let Some(served) = &self.served else {
+            return "\nno engine is served".to_owned();
+        };
+        let log = served.log();
+        self.audit.diagnostics(log.as_bytes(), "serve stderr");
+        let lines: Vec<_> = log.lines().collect();
+        let end = lines[lines.len().saturating_sub(40)..].join("\n");
+        format!(
+            "\nthe engine, {}, its log ends:\n{end}",
+            state(served.pid())
+        )
+    }
+
     /// The lines the function wrote.
     fn lines(&self) -> Vec<String> {
         match std::fs::read_to_string(self.dir.path().join("lines")) {
@@ -270,10 +301,9 @@ impl Executors {
             run_timeout_seconds: None,
             step_timeout_seconds: None,
         };
-        self.client()
-            .put_function(&self.admin(), request)
-            .await
-            .unwrap();
+        let (client, admin) = (self.client(), self.admin());
+        self.call("PutFunction", client.put_function(&admin, request))
+            .await;
     }
 
     fn go(&self) {
@@ -293,8 +323,9 @@ impl Executors {
             run_id,
             ..Default::default()
         };
-        let journal = self.client().get_run_journal(&self.admin(), request).await;
-        journal.unwrap().entries
+        let (client, admin) = (self.client(), self.admin());
+        let journal = client.get_run_journal(&admin, request);
+        self.call("GetRunJournal", journal).await.entries
     }
 
     async fn get_run(&self) -> Run {
@@ -303,7 +334,8 @@ impl Executors {
             run_id,
             ..GetRunRequest::default()
         };
-        self.client().get_run(&self.admin(), request).await.unwrap()
+        let (client, admin) = (self.client(), self.admin());
+        self.call("GetRun", client.get_run(&admin, request)).await
     }
 
     /// The run, once it has ended.
@@ -469,7 +501,10 @@ async fn execute_key(w: &mut Executors) {
         label: None,
         if_label_absent: false,
     };
-    let created = w.client().create_key(&w.admin(), request).await.unwrap();
+    let (client, admin) = (w.client(), w.admin());
+    let created = w
+        .call("CreateKey", client.create_key(&admin, request))
+        .await;
     w.execute = created.key.expose().to_owned();
     w.audit.remember(&w.execute);
 }
@@ -508,12 +543,13 @@ async fn emit(w: &mut Executors) {
         version: None,
         idempotency_key: None,
     };
-    let emitted = w.client().emit(&w.admin(), request).await.unwrap();
+    let (client, admin) = (w.client(), w.admin());
+    let emitted = w.call("Emit", client.emit(&admin, request)).await;
     let request = ListRunsRequest {
         event_id: Some(emitted.event_id.to_string()),
         ..ListRunsRequest::default()
     };
-    let page = w.client().list_runs(&w.admin(), request).await.unwrap();
+    let page = w.call("ListRuns", client.list_runs(&admin, request)).await;
     let [run] = &page.runs[..] else {
         panic!("one run: {page:?}")
     };
@@ -526,7 +562,8 @@ async fn start(w: &mut Executors) {
         input: Some(br#"{"id": 7}"#.to_vec()),
         idempotency_key: None,
     };
-    let started = w.client().start_run(&w.admin(), request).await.unwrap();
+    let (client, admin) = (w.client(), w.admin());
+    let started = w.call("StartRun", client.start_run(&admin, request)).await;
     w.run = Some(started.run_id.to_string());
 }
 
