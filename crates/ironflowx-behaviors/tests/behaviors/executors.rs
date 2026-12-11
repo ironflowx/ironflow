@@ -1,5 +1,6 @@
-//! `executors.feature` on the `ironflowx` binary: each reference executor in `examples/`, run as a
-//! child process in a process group of its own, performs `executors/order.sh` or `order.py`.
+//! `executors.feature` on the `ironflowx` binary: each reference executor, today's in `examples/`
+//! and release 0.5's in `ci/fixtures/executors-v0.5/`, run as a child process in a process group of
+//! its own, performs `executors/order.sh` or `order.py`.
 
 use std::fmt;
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cucumber::gherkin::Scenario;
 use cucumber::writer::Stats as _;
 use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
@@ -26,9 +28,6 @@ use super::binary::{Served, admin_key, client, command, ready_at};
 use super::output::Audit;
 use super::wait::{poll, timed, within};
 use super::watchdog::{Begun, Started, Watchdog};
-
-/// How many scenarios run with each executor.
-pub const RUNS: usize = 6;
 
 /// Longer than a lapsed 60-second lease and a claim's 20-second wait.
 const LATE: Duration = Duration::from_secs(150);
@@ -59,23 +58,73 @@ fn state(pid: Pid) -> String {
     }
 }
 
-const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+/// The repository's root.
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/behaviors/executors");
 
+/// A reference executor: today's, in `examples/`, or release 0.5's, byte for byte as its tag has
+/// it, which proves that an executor written for 0.5 still works (TMR-9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Language {
+pub enum Executor {
     Bash,
     Python,
+    BashV05,
+    PythonV05,
 }
 
 /// The reference executors: the feature runs once with each.
-pub const LANGUAGES: [Language; 2] = [Language::Bash, Language::Python];
+pub const EXECUTORS: [Executor; 4] = [
+    Executor::Bash,
+    Executor::Python,
+    Executor::BashV05,
+    Executor::PythonV05,
+];
 
-impl Language {
-    fn files(self) -> (&'static str, &'static str) {
+fn tagged(scenario: &Scenario, tag: &str) -> bool {
+    scenario.tags.iter().any(|t| t == tag)
+}
+
+impl Executor {
+    /// The executor and the function it performs.
+    fn files(self) -> (PathBuf, PathBuf) {
+        let (executor, function) = match self {
+            Self::Bash => ("examples/executor.sh", "order.sh"),
+            Self::Python => ("examples/executor.py", "order.py"),
+            Self::BashV05 => ("ci/fixtures/executors-v0.5/executor.sh", "order.sh"),
+            Self::PythonV05 => ("ci/fixtures/executors-v0.5/executor.py", "order.py"),
+        };
+        (
+            Path::new(ROOT).join(executor),
+            Path::new(FUNCTIONS).join(function),
+        )
+    }
+
+    /// The scenario written for this executor's release that it leaves out here, and why.
+    fn left_out(self) -> Option<(&'static str, &'static str)> {
+        (self == Self::BashV05 && cfg!(target_os = "macos")).then_some((
+            "XTR-007",
+            "on macOS a stop can end release 0.5's executor.sh with SIGHUP before it gives its run \
+             back, which #69 and #80 fixed in today's and its copy must keep",
+        ))
+    }
+
+    /// Whether this executor performs `scenario`: a 0.5 one, those of the releases it knew.
+    pub fn performs(self, scenario: &Scenario) -> bool {
         match self {
-            Self::Bash => ("executor.sh", "order.sh"),
-            Self::Python => ("executor.py", "order.py"),
+            Self::Bash | Self::Python => true,
+            Self::BashV05 | Self::PythonV05 => {
+                (tagged(scenario, "release-0.4") || tagged(scenario, "release-0.5"))
+                    && !self.left_out().is_some_and(|(id, _)| tagged(scenario, id))
+            }
+        }
+    }
+
+    /// How many scenarios run with this executor, written here so that none goes unnoticed.
+    pub fn runs(self) -> usize {
+        match self {
+            Self::Bash | Self::Python | Self::PythonV05 => 6,
+            Self::BashV05 if cfg!(target_os = "macos") => 5,
+            Self::BashV05 => 6,
         }
     }
 }
@@ -83,7 +132,7 @@ impl Language {
 #[derive(World)]
 #[world(init = Self::new)]
 pub struct Executors {
-    language: Language,
+    executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
     executors: Vec<Child>,
@@ -101,7 +150,7 @@ pub struct Executors {
 impl fmt::Debug for Executors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Executors")
-            .field("language", &self.language)
+            .field("executor", &self.executor)
             .field("pay", &self.pay)
             .field("run", &self.run)
             .finish_non_exhaustive()
@@ -111,7 +160,7 @@ impl fmt::Debug for Executors {
 impl Executors {
     fn new() -> Self {
         Self {
-            language: Language::Bash,
+            executor: Executor::Bash,
             served: None,
             executors: Vec::new(),
             dir: tempfile::tempdir().unwrap(),
@@ -207,7 +256,7 @@ impl Executors {
 
     /// Starts one more executor, logging to `executor-<n>.log`.
     fn spawn(&mut self) {
-        let (executor, function) = self.language.files();
+        let (executor, function) = self.executor.files();
         let n = self.executors.len();
         let log = File::create(self.dir.path().join(format!("executor-{n}.log"))).unwrap();
         let binary = command();
@@ -215,8 +264,8 @@ impl Executors {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![bin_dir];
         paths.extend(std::env::split_paths(&path));
-        let mut cmd = Command::new(Path::new(EXAMPLES).join(executor));
-        cmd.arg("order@v1").arg(Path::new(FUNCTIONS).join(function));
+        let mut cmd = Command::new(executor);
+        cmd.arg("order@v1").arg(function);
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("IRONFLOWX_") {
                 cmd.env_remove(name);
@@ -655,14 +704,14 @@ fn holds(w: &mut Executors, text: String) {
 }
 
 /// Runs `executors.feature` with one executor: whether a scenario failed, and how many passed.
-pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) {
-    let watchdog = Watchdog::start(format!("executors.feature ({language:?})"), FEATURE);
+pub async fn run(parser: super::Unescaped, executor: Executor) -> (bool, usize) {
+    let watchdog = Watchdog::start(format!("executors.feature ({executor:?})"), FEATURE);
     let scenarios = watchdog.scenarios();
     let writer = Executors::cucumber::<&str>()
         .max_concurrent_scenarios(super::adapter::BINARIES)
         .with_parser(parser)
         .before(move |feature, _, scenario, world| {
-            world.language = language;
+            world.executor = executor;
             let file = feature.path.as_deref().and_then(Path::file_name);
             world.begun = Some(scenarios.begin(format!(
                 "{} ({}:{})",
@@ -685,7 +734,14 @@ pub async fn run(parser: super::Unescaped, language: Language) -> (bool, usize) 
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../docs/behaviors/executors.feature"
             ),
-            |feature, _, scenario| super::adapter::tagged(feature, scenario),
+            move |feature, _, scenario| {
+                let taken = super::adapter::tagged(feature, scenario);
+                let left_out = executor.left_out();
+                if let Some((id, why)) = left_out.filter(|(id, _)| taken && tagged(scenario, id)) {
+                    println!("executors.feature ({executor:?}) leaves out {id}: {why}");
+                }
+                taken && executor.performs(scenario)
+            },
         )
         .await;
     let passed = writer.scenarios_stats().passed;

@@ -74,7 +74,8 @@ jobs:
       - run: cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 
   # The vendored copies of foundation's files match foundation at the pinned version's tag, and the
-  # reference executors are the files ironflow#64 merged, with ironflow#80 and #75 (OPR-9).
+  # reference executors are the files ironflow#64 merged, with ironflow#80 and #75 (OPR-9), and the
+  # 0.5 ones those of v0.5.0 (TMR-9).
   vendored:
     runs-on: ubuntu-latest
     steps:
@@ -83,9 +84,11 @@ jobs:
       - run: ci/executors.sh
       - name: executors rejects changed executors
         run: |
-          ci/must-reject.sh "executors: ci/fixtures/executors/executor.sh differs" \
-            "executors: ci/fixtures/executors/executor.py differs" -- \
-            ci/executors.sh ci/fixtures/executors
+          ci/must-reject.sh "executors: ci/fixtures/executors/executor.sh differs from today's" \
+            "executors: ci/fixtures/executors/executor.py differs from today's" \
+            "executors: ci/fixtures/executors/executor.sh differs from release 0.5's" \
+            "executors: ci/fixtures/executors/executor.py differs from release 0.5's" -- \
+            ci/executors.sh ci/fixtures/executors ci/fixtures/executors
       - name: vendored rejects a changed copy
         run: |
           printf 'changed\n' >>vendor/foundation/docs/behaviors/events.feature

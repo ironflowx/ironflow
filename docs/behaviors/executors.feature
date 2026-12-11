@@ -1,10 +1,11 @@
-# The reference executors in release 0.4, each run as a child process against
-# the binary: what the executor test kit does not check of them. That is an
-# event's run, the executor's process killed alone, the engine's own crash,
-# the failure a step's code reports, a stop and a refused output. The kit
-# checks the rest (../executors.md, "The executor test kit"), so XTR-004,
-# XTR-006, XTR-008 and XTR-010 are retired. Conventions: README.md. The loop
-# they implement: ../executors.md.
+# The reference executors, today's and release 0.5's, each run as a child
+# process against the binary: what the executor test kit does not check of
+# them. That is an event's run, the executor's process killed alone, the
+# engine's own crash, the failure a step's code reports, a stop and a refused
+# output. The kit checks the rest (../executors.md, "The executor test kit"),
+# so XTR-004, XTR-006, XTR-008 and XTR-010 are retired. Release 0.5's run the
+# scenarios of the releases it knew. Conventions: README.md. The loop they
+# implement: ../executors.md.
 
 @XTR
 Feature: An executor in any language

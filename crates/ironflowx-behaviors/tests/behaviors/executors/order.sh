@@ -1,7 +1,7 @@
-# The function of executors.feature, for examples/executor.sh: steps "reserve", "pay" and
-# "notify", each writing a line to $XTR_DIR/lines. XTR_PAY says what "pay" does besides: "wait"
-# waits for $XTR_DIR/go after the line, "fail" fails, and "large" prints more than a step's output
-# may hold.
+# The function of executors.feature, for examples/executor.sh and release 0.5's, whose `step`
+# takes no option but --once: steps "reserve", "pay" and "notify", each writing a
+# line to $XTR_DIR/lines. XTR_PAY says what "pay" does besides: "wait" waits for $XTR_DIR/go after
+# the line, "fail" fails, and "large" prints more than a step's output may hold.
 
 line() { echo "$1" >>"$XTR_DIR/lines"; }
 
