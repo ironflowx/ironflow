@@ -430,11 +430,18 @@ async fn overdue(rebuild: bool) {
     }
 
     let opened = now();
-    let mut host = data.serve(None);
+    // Held before its second append, the host shows what its first record fired. Two records may
+    // carry one time, which the ledger only keeps from going back.
+    let mut host = data.serve(Some((FaultPoint::BeforeAppend, 2)));
     let door = Door::of(&mut host, &data.seed).await;
+    block_in_place(|| host.at(FaultPoint::BeforeAppend));
     let ended = |seen: &Seen| seen.run.ended_at.is_some();
+    let first = door.look_at(&runs).await;
+    let fired = first.iter().filter(|seen| ended(seen)).count();
+    assert_eq!(fired, BATCH, "the runs of the first record");
+    host.release();
     let after = door.look_until(&runs, "timed out", WAIT, ended).await;
-    let mut records: BTreeMap<i64, usize> = BTreeMap::new();
+    kept(&first, &after);
     for seen in &after {
         assert!(
             matches!(
@@ -452,15 +459,7 @@ async fn overdue(rebuild: bool) {
             "fired {} ms after the open",
             at - opened
         );
-        *records.entry(at).or_default() += 1;
     }
-    // The second record is decided once the first, 500 runs, is on disk: milliseconds later.
-    let sizes: Vec<_> = records.into_values().collect();
-    assert_eq!(
-        sizes,
-        [BATCH, RUNS - BATCH],
-        "the runs of each record, by its time"
-    );
     assert_eq!(door.failure_events().await.len(), RUNS, "one event a run");
 
     let wait = WAIT + Duration::from_secs(LEASE_SECONDS.into());
