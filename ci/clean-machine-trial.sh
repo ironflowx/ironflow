@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Usage: ci/clean-machine-trial.sh <ironflowx> [<functions-dir>]
-# The clean-machine trial (#35, #47): with the released binary, bash, jq and python3 and nothing
-# else, a three-step function runs with each reference executor, and again with the executor, then
-# the engine, killed with SIGKILL during step 2. Each run must complete, and no step with a
-# recorded outcome may run again: each step's work happens once, but step 2's twice after the
-# executor's kill, since it had none. The function is executors.feature's, from <functions-dir>
-# (default: its directory in crates/ironflowx-behaviors), which stands in for the fixture.
+# The clean-machine trial (#35, #47, #85): with the released binary, bash, jq and python3 and
+# nothing else, a three-step function runs with each reference executor, and again with the
+# executor, then the engine, killed with SIGKILL during step 2. Each run must complete, and no step
+# with a recorded outcome may run again: each step's work happens once, but step 2's twice after the
+# executor's kill, since it had none. Then the timers: with each executor a run sleeps and a step
+# times out, and with none a run times out. The functions, but the one that sleeps, are
+# executors.feature's, from <functions-dir> (default: its directory in crates/ironflowx-behaviors),
+# which stands in for the fixture.
 # ci/README.md, "Releases", says how to run it on a fresh machine.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -101,11 +103,23 @@ listening() {
 
 ready() { "$bin" whoami --url "$url" --key-file "$dir/data/admin.key"; }
 
+# A fresh engine in $root/$1, its admin flags and an executor's key.
+engine() {
+  dir=$root/$1
+  mkdir "$dir"
+  serve 127.0.0.1:0
+  until_ok "listening line" 20 listening
+  until_ok "ready engine" 20 ready
+  admin=(--url "$url" --key-file "$dir/data/admin.key")
+  key=$("$bin" keys create "${admin[@]}" --scopes execute | jq -r .key)
+}
+
+# An executor of function $1, whose code is $2.sh or $2.py.
 executor() {
   local cmd
   case $lang in
-  sh) cmd=(bash "$repo/examples/executor.sh" order@v1 "$functions/order.sh") ;;
-  py) cmd=(python3 "$repo/examples/executor.py" order@v1 "$functions/order.py") ;;
+  sh) cmd=(bash "$repo/examples/executor.sh" "$1@v1" "$2.sh") ;;
+  py) cmd=(python3 "$repo/examples/executor.py" "$1@v1" "$2.py") ;;
   esac
   # 10-second leases: a killed executor's run is claimed again 10 seconds on.
   # In the environment, not on the supervisor's command line, where ps would show the key.
@@ -122,38 +136,40 @@ ended() {
   [ "$status" = completed ] || [ "$status" = failed ]
 }
 
+gone() { ! kill -0 -- "-$1" 2>/dev/null; }
+
+# Kills the group $1 with SIGKILL, and waits for all of it, not its leader alone: an engine still
+# dying holds its address.
+crash() {
+  kill -KILL -- "-$1"
+  wait "$1" 2>/dev/null || true
+  until_ok "end of the killed processes" 20 gone "$1"
+}
+
 # One trial: executor $1 (sh or py), and SIGKILL to $2 (nothing, executor or engine) in step 2.
 trial() {
   lang=$1
   label="$1, $2 killed"
-  dir=$root/$1-$2
   pay=
   [ "$2" = nothing ] || pay="wait"
-  mkdir "$dir"
+  engine "$1-$2"
   : >"$dir/lines"
-  serve 127.0.0.1:0
-  until_ok "listening line" 20 listening
-  until_ok "ready engine" 20 ready
-  admin=(--url "$url" --key-file "$dir/data/admin.key")
   "$bin" functions put "${admin[@]}" --name order --code v1 >/dev/null
-  key=$("$bin" keys create "${admin[@]}" --scopes execute | jq -r .key)
   run=$("$bin" runs start "${admin[@]}" --function order --input '{"id": 7}' | jq -r .run_id)
-  executor
+  executor order "$functions/order"
   case $2 in
   executor)
     until_ok "step 2" 30 written
     # The executor's whole group, the step it was running too, as a crash of its machine would;
     # once reaped, the group is out of `groups`, whose IDs cleanup kills.
-    kill -KILL -- "-$executor_pid"
-    wait "$executor_pid" 2>/dev/null || true
+    crash "$executor_pid"
     groups=("$serve_pid")
     touch "$dir/go"
-    executor
+    executor order "$functions/order"
     ;;
   engine)
     until_ok "step 2" 30 written
-    kill -KILL -- "-$serve_pid"
-    wait "$serve_pid" 2>/dev/null || true
+    crash "$serve_pid"
     groups=("$executor_pid")
     serve "${url#http://}"
     until_ok "ready engine after the kill" 20 ready
@@ -178,10 +194,113 @@ trial() {
   echo "trial: $label: run $run completed with $output, steps '$lines'"
 }
 
+sleeping() { "$bin" runs explain "${admin[@]}" --run-id "$run" | jq -e '.reason == "sleeping"'; }
+
+# A run that sleeps 5 seconds in step 1 holds no lease meanwhile, and then completes.
+sleep_trial() {
+  lang=$1
+  label="$1, a sleep"
+  pay=
+  engine "$1-sleep"
+  cat >"$dir/nap.sh" <<'E'
+main() {
+  step --sleep 5 nap || return
+  step echo echo '"awake"' || return
+  echo "$REPLY"
+}
+E
+  cat >"$dir/nap.py" <<'E'
+def main(value, step):
+    step("nap", sleep_seconds=5)
+    return step("echo", lambda: "awake")
+E
+  "$bin" functions put "${admin[@]}" --name nap --code v1 >/dev/null
+  run=$("$bin" runs start "${admin[@]}" --function nap | jq -r .run_id)
+  executor nap "$dir/nap"
+  until_ok "sleep of run $run" 20 sleeping
+  ended || true
+  if ! jq -e '.status == "queued" and (has("lease_until") | not)' <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run holds a lease, or is not queued, while it sleeps: $answer"
+    return 1
+  fi
+  until_ok "end of run $run" 30 ended
+  if ! jq -e '.status == "completed" and .output == "awake"' <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run did not complete with \"awake\": $answer"
+    return 1
+  fi
+  # In whole seconds: the sleep began after the run was made.
+  if ! jq -e 'def s: .[0:19] + "Z" | fromdateiso8601; (.ended_at | s) - (.created_at | s) >= 5' \
+    <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run woke before its 5 seconds were up: $answer"
+    return 1
+  fi
+  stop_all
+  echo "trial: $label: run $run slept 5 seconds with no lease and completed"
+}
+
+# Whether every child process that a step of `child` started has ended.
+childless() {
+  local child
+  while read -r child; do
+    case $(ps -o stat= -p "$child" 2>/dev/null) in '' | Z*) ;; *) return 1 ;; esac
+  done <"$dir/children"
+}
+
+# A step with a 2 second timeout and 2 attempts, whose child process sleeps 60 seconds. On this
+# fresh engine the first attempt times out once the engine has been open for its lease's length,
+# 10 seconds.
+step_timeout_trial() {
+  lang=$1
+  label="$1, a step timeout"
+  pay=
+  engine "$1-step-timeout"
+  : >"$dir/children"
+  "$bin" functions put "${admin[@]}" --name child --code v1 --step-timeout-seconds 2 \
+    --max-attempts 2 >/dev/null
+  run=$("$bin" runs start "${admin[@]}" --function child | jq -r .run_id)
+  executor child "$functions/child"
+  until_ok "end of run $run" 20 ended
+  local attempts
+  attempts=$(grep -c . "$dir/children") || true
+  if [ "$attempts" -ne 2 ] ||
+    ! jq -e '.error.code == "ironflowx.step_timed_out"' <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run, after $attempts attempts, did not time out on its second: $answer"
+    return 1
+  fi
+  until_ok "end of the steps' child processes" 5 childless
+  stop_all
+  echo "trial: $label: run $run failed after 2 attempts, and no child process is left"
+}
+
+# A run with a 3 second timeout and no executor.
+run_timeout_trial() {
+  label="a run timeout"
+  engine run-timeout
+  "$bin" functions put "${admin[@]}" --name late --code v1 --run-timeout-seconds 3 >/dev/null
+  run=$("$bin" runs start "${admin[@]}" --function late | jq -r .run_id)
+  until_ok "end of run $run" 10 ended
+  if ! jq -e '.error.code == "ironflowx.run_timed_out"' <<<"$answer" >/dev/null; then
+    echo "trial: $label: run $run did not time out: $answer"
+    return 1
+  fi
+  if ! "$bin" events list "${admin[@]}" --name ironflowx.run.failed |
+    jq -e --arg run "$run" '[.events[].data.run_id] == [$run]' >/dev/null; then
+    echo "trial: $label: run $run has no ironflowx.run.failed event, or more than one"
+    return 1
+  fi
+  stop_all
+  echo "trial: $label: run $run failed with no executor, and left its event"
+}
+
 "$bin" version
 for lang in sh py; do
   for victim in nothing executor engine; do
     trial "$lang" "$victim"
   done
 done
+for lang in sh py; do
+  sleep_trial "$lang"
+  step_timeout_trial "$lang"
+done
+run_timeout_trial
 echo "trial: passed"
