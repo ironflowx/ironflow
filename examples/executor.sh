@@ -33,6 +33,11 @@ if [ $# -eq 1 ] || [ $# -gt 3 ]; then
   echo "usage: executor.sh [NAME@CODE FILE [LEASE_SECONDS]]" >&2
   exit 2
 fi
+# Without ps, `gone` would ask for good.
+command -v ps >/dev/null || {
+  echo "executor: needs ps" >&2
+  exit 2
+}
 if [ $# -eq 0 ]; then
   if [ -z "${IRONFLOWX_FUNCTIONS-}" ]; then
     echo "executor: IRONFLOWX_FUNCTIONS names the pairs a kit subject claims" >&2
@@ -85,10 +90,18 @@ trap 'rm -rf "$tmp"' EXIT
 
 log() { printf 'executor: %s\n' "$*" >&2; }
 
-# Whether process $1 has ended: gone, or a zombie its parent has yet to reap.
+# Whether process $1 has ended: gone, or a zombie its parent has yet to reap. A ps that failed
+# prints nothing either, so it is asked again while the process still takes signals, which a
+# zombie does too (ironflow#75).
 gone() {
-  case $(ps -o stat= -p "$1" 2>/dev/null) in '' | Z*) return 0 ;; esac
-  return 1
+  while :; do
+    case $(ps -o stat= -p "$1" 2>/dev/null) in
+      Z*) return 0 ;;
+      '') kill -0 "$1" 2>/dev/null || return 0 ;;
+      *) return 1 ;;
+    esac
+    sleep 0.1
+  done
 }
 
 # Runs `ironflowx ARGS...`, a call that names a lease: its answer in `answer`, a refusal's message
@@ -211,7 +224,7 @@ started_by() {
 # starting its program. One that has ended, or is exiting (E, on macOS), starts no other process.
 freeze() {
   while kill -STOP "$1" 2>/dev/null; do
-    case $(ps -o stat= -p "$1" 2>/dev/null) in '' | [TtZ]* | *E*) return 0 ;; esac
+    case $(ps -o stat= -p "$1" 2>/dev/null) in [TtZ]* | *E*) return 0 ;; esac
     sleep 0.05
   done
   return 1
@@ -484,6 +497,7 @@ while [ -z "$stopping" ]; do
       log "refused: $message"
     fi
   elif [ "$status" -ne 0 ] && [ "$status" -ne 143 ]; then
+    log "the turn exited with $status"
     exit "$status"
   fi
 done
