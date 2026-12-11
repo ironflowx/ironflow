@@ -10,6 +10,8 @@ mod leak;
 mod process;
 #[path = "server_crash/runs.rs"]
 mod runs;
+#[path = "server_crash/timers.rs"]
+mod timers;
 #[path = "server_crash/workload.rs"]
 mod workload;
 
