@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::fs::File;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -39,6 +40,9 @@ const FEATURE: Duration = Duration::from_secs(600);
 /// How long a scenario's teardown may take: the engine has 30 seconds to be ready, and as long
 /// again to stop.
 const TEARDOWN: Duration = Duration::from_secs(90);
+
+/// How long the plain connection that follows a failed call may take.
+const CONNECT: Duration = Duration::from_secs(5);
 
 /// An executor that has exited or was killed: seen, and not reaped. Until the teardown reaps it,
 /// its ID is its group's and no other's, so no scenario step reaps one.
@@ -224,19 +228,23 @@ impl Executors {
     }
 
     /// The answer to the call `what`. One that fails says what its error does not (#89): how long
-    /// it took, whether another scenario held the thread, and what the engine did meanwhile.
+    /// it took, whether another scenario held the thread, what a plain connection to the engine
+    /// then gives, and what the engine did meanwhile.
     async fn call<T>(&self, what: &str, call: impl Future<Output = Result<T, OpError>>) -> T {
         let (answer, took, held) = timed(call).await;
-        answer.unwrap_or_else(|e| {
-            self.audit.op_error(&e);
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-            panic!(
-                "{what} failed after {took:?}, at {} ms since 1970, and its task once went {held:?} \
-                 without running: {e:?}{}",
-                now.as_millis(),
-                self.engine_report()
-            )
-        })
+        let e = match answer {
+            Ok(answer) => return answer,
+            Err(e) => e,
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let connection = plain_connection(&self.url()).await;
+        self.audit.op_error(&e);
+        panic!(
+            "{what} failed after {took:?}, at {} ms since 1970, and its task once went {held:?} \
+             without running: {e:?}\na plain connection to the engine after it: {connection}{}",
+            now.as_millis(),
+            self.engine_report()
+        )
     }
 
     /// Whether the engine runs, and the end of its log, searched for keys first.
@@ -441,8 +449,32 @@ impl Executors {
     }
 }
 
+/// What a plain connection gives, and the state of an executor, on cases made for each.
+pub async fn fixtures() {
+    connections().await;
+    states();
+}
+
+/// A plain connection to a port that listens, to one that does not, and one that fails as it does
+/// with no local port left: on macOS any connection to port 0 does, and takes up no port.
+async fn connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    assert_eq!(plain_connection(&url).await, "connected");
+    drop(listener);
+    let refused = plain_connection(&url).await;
+    assert!(
+        refused.starts_with("Connection refused (os error "),
+        "{refused}"
+    );
+    if cfg!(target_os = "macos") {
+        let no_port = plain_connection("http://127.0.0.1:0").await;
+        assert_eq!(no_port, "Can't assign requested address (os error 49)");
+    }
+}
+
 /// The state of an executor, on processes made for it.
-pub fn fixtures() {
+fn states() {
     let mut child = Command::new("sleep").arg("600").spawn().unwrap();
     let pid = Pid::from_child(&child);
     let late = Duration::from_secs(10);
@@ -461,6 +493,17 @@ pub fn fixtures() {
     let exited = poll(late, || (state(pid) == "exited with 3").then_some(()));
     assert!(exited.is_some(), "{}", state(pid));
     child.wait().unwrap();
+}
+
+/// What one plain TCP connection to `url` gives: that it connected, or the system's error, which
+/// the client's error leaves out (#89). The wait for it holds no other scenario.
+async fn plain_connection(url: &str) -> String {
+    let address = url.strip_prefix("http://").expect("an http URL").to_owned();
+    match within(CONNECT, move || TcpStream::connect(address)).await {
+        Some(Ok(_)) => "connected".to_owned(),
+        Some(Err(e)) => e.to_string(),
+        None => format!("no answer in {CONNECT:?}"),
+    }
 }
 
 async fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {

@@ -1124,7 +1124,7 @@ async fn main() {
     output::fixtures();
     wait::fixtures().await;
     watchdog::fixtures();
-    executors::fixtures();
+    executors::fixtures().await;
     discover();
     let tag = adapter::tag();
     binary::build();
