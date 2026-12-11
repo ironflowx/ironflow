@@ -141,6 +141,11 @@ pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
+    /// The client of the served engine, one for all its calls, which so share a connection. With
+    /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
+    /// a closed one for 30 seconds (#89). No call here is sent again, but for what hyper does by
+    /// itself: it sends a request again if the connection had closed before the request was sent.
+    client: Option<Client>,
     executors: Vec<Child>,
     dir: TempDir,
     admin: String,
@@ -175,6 +180,7 @@ impl Executors {
         Self {
             executor: Executor::Bash,
             served: None,
+            client: None,
             executors: Vec::new(),
             dir: tempfile::tempdir().unwrap(),
             admin: String::new(),
@@ -202,8 +208,8 @@ impl Executors {
         self.served.as_ref().expect("a served engine").url()
     }
 
-    fn client(&self) -> Client {
-        client(&self.url())
+    fn client(&self) -> &Client {
+        self.client.as_ref().expect("a served engine")
     }
 
     fn admin(&self) -> Call {
@@ -540,6 +546,7 @@ async fn serve(w: &mut Executors, listen: String) {
     w.begun().started(Started::Process(served.pid()));
     let served = w.served.insert(served);
     let url = until("the engine listening", || served.listens()).await;
+    w.client = Some(client(&url));
     let started = Instant::now();
     loop {
         let probed = url.clone();
