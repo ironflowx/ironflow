@@ -462,13 +462,16 @@ pub async fn fixtures() {
 }
 
 /// A plain connection to a port that listens, to one that does not, and one that fails as it does
-/// with no local port left: on macOS any connection to port 0 does, and takes up no port.
+/// with no local port left: on macOS any connection to port 0 does, and takes up no port. The
+/// closed port is an open connection's own end, so nothing else can listen on it meanwhile.
 async fn connections() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let listens = listener.local_addr().unwrap();
+    let url = format!("http://{listens}");
     assert_eq!(plain_connection(&url).await, "connected");
-    drop(listener);
-    let refused = plain_connection(&url).await;
+    let open = TcpStream::connect(listens).unwrap();
+    let closed = format!("http://{}", open.local_addr().unwrap());
+    let refused = plain_connection(&closed).await;
     assert!(
         refused.starts_with("Connection refused (os error "),
         "{refused}"

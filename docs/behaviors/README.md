@@ -133,7 +133,7 @@ These runs came before the binary's timer driver ([#81](https://github.com/ironf
 
 ## A call of `executors.feature` that the engine did not answer
 
-For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client gives that message for every connection it could not make or lost, and leaves out the system's error. A call that times out says `deadline_exceeded` instead.
+For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client gives that message for every connection it could not make, or lost before an answer began, and leaves out the system's error. A call that times out says `deadline_exceeded` instead.
 
 | Sighting | When, in UTC-5 | Cause |
 |---|---|---|
@@ -142,7 +142,7 @@ For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-
 
 **Local ports.** macOS has 16,384 for outgoing connections (49152 to 65535), all programs together, and keeps a closed connection's port for about 30 seconds. The runner made a client, and so a connection, for each call. XTR-002 asks for its run every 100 ms until the killed executor's 60-second lease lapses, which made about 600 of them.
 
-**What holds now.** A failed call still fails its scenario, and its output has what a plain TCP connection to the engine gives right after it: `connected`, or the system's error. Two fixtures at the runner's start check that report, on a port that is closed and, on macOS, on port 0, which fails as a shortage does. Each served engine has one client, which keeps its connection open between calls, and XTR-003's second engine has its own. The runner sends no call again. hyper, under the client, does so by itself if the kept connection had closed before the request was sent.
+**What holds now.** A failed call still fails its scenario, and its output has what a plain TCP connection to the engine gives right after it: `connected`, the system's error, or `no answer in 5s`. The runner's fixtures check that report at its start, on a port that listens, on one that is closed and, on macOS, on port 0, which fails as a shortage does. Each served engine has one client, which keeps its connection open between calls, and XTR-003's second engine has its own. The runner sends no call again. hyper, under the client, does so by itself if the kept connection had closed before the request was sent.
 
 **The proof**, by hand on 2026-12-10, on a Mac with Apple silicon and macOS 27. It is not in CI, since it takes every local port of the machine. While XTR-002 waited for its run, a program opened and closed loopback connections until it got errno 49, after about 16,200 of them:
 
@@ -153,7 +153,7 @@ For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-
 
 So a shortage gives the failure the sightings had, which does not show that it gave either of them.
 
-**Reading the next one.** A failure like it is a new issue, with this output:
+**Reading the next one.** The output now says what both sightings left out, so a failure like them is a new issue, with that output:
 
 | The output shows | Likely cause |
 |---|---|
@@ -164,7 +164,7 @@ So a shortage gives the failure the sightings had, which does not show that it g
 
 The plain connection comes after the failure, so `connected` does not rule out a shortage that has just ended.
 
-**What one client hides.** A fault in how the engine takes connections is not ruled out for the second sighting, and XTR-002 now opens about one connection where it opened 600. The executors still open one for each call, but they send a refused call again, so such a fault would no longer fail the scenario. A suite that passes since this change therefore says little about the second sighting.
+**What one client hides.** A fault in how the engine takes connections is not ruled out for the second sighting, and XTR-002 now opens about one connection where it opened 600. The executors still open one for each call, but they send a refused call again, so such a fault would no longer fail the scenario. Nor would #11's stall in most calls: the host sets no limit on a connection that waits for its next request. A suite that passes since this change therefore says little about the second sighting.
 
 ## Conventions
 
