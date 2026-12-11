@@ -1,6 +1,6 @@
 //! `executors.feature` on the `ironflowx` binary: each reference executor, today's in `examples/`
 //! and release 0.5's in `ci/fixtures/executors-v0.5/`, run as a child process in a process group of
-//! its own, performs `executors/order.sh` or `order.py`.
+//! its own, performs the scenario's function, a `.sh` and a `.py` file in `executors/`.
 
 use std::fmt;
 use std::fs::File;
@@ -15,11 +15,12 @@ use cucumber::{World, given, then, when};
 use ironflowx_core::{Scope, Secret};
 use ironflowx_proto::{
     Call, Client, CreateKeyRequest, EmitRequest, GetRunJournalRequest, GetRunRequest, JournalEntry,
-    JournalKind, ListRunsRequest, OpError, Operations as _, PutFunctionRequest, Run, RunStatus,
-    StartRunRequest,
+    JournalKind, ListRunsRequest, OpError, Operations as _, PutFunctionRequest, RelabelRunRequest,
+    Run, RunStatus, StartRunRequest,
 };
 use rustix::process::{
-    Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, kill_process_group, waitid,
+    Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, kill_process_group,
+    test_kill_process, waitid,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -85,17 +86,17 @@ fn tagged(scenario: &Scenario, tag: &str) -> bool {
 }
 
 impl Executor {
-    /// The executor and the function it performs.
-    fn files(self) -> (PathBuf, PathBuf) {
-        let (executor, function) = match self {
-            Self::Bash => ("examples/executor.sh", "order.sh"),
-            Self::Python => ("examples/executor.py", "order.py"),
-            Self::BashV05 => ("ci/fixtures/executors-v0.5/executor.sh", "order.sh"),
-            Self::PythonV05 => ("ci/fixtures/executors-v0.5/executor.py", "order.py"),
+    /// The executor, and the file of `function`'s code that it performs.
+    fn files(self, function: &str) -> (PathBuf, PathBuf) {
+        let (executor, extension) = match self {
+            Self::Bash => ("examples/executor.sh", "sh"),
+            Self::Python => ("examples/executor.py", "py"),
+            Self::BashV05 => ("ci/fixtures/executors-v0.5/executor.sh", "sh"),
+            Self::PythonV05 => ("ci/fixtures/executors-v0.5/executor.py", "py"),
         };
         (
             Path::new(ROOT).join(executor),
-            Path::new(FUNCTIONS).join(function),
+            Path::new(FUNCTIONS).join(format!("{function}.{extension}")),
         )
     }
 
@@ -122,7 +123,8 @@ impl Executor {
     /// How many scenarios run with this executor, written here so that none goes unnoticed.
     pub fn runs(self) -> usize {
         match self {
-            Self::Bash | Self::Python | Self::PythonV05 => 6,
+            Self::Bash | Self::Python => 9,
+            Self::PythonV05 => 6,
             Self::BashV05 if cfg!(target_os = "macos") => 5,
             Self::BashV05 => 6,
         }
@@ -141,7 +143,14 @@ pub struct Executors {
     execute: String,
     /// What "pay" does besides writing its line: `XTR_PAY`.
     pay: &'static str,
+    /// The function the executors claim, and the file of its code.
+    function: String,
+    file: &'static str,
+    /// The lease the executors ask for; none is the engine's 60 seconds.
+    lease_seconds: Option<u32>,
     run: Option<String>,
+    /// When the last `When` ended, which a `Then`'s seconds count from.
+    since: Instant,
     audit: Audit,
     /// The scenario, open to the run's watchdog until the World is dropped.
     begun: Option<Begun>,
@@ -167,7 +176,11 @@ impl Executors {
             admin: String::new(),
             execute: String::new(),
             pay: "",
+            function: "order".into(),
+            file: "order",
+            lease_seconds: None,
             run: None,
+            since: Instant::now(),
             audit: Audit::default(),
             begun: None,
         }
@@ -243,7 +256,18 @@ impl Executors {
 
     /// The lines the function wrote.
     fn lines(&self) -> Vec<String> {
-        match std::fs::read_to_string(self.dir.path().join("lines")) {
+        self.written_to("lines")
+    }
+
+    /// The process IDs of the children that step "work" started.
+    fn children(&self) -> Vec<Pid> {
+        let children = self.written_to("children");
+        let pid = |line: &String| Pid::from_raw(line.parse().unwrap()).unwrap();
+        children.iter().map(pid).collect()
+    }
+
+    fn written_to(&self, file: &str) -> Vec<String> {
+        match std::fs::read_to_string(self.dir.path().join(file)) {
             Ok(text) => text.lines().map(str::to_owned).collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => panic!("{e}"),
@@ -256,7 +280,7 @@ impl Executors {
 
     /// Starts one more executor, logging to `executor-<n>.log`.
     fn spawn(&mut self) {
-        let (executor, function) = self.executor.files();
+        let (executor, function) = self.executor.files(self.file);
         let n = self.executors.len();
         let log = File::create(self.dir.path().join(format!("executor-{n}.log"))).unwrap();
         let binary = command();
@@ -265,7 +289,8 @@ impl Executors {
         let mut paths = vec![bin_dir];
         paths.extend(std::env::split_paths(&path));
         let mut cmd = Command::new(executor);
-        cmd.arg("order@v1").arg(function);
+        cmd.arg(format!("{}@v1", self.function)).arg(function);
+        cmd.args(self.lease_seconds.map(|seconds| seconds.to_string()));
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("IRONFLOWX_") {
                 cmd.env_remove(name);
@@ -291,15 +316,19 @@ impl Executors {
     }
 
     async fn put(&self, max_attempts: Option<u32>) {
+        self.put_with(max_attempts, None).await;
+    }
+
+    async fn put_with(&self, max_attempts: Option<u32>, step_timeout_seconds: Option<u32>) {
         let request = PutFunctionRequest {
-            name: "order".into(),
+            name: self.function.clone(),
             code: "v1".into(),
-            triggers: vec!["order.placed".into()],
+            triggers: vec![format!("{}.placed", self.function)],
             max_attempts,
             first_delay_seconds: None,
             max_delay_seconds: None,
             run_timeout_seconds: None,
-            step_timeout_seconds: None,
+            step_timeout_seconds,
         };
         let (client, admin) = (self.client(), self.admin());
         self.call("PutFunction", client.put_function(&admin, request))
@@ -558,7 +587,7 @@ async fn emit(w: &mut Executors) {
 
 async fn start(w: &mut Executors) {
     let request = StartRunRequest {
-        function: "order".into(),
+        function: w.function.clone(),
         input: Some(br#"{"id": 7}"#.to_vec()),
         idempotency_key: None,
     };
@@ -659,6 +688,168 @@ async fn fails_with_pay(w: &mut Executors) {
 async fn fails_at_limit(w: &mut Executors) {
     let error = w.failed().await;
     assert!(error.message.contains("524288"), "{error:?}");
+}
+
+/// Waits until `seen` holds of the run, `seconds` after the last `When` at the latest.
+async fn run_within(w: &Executors, seconds: u64, what: &str, seen: impl Fn(&Run) -> bool) -> Run {
+    loop {
+        // Before the read, so that a read that took its time is not counted as late.
+        let asked = w.since.elapsed();
+        let run = w.get_run().await;
+        assert!(
+            asked <= Duration::from_secs(seconds),
+            "not {what} within {seconds} seconds: {run:?}{}",
+            w.executor_report()
+        );
+        if seen(&run) {
+            return run;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether the process `pid`, not this one's child, has ended and been reaped.
+fn ended(pid: Pid) -> bool {
+    test_kill_process(pid).is_err()
+}
+
+#[given(
+    regex = r#"^function "(remind)" whose code performs step "load", sleeps 10 seconds in step "nap", then performs step "send", appending each step it performs to a file$"#
+)]
+async fn remind(w: &mut Executors, name: String) {
+    w.function = name;
+    w.file = "remind";
+    w.put(None).await;
+}
+
+#[given(
+    regex = r#"^function "(\w+)"(?: with step_timeout_seconds (\d+) and max_attempts (\d+),)? whose step "work" starts a child that sleeps 60 seconds$"#
+)]
+async fn starts_a_child(w: &mut Executors, name: String, timeout: String, attempts: String) {
+    w.function = name;
+    w.file = "child";
+    w.put_with(attempts.parse().ok(), timeout.parse().ok())
+        .await;
+}
+
+#[given(regex = r#"^a reference executor of "(\w+)@v1"(?: with a (\d+) second lease)? runs$"#)]
+async fn executor_runs(w: &mut Executors, name: String, lease: String) {
+    assert_eq!(name, w.function);
+    w.lease_seconds = lease.parse().ok();
+    w.spawn();
+    let claiming = || w.log(0).contains("executor: claiming").then_some(());
+    until_seen("claiming", || w.executor_report(), claiming).await;
+}
+
+#[given(
+    regex = r#"^a reference executor of "(\w+)@v1" with a (\d+) second lease waits in step "work" of a run$"#
+)]
+async fn waits_in_work(w: &mut Executors, name: String, lease: String) {
+    executor_runs(w, name, lease).await;
+    start(w).await;
+    let child = || w.children().first().copied();
+    until_seen("a child of \"work\"", || w.executor_report(), child).await;
+}
+
+#[when(regex = r#"^a run of "(\w+)" is started$"#)]
+async fn a_run_is_started(w: &mut Executors, name: String) {
+    assert_eq!(name, w.function);
+    start(w).await;
+    w.since = Instant::now();
+}
+
+#[when(regex = r#"^the operator relabels the run to "(\w+)"$"#)]
+async fn relabelled(w: &mut Executors, code: String) {
+    let request = RelabelRunRequest {
+        run_id: w.run.clone().expect("a run"),
+        code,
+        if_unheld: false,
+    };
+    let (client, admin) = (w.client(), w.admin());
+    w.call("RelabelRun", client.relabel_run(&admin, request))
+        .await;
+    w.since = Instant::now();
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds the run reads queued with no lease, and the file shows "(\w+)"$"#
+)]
+async fn reads_asleep(w: &mut Executors, seconds: u64, line: String) {
+    // A run that no executor has claimed yet reads queued too.
+    let asleep = |run: &Run| run.status == RunStatus::Queued && run.execution == 1;
+    let run = run_within(w, seconds, "asleep", asleep).await;
+    assert_eq!(run.lease_until, None, "{run:?}");
+    assert_eq!(run.step.as_deref(), Some("nap"), "{run:?}");
+    assert_eq!(w.lines(), [line]);
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds the run completes, and the file shows "(\w+)" once and "(\w+)" once$"#
+)]
+async fn completes_within(w: &mut Executors, seconds: u64, first: String, second: String) {
+    let run = run_within(w, seconds, "completed", |run| run.ended_at.is_some()).await;
+    assert_eq!(run.status, RunStatus::Completed, "{run:?}");
+    assert_eq!(w.lines(), [first, second]);
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds the run reads failed with "([\w.]+)" after (\d+) attempts$"#
+)]
+async fn fails_within(w: &mut Executors, seconds: u64, code: String, attempts: usize) {
+    let run = run_within(w, seconds, "failed", |run| run.ended_at.is_some()).await;
+    assert_eq!(run.status, RunStatus::Failed, "{run:?}");
+    let error = run.error.expect("a failed run's error");
+    assert_eq!(error.code, Some(code), "{error:?}");
+    let failures = w.journal().await;
+    let failures = failures
+        .iter()
+        .filter(|e| matches!(e.kind, JournalKind::StepFailed { .. }));
+    assert_eq!(failures.count(), attempts);
+    assert_eq!(w.children().len(), attempts);
+}
+
+/// The executor ended each at the step's timeout: the log says so before it says that the engine
+/// recorded the timeout, which on a new engine comes a lease's length after its open.
+#[then("no child of the executor is left")]
+async fn no_child_left(w: &mut Executors) {
+    let children = w.children();
+    let left = || children.iter().all(|&pid| ended(pid)).then_some(());
+    until_seen("rid of every child", || w.executor_report(), left).await;
+    let log = w.log(0);
+    let mut events: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            ["timeout", "conflict"]
+                .into_iter()
+                .find(|e| line.contains(e))
+        })
+        .collect();
+    // Two heartbeats at once, the turn's and the timer's, may each be told of one conflict.
+    events.dedup();
+    assert_eq!(
+        events,
+        ["timeout", "conflict", "timeout", "conflict"],
+        "{log}"
+    );
+}
+
+#[then(regex = r"^within (\d+) seconds the child has ended and the executor logs a conflict$")]
+async fn child_ended_within(w: &mut Executors, seconds: u64) {
+    let [child] = w.children()[..] else {
+        panic!("one child: {:?}", w.children())
+    };
+    loop {
+        let asked = w.since.elapsed();
+        if ended(child) && w.log(0).contains("executor: conflict: ") {
+            return;
+        }
+        assert!(
+            asked <= Duration::from_secs(seconds),
+            "no end of the child and no conflict within {seconds} seconds{}",
+            w.executor_report()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// `"a", "b" and "c", once each`, `"a" once, "b" twice and no "c"`: each name with the count after

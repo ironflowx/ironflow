@@ -2,8 +2,8 @@
 # Usage: ci/executors.sh [<dir> [<0.5-dir>]]   (default: examples ci/fixtures/executors-v0.5)
 # OPR-9, the app's half: the reference executors stay byte for byte the files ironflow#64 merged,
 # which made them kit subjects, with the stop of ironflow#80 and the ps checks of ironflow#75 in
-# executor.sh and a SIGTERM that always ends the wait in executor.py, so a change to the step
-# protocol cannot hide in them.
+# executor.sh, a SIGTERM that always ends the wait in executor.py and the step timeout of
+# ironflow#82 in both, so a change to the step protocol cannot hide in them.
 # TMR-9: the 0.5 executors stay byte for byte those of the tag v0.5.0, so what they prove is that
 # an executor written for 0.5 still works.
 # ci/executors.sha256 and ci/executors-v0.5.sha256 hold their digests.

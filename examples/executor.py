@@ -13,11 +13,15 @@ FILE is Python that defines main(input, step), the function's code. `input` is t
 an event's data or a started run's input, and what main returns is the run's output.
 step(name, fn, once=False) performs one step: it returns what fn() returns, the step's output, or
 raises StepFailed with the step's error. With final=True a failure of fn is the step's last, and
-retry_after_seconds=N has the engine wait that long before the retry. step(name, sleep_seconds=N)
-is a sleep: the run waits in the engine, and the code goes on in a later turn. When main lets a
-StepFailed out, the run fails with that step's error. SIGTERM raises Stopping wherever the turn
-is, in a step too: a step that starts processes should end them in a `finally`. IRONFLOWX_URL and
-IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as for the CLI.
+retry_after_seconds=N has the engine wait that long before the retry. At the step's timeout,
+timeout_seconds=N or the function's, TimedOut is raised in fn, and the engine fails the attempt,
+whatever fn does with it. It is raised again every 10 seconds until fn has ended, a `finally` of
+fn's included. While a step has a timeout, SIGALRM and ITIMER_REAL are the executor's.
+step(name, sleep_seconds=N) is a sleep: the run waits in the engine, and the code goes on in a
+later turn. When main lets a StepFailed out, the run fails with that step's error. SIGTERM raises
+Stopping wherever the turn is, in a step too: a step that starts processes should end them in a
+`finally`. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the
+key, as for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
 (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -26,6 +30,7 @@ step script.
 """
 
 import base64
+import calendar
 import http.client
 import json
 import os
@@ -108,12 +113,20 @@ class Stopping(BaseException):
     """SIGTERM arrived."""
 
 
+class TimedOut(BaseException):
+    """A step's deadline passed while its work ran."""
+
+
 class Draining(Exception):
     """A claim was refused because the engine is stopping."""
 
 
 stopping = False
 in_turn = False
+# Doing the work of a step that has a deadline, and whether that has passed: until the work has
+# ended, its cleanup included, only the deadline's own timer interrupts it.
+working = False
+timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
 # The lease of the current turn, and one whose renewal was refused.
@@ -124,7 +137,7 @@ lost = None
 def on_term(signum, frame):
     global stopping, in_turn
     stopping = True
-    if in_turn or claiming:
+    if (in_turn and not timed_out) or claiming:
         in_turn = False
         raise Stopping
 
@@ -132,7 +145,7 @@ def on_term(signum, frame):
 def on_lost(signum, frame):
     """The heartbeat was refused: stop the turn, and the step it runs."""
     global in_turn
-    if in_turn and lost == current:
+    if in_turn and lost == current and not timed_out:
         in_turn = False
         raise Over
 
@@ -151,6 +164,43 @@ def watch(signals):
     while os.read(signals, 1)[0] not in (signal.SIGTERM, signal.SIGINT):
         pass
     interrupt(lambda: stopping)
+
+
+def on_deadline(signum, frame):
+    """The deadline of the step passed: stop its work, unless the turn is stopping already."""
+    global timed_out
+    if working and in_turn:
+        timed_out = True
+        raise TimedOut
+
+
+def until(timestamp):
+    """Seconds from now to a timestamp of the engine's, such as 2026-12-10T21:15:43.044Z."""
+    whole, _, fraction = timestamp.rstrip("Z").partition(".")
+    seconds = calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S"))
+    return seconds + float(f"0.{fraction or 0}") - time.time()
+
+
+def work(fn, deadline):
+    """What fn returns, as JSON. Raises TimedOut in fn once `deadline` has passed, if there is one,
+    and sets `timed_out`, which holds whatever fn then returns or raises. The clock is this
+    machine's: the engine decides when the step has timed out, so a fast clock only ends the work
+    early."""
+    global working
+    if deadline is None:
+        return json.dumps(fn())
+    # For this step alone: the code may have a handler of its own.
+    theirs = signal.signal(signal.SIGALRM, on_deadline)
+    try:
+        working = True
+        # At least a moment: 0 would set no timer. Then every 10 seconds, which is how long the
+        # work has to end: cleanup that waits for good must not hold the executor.
+        signal.setitimer(signal.ITIMER_REAL, max(until(deadline), 0.001), 10)
+        return json.dumps(fn())
+    finally:
+        working = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, theirs or signal.SIG_DFL)
 
 
 def well_formed(method, answer):
@@ -293,17 +343,49 @@ class Turn:
             log(f"conflict: {e}")
             raise Over from None
 
+    def overdue(self, name):
+        """The step's work was ended at its deadline. The engine fails the attempt, with
+        `ironflowx.step_timed_out`: a failure sent before it does would stand in that one's place,
+        so none is sent. It may do so late, up to the lease's length after its own start, so the
+        lease is renewed until the engine says that the execution is over."""
+        global timed_out, working, in_turn
+        log(f"timeout: step {self.position}, {name}")
+        # `working` too: the deadline may have passed just as the work ended.
+        timed_out = working = False
+        if stopping:
+            # SIGTERM came while the work was ending.
+            in_turn = False
+            raise Stopping
+        while True:
+            result = call("Heartbeat", {"leases": [self.lease]})["results"][0]
+            if "error" in result:
+                log(f"{result['error']['kind']}: {result['error']['message']}")
+                raise Over
+            time.sleep(1)
+
     def step(
-        self, name, fn=None, once=False, final=False, retry_after_seconds=None, sleep_seconds=None
+        self,
+        name,
+        fn=None,
+        once=False,
+        final=False,
+        retry_after_seconds=None,
+        timeout_seconds=None,
+        sleep_seconds=None,
     ):
+        if sleep_seconds is not None and (once or timeout_seconds is not None):
+            # The engine would refuse it, and a refusal stops the executor.
+            raise ValueError("a sleep takes no once and no timeout_seconds")
         # 3. A step. Ask before doing anything: the answer says whether the work is still to do.
         self.position += 1
         position = self.position
         begin = {"position": position, "name": name}
         if sleep_seconds is None:
             begin["once"] = once
+            if timeout_seconds is not None:
+                begin["timeout_seconds"] = timeout_seconds
         else:
-            # A sleep is a step with no work, and takes no `once` (#steps).
+            # A sleep is a step with no work, and takes no `once` and no timeout (#steps).
             begin["sleep_seconds"] = sleep_seconds
         answer = self.ask("BeginStep", **begin)
         if "run" in answer:
@@ -317,13 +399,17 @@ class Turn:
                 failure = {"code": "sleep_unsupported", "message": text, "final": True}
             else:
                 try:
-                    output = json.dumps(fn())
+                    output = work(fn, answer["run"].get("timeout_at"))
+                except TimedOut:
+                    pass
                 except Exception as e:
                     failure = {"message": message(e, name)}
                     if final:
                         failure["final"] = True
                     if retry_after_seconds is not None:
                         failure["retry_after_seconds"] = retry_after_seconds
+                if timed_out:
+                    self.overdue(name)
             if failure:
                 answer = self.ask("FailStep", position=position, **failure)
             else:
