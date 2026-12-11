@@ -74,8 +74,8 @@ jobs:
       - run: cargo test -p ironflowx-cli --locked --features serde_json/arbitrary_precision
 
   # The vendored copies of foundation's files match foundation at the pinned version's tag, and the
-  # reference executors are the files ironflow#64 merged, with the stop of ironflow#80 and the step
-  # timeout of ironflow#82 (OPR-9), and the 0.5 ones those of v0.5.0 (TMR-9).
+  # reference executors are the files ironflow#64 merged, with ironflow#80, #75 and the step timeout
+  # of #82 (OPR-9), and the 0.5 ones those of v0.5.0 (TMR-9).
   vendored:
     runs-on: ubuntu-latest
     steps:
