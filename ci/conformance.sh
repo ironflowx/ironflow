@@ -82,7 +82,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/conformance}
 cargo update "${crates[@]/#/--package=}"
 ci/patched.sh "$foundation"
 # The kit's link test reads the lock as pinned, not as this run moved it (kit.rs).
-IRONFLOWX_PINNED_LOCK=$lock cargo test --workspace --locked
+CONFORMANCE_PINNED_LOCK=$lock cargo test --workspace --locked
 ci/serve-lifecycle.sh
 ci/server-crash.sh
 # In the target directory, so a failed run leaves nothing in TMPDIR; the next run starts it afresh.

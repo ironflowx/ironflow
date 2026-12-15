@@ -247,11 +247,11 @@ mod tests {
     /// release's on a crates.io pin and the last release's on an app pair's commit. In
     /// foundation's `conformance` job, `ci/conformance.sh` moves the lock to the checkout under
     /// test, a release's version bump among them, so it names the lock as it was before the run
-    /// in `IRONFLOWX_PINNED_LOCK`, and that lock is read.
+    /// in `CONFORMANCE_PINNED_LOCK`, and that lock is read.
     fn pinned_foundation() -> String {
-        let lock = match std::env::var_os("IRONFLOWX_PINNED_LOCK") {
+        let lock = match std::env::var_os("CONFORMANCE_PINNED_LOCK") {
             Some(path) => std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("IRONFLOWX_PINNED_LOCK {path:?}: {error}")),
+                .unwrap_or_else(|error| panic!("CONFORMANCE_PINNED_LOCK {path:?}: {error}")),
             None => include_str!("../../../Cargo.lock").to_owned(),
         };
         let (_, rest) = lock
