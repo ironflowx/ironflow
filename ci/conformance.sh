@@ -81,7 +81,8 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/conformance}
 # pin's, so the suite's --locked calls build them; then refuse a run that would test the pin.
 cargo update "${crates[@]/#/--package=}"
 ci/patched.sh "$foundation"
-cargo test --workspace --locked
+# The kit's link test reads the lock as pinned, not as this run moved it (kit.rs).
+CONFORMANCE_PINNED_LOCK=$lock cargo test --workspace --locked
 ci/serve-lifecycle.sh
 ci/server-crash.sh
 # In the target directory, so a failed run leaves nothing in TMPDIR; the next run starts it afresh.
