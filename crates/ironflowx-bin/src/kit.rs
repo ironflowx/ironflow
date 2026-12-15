@@ -243,6 +243,32 @@ mod tests {
         assert_eq!(early, "the step protocol began in release 0.4");
     }
 
+    /// The foundation release the workspace requires: `ironflowx-proto`'s version in the root
+    /// manifest, or, while an app pair names a commit there, the version that commit's crates
+    /// carry in `Cargo.lock`. Not the lock alone: foundation's `conformance` job runs this suite
+    /// against its checkout and moves the lock to the checkout's version, a release's bump
+    /// among them, while these docs still describe the release required here.
+    fn required_foundation() -> String {
+        let manifest = include_str!("../../../Cargo.toml");
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with("ironflowx-proto = "))
+            .expect("ironflowx-proto in [workspace.dependencies]");
+        let requirement = &line["ironflowx-proto = ".len()..];
+        if let Some(version) = requirement
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            return version.to_owned();
+        }
+        assert!(requirement.contains("git = "), "{line}");
+        let lock = include_str!("../../../Cargo.lock");
+        let (_, rest) = lock
+            .split_once("name = \"ironflowx-proto\"\nversion = \"")
+            .expect("ironflowx-proto in Cargo.lock");
+        rest.split_once('"').expect("a quoted version").0.to_owned()
+    }
+
     /// A new foundation release, or a scenario that changes, fails here until the page and the
     /// links follow. The links name a release's tag, never a commit: an app pair pins a commit
     /// whose crates still carry the last release's version, so the links stay at that tag.
@@ -253,9 +279,7 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("/docs/protocol.md"))
             .expect("the page at a tag");
         let version = tag.strip_prefix('v').expect("a release's tag");
-        let lock = include_str!("../../../Cargo.lock");
-        let package = format!("name = \"ironflowx-proto\"\nversion = \"{version}\"\n");
-        assert!(lock.contains(&package), "{tag}");
+        assert_eq!(version, required_foundation(), "{tag}");
         let docs = include_str!("../../../docs/executors.md");
         let links = docs.matches("/docs/protocol.md").count();
         assert_eq!(
