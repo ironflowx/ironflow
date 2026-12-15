@@ -243,26 +243,17 @@ mod tests {
         assert_eq!(early, "the step protocol began in release 0.4");
     }
 
-    /// The foundation release the workspace requires: `ironflowx-proto`'s version in the root
-    /// manifest, or, while an app pair names a commit there, the version that commit's crates
-    /// carry in `Cargo.lock`. Not the lock alone: foundation's `conformance` job runs this suite
-    /// against its checkout and moves the lock to the checkout's version, a release's bump
-    /// among them, while these docs still describe the release required here.
-    fn required_foundation() -> String {
-        let manifest = include_str!("../../../Cargo.toml");
-        let line = manifest
-            .lines()
-            .find(|line| line.starts_with("ironflowx-proto = "))
-            .expect("ironflowx-proto in [workspace.dependencies]");
-        let requirement = &line["ironflowx-proto = ".len()..];
-        if let Some(version) = requirement
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-        {
-            return version.to_owned();
-        }
-        assert!(requirement.contains("git = "), "{line}");
-        let lock = include_str!("../../../Cargo.lock");
+    /// The foundation release `Cargo.lock` holds: `ironflowx-proto`'s version, which is the
+    /// release's on a crates.io pin and the last release's on an app pair's commit. In
+    /// foundation's `conformance` job, `ci/conformance.sh` moves the lock to the checkout under
+    /// test, a release's version bump among them, so it names the lock as it was before the run
+    /// in `IRONFLOWX_PINNED_LOCK`, and that lock is read.
+    fn pinned_foundation() -> String {
+        let lock = match std::env::var_os("IRONFLOWX_PINNED_LOCK") {
+            Some(path) => std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("IRONFLOWX_PINNED_LOCK {path:?}: {error}")),
+            None => include_str!("../../../Cargo.lock").to_owned(),
+        };
         let (_, rest) = lock
             .split_once("name = \"ironflowx-proto\"\nversion = \"")
             .expect("ironflowx-proto in Cargo.lock");
@@ -279,7 +270,7 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("/docs/protocol.md"))
             .expect("the page at a tag");
         let version = tag.strip_prefix('v').expect("a release's tag");
-        assert_eq!(version, required_foundation(), "{tag}");
+        assert_eq!(version, pinned_foundation(), "{tag}");
         let docs = include_str!("../../../docs/executors.md");
         let links = docs.matches("/docs/protocol.md").count();
         assert_eq!(
