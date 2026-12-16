@@ -623,14 +623,8 @@ async fn serve(w: &mut Executors, listen: String) {
     let pid = served.pid();
     w.begun().started(Started::Process(pid));
     w.served = Some(served);
-    // An engine that ends while the step waits for it to listen, as one that finds its port taken
-    // does, fails the step at once, with how it ended.
     let listening = || {
-        assert!(
-            end(pid).is_none(),
-            "the engine ended while the step waited for it to listen{}",
-            w.engine_report()
-        );
+        alive(w, pid, "listen");
         w.served.as_ref().expect("a served engine").listens()
     };
     let url = until("the engine listening", listening).await;
@@ -641,9 +635,20 @@ async fn serve(w: &mut Executors, listen: String) {
         if within(LATE, move || ready_at(&probed)).await == Some(true) {
             return;
         }
+        alive(w, pid, "be ready");
         assert!(started.elapsed() < LATE, "the engine not ready in time");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Fails the step at once if the engine `pid` has ended while the step waited for it to `what`, as
+/// one that finds its port taken does, with how it ended.
+fn alive(w: &Executors, pid: Pid, what: &str) {
+    assert!(
+        end(pid).is_none(),
+        "the engine ended while the step waited for it to {what}{}",
+        w.engine_report()
+    );
 }
 
 #[given("the engine is served on a fresh data directory")]
