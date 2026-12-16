@@ -168,7 +168,7 @@ Feature: CLI: generated commands, one envelope, and describe
   Scenario: A generated seed is a key the engine accepts
     When "ironflowx seed generate" runs
     Then stdout holds a "key" and its "key_id"
-    And an engine served on another fresh data directory with that key as IRONFLOWX_SEED authenticates it as admin
+    And an engine served on another fresh data directory with that key as IRONFLOWX_SEED authenticates it as admin when IRONFLOWX_KEY holds it
 
   @CLI-016 @release-0.3 @door:cli
   Scenario: version answers in JSON
