@@ -322,16 +322,19 @@ fn lists_the_key(w: &mut Cli, line: String, label: String) {
 }
 
 #[then(
-    regex = r#"^stderr is one JSON object with code "([^"]*)", a message, retryable (true|false) and a hint or none$"#
+    regex = r#"^stderr is one JSON object with code "([^"]*)", a message, retryable (true|false), a hint or none and a reason or none$"#
 )]
 fn one_envelope(w: &mut Cli, code: String, retryable: bool) {
     let envelope = w.envelope();
     let message = envelope["message"].as_str().expect("a message");
     assert!(!message.is_empty());
     let mut expected = json!({"code": code, "message": message, "retryable": retryable});
-    if let Some(hint) = envelope.get("hint") {
-        assert!(!hint.as_str().expect("text").is_empty());
-        expected["hint"] = hint.clone();
+    // A reason, as an empty name's `name_required`, is what a client branches on within the kind.
+    for field in ["hint", "reason"] {
+        if let Some(text) = envelope.get(field) {
+            assert!(!text.as_str().expect("text").is_empty());
+            expected[field] = text.clone();
+        }
     }
     assert_eq!(envelope, expected);
 }

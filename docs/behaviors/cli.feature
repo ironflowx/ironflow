@@ -74,7 +74,7 @@ Feature: CLI: generated commands, one envelope, and describe
     Given <setup>
     When "<command>" runs
     Then stdout is empty
-    And stderr is one JSON object with code "<code>", a message, retryable <retryable> and a hint or none
+    And stderr is one JSON object with code "<code>", a message, retryable <retryable>, a hint or none and a reason or none
     And it exits with code <exit>
 
     Examples:
