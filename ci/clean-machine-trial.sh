@@ -136,7 +136,20 @@ ended() {
   [ "$status" = completed ] || [ "$status" = failed ]
 }
 
-gone() { ! kill -0 -- "-$1" 2>/dev/null; }
+# Whether no process is left in the group $1, a zombie neither. Only ESRCH says so: on macOS
+# kill(2) gives EPERM for a group whose processes are zombies or still exiting, and an engine
+# that exits removes its memory before it closes its listener. By errno, not by message.
+gone() {
+  python3 -c '
+import os, sys
+try:
+    os.killpg(int(sys.argv[1]), 0)
+except ProcessLookupError:
+    sys.exit(0)
+except PermissionError:
+    pass
+sys.exit(1)' "$1"
+}
 
 # Kills the group $1 with SIGKILL, and waits for all of it, not its leader alone: an engine still
 # dying holds its address.
