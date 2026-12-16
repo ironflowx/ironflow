@@ -138,8 +138,7 @@ ended() {
 
 # Whether no process is left in the group $1, a zombie neither. Only ESRCH says so: on macOS
 # kill(2) gives EPERM for a group whose processes are zombies or still exiting, and an engine that
-# SIGKILL ends there frees its memory before the system closes its listener. By errno, not by
-# message.
+# SIGKILL ends there can still hold its listener then. By errno, not by message.
 gone() {
   python3 -c '
 import os, sys
@@ -153,13 +152,18 @@ sys.exit(1)' "$1"
 }
 
 # Kills the group $1 with SIGKILL, and waits for all of it, not its leader alone: an engine still
-# dying holds its address. The group leaves `groups` before its leader's reap: once the group has
-# ended, the system can give its ID to another, which cleanup must not kill.
+# dying holds its address. The group leaves `groups` as it is killed: once it has ended, the
+# system can give its ID to another, which cleanup must not kill. A signal that arrives in between
+# is acted on after.
 crash() {
-  local group kept=()
+  local group kept=() pending=
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
   kill -KILL -- "-$1"
   for group in ${groups[@]+"${groups[@]}"}; do [ "$group" = "$1" ] || kept+=("$group"); done
   groups=(${kept[@]+"${kept[@]}"})
+  signals
+  [ -z "$pending" ] || exit "$pending"
   wait "$1" 2>/dev/null || true
   until_ok "end of the killed processes" 20 gone "$1"
 }
