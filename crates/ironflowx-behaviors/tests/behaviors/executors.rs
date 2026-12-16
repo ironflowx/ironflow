@@ -310,8 +310,8 @@ impl Executors {
         self.lines().iter().filter(|line| *line == name).count()
     }
 
-    /// Starts one more executor, logging to `executor-<n>.log`, on the starter thread (`start`). It
-    /// is on the watchdog's list from its start.
+    /// Starts one more executor, logging to `executor-<n>.log`, on the starter thread (`start`).
+    /// That thread puts it on the watchdog's list as soon as the start returns.
     async fn spawn(&mut self) {
         let (executor, function) = self.executor.files(self.file);
         let n = self.executors.len();

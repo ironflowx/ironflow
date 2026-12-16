@@ -149,7 +149,8 @@ impl Begun {
         list(&self.open, &self.scenario, process);
     }
 
-    /// `started`, for the starter thread (`start`), which can list a process at its start.
+    /// `started`, for the starter thread (`start`), which lists a process as soon as its start
+    /// returns.
     pub fn lister(&self) -> impl Fn(Started) + Send + 'static {
         let (open, scenario) = (self.open.clone(), self.scenario.clone());
         move |process| list(&open, &scenario, process)

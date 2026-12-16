@@ -79,7 +79,8 @@ impl fmt::Debug for Serve {
 }
 
 /// What `command`, which answers and exits, gives. It starts on the starter thread, as each
-/// process of the runner does (`start`), and the wait for it is `apart`.
+/// process of the runner but the copy of a data directory does (`start`), and the wait for it is
+/// `apart`.
 async fn answered(mut command: Command, what: &'static str) -> Output {
     let started = start::started(move || answering(&mut command, false)).await;
     let started = started.unwrap();
@@ -1047,9 +1048,13 @@ fn secret_is_absent(w: &mut Serve, secret: String) {
     }
 }
 
+/// The listener is made on the starter thread (`start`). On macOS std sets close-on-exec on a
+/// socket only after it makes it, so an engine that another scenario started meanwhile would hold
+/// the address until it exits.
 #[given("another process listens on the address the engine is given")]
-fn address_taken(w: &mut Serve) {
-    w.taken = Some(TcpListener::bind("127.0.0.1:0").unwrap());
+async fn address_taken(w: &mut Serve) {
+    let listener = start::started(|| TcpListener::bind("127.0.0.1:0").unwrap()).await;
+    w.taken = Some(listener);
 }
 
 #[given("the engine is served on the data directory")]

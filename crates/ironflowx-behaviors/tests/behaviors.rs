@@ -1123,8 +1123,9 @@ async fn events(remote: bool) -> (bool, usize) {
 
 #[tokio::main]
 async fn main() {
-    output::fixtures();
+    // First: it checks that this process has no child.
     start::fixtures().await;
+    output::fixtures();
     wait::fixtures().await;
     watchdog::fixtures();
     executors::fixtures().await;

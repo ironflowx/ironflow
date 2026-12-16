@@ -211,8 +211,8 @@ impl Adapter {
     pub async fn served(data_dir: &Path) -> (Self, String) {
         let key_file = data_dir.join("admin.key");
         let data_dir = data_dir.to_owned();
-        // Started on the starter thread, as each process of the runner is, and waited for off the
-        // thread every scenario runs on.
+        // Started on the starter thread, as each process of the runner but the copy of a data
+        // directory is, and waited for off the thread every scenario runs on.
         let dir = data_dir.clone();
         let start = tokio::task::spawn_blocking(move || {
             let served = start::blocking(move || Binary::start(&dir, "127.0.0.1:0"));
