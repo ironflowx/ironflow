@@ -513,45 +513,54 @@ fn executor_py_releases_its_run_on_a_sigterm_a_finalizer_dropped() {
     a_dropped_stop_releases_the_run(EXECUTOR_PY[0], "in_turn");
 }
 
-/// `tests/kit/drop_in_a_step.py`, the code of a step whose work has its `Stopping` dropped and
-/// then works on, a minute, making no call.
+/// `tests/kit/drop_in_a_step.py`, the code of a step whose work has its `Stopping` dropped. The
+/// function then sends SIGTERM again in a `finally`, and tells the door it has cleaned up.
 const DROP_IN_A_STEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/drop_in_a_step.py");
 
-/// `executor.py` runs [`DROP_IN_A_STEP`], doing what `mode` says, at a door that `answers`, until
-/// the `Stopping` is dropped.
-fn a_step_drops_its_stop(answers: fn(&str) -> Option<String>, mode: &str) -> (Granting, Running) {
+/// `executor.py` runs [`DROP_IN_A_STEP`], doing what `mode` says, at a door that `answers`. Once
+/// the `Stopping` is dropped, it exits 0 within 5 s of `what`, with the cleanup done, which the
+/// later SIGTERM does not cut short, and the run given back.
+fn a_step_drops_its_stop(answers: fn(&str) -> Option<String>, mode: &str, what: &str) -> Granting {
     let door = Granting::serve(answers);
     let command = [EXECUTOR_PY[0], "kit@v1", DROP_IN_A_STEP];
-    let running = Running::start_with(&command, &door.url, &[("DROP_IN_A_STEP", mode)]);
+    let mut running = Running::start_with(&command, &door.url, &[("DROP_IN_A_STEP", mode)]);
     running.waits_for("dropped Stopping", || door.sent("Dropped") >= 1);
-    (door, running)
+    running.exits_0(what);
+    assert_eq!(door.sent("Cleaned"), 1, "the cleanup, after {what}");
+    assert_eq!(door.sent("ReleaseRun"), 1, "the release, after {what}");
+    door
 }
 
 /// A later SIGTERM ends a step whose first one's `Stopping` was dropped, and gives the run back,
-/// though it reaches a thread other than the main one, which waits.
+/// though it reaches a thread other than the main one, which waits, and though the executor heard
+/// of the drop only well after the first SIGTERM.
 #[test]
 fn executor_py_ends_a_step_at_a_sigterm_after_one_a_finalizer_dropped() {
-    let (door, mut running) = a_step_drops_its_stop(begins, "term");
-    running.exits_0("the dropped Stopping, the second SIGTERM 1 s later");
-    assert_eq!(door.sent("ReleaseRun"), 1);
+    let what = "the dropped Stopping, the second SIGTERM 1 s later";
+    a_step_drops_its_stop(begins, "term", what);
 }
 
 /// So does the step's deadline.
 #[test]
 fn executor_py_ends_a_step_at_its_deadline_after_a_sigterm_a_finalizer_dropped() {
-    let (door, mut running) = a_step_drops_its_stop(begins_with_a_deadline, "sleep");
-    running.exits_0("the dropped Stopping, the deadline 2 to 3 s later");
-    assert_eq!(door.sent("ReleaseRun"), 1);
+    let what = "the dropped Stopping, the deadline 2 to 3 s later";
+    a_step_drops_its_stop(begins_with_a_deadline, "sleep", what);
 }
 
-/// A file object's `close()` drops the `Stopping`, of which Python 3.12 and earlier tell
-/// `sys.unraisablehook` nothing: the step's next call is not sent, and the run is given back.
+/// A step whose work returns after its `Stopping` was dropped: its next call is not sent, and the
+/// run is given back.
+#[test]
+fn executor_py_releases_its_run_when_a_step_returns_after_its_stop_was_dropped() {
+    let door = a_step_drops_its_stop(begins, "return", "the dropped Stopping");
+    assert_eq!(door.sent("CompleteStep"), 0);
+}
+
+/// The same when a file object's `closed` dropped the `Stopping`, of which Python tells
+/// `sys.unraisablehook` nothing.
 #[test]
 fn executor_py_releases_its_run_when_a_file_object_dropped_its_stop() {
-    let (door, mut running) = a_step_drops_its_stop(begins, "close");
-    running.exits_0("the dropped Stopping");
+    let door = a_step_drops_its_stop(begins, "closed", "the dropped Stopping");
     assert_eq!(door.sent("CompleteStep"), 0);
-    assert_eq!(door.sent("ReleaseRun"), 1);
 }
 
 /// A SIGTERM whose `Stopping` was dropped as an empty claim was read ends the claims, and a later
@@ -565,7 +574,8 @@ fn executor_py_exits_0_at_a_sigterm_after_its_claims_ended() {
     running.exits_0("its claim");
 }
 
-/// A SIGTERM whose `Stopping` was dropped as a granted claim was read still gives the run back.
+/// A SIGTERM whose `Stopping` was dropped as a granted claim was read still gives the run back,
+/// though SIGTERM comes again as the release is sent.
 #[test]
 fn executor_py_releases_a_claim_read_as_its_stop_was_dropped() {
     let door = Granting::serve(releases);

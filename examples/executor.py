@@ -20,11 +20,13 @@ fn's included. While a step has a timeout, SIGALRM and ITIMER_REAL are the execu
 step(name, sleep_seconds=N) is a sleep: the run waits in the engine, and the code goes on in a
 later turn. When main lets a StepFailed out, the run fails with that step's error. SIGTERM raises
 Stopping wherever the turn is, in a step too: a step that starts processes should end them in a
-`finally`. Python drops what a handler raises while a finalizer runs: a Stopping so dropped is
-raised again at the step's next call or deadline, or at the next SIGTERM, which is why
-sys.unraisablehook is the executor's while it runs. Python 3.12 and earlier report no drop by a
-file object's close() there: only the next call raises one again. IRONFLOWX_URL and
-IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as for the CLI.
+`finally`. Once SIGTERM has raised Stopping, each later call of the turn raises it again: a step
+that a `finally` starts is not begun. Python drops what a handler raises while a finalizer runs:
+a Stopping so dropped is raised again at the step's next call or deadline, or at the next
+SIGTERM, which is why sys.unraisablehook is the executor's while it runs. Python reports no drop
+from a file object's `closed` there, nor from its close() before 3.13: only the next call raises
+one of those again. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the
+engine and the key, as for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
 (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -134,13 +136,15 @@ working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
-# Set as on_term raises Stopping, until the main thread catches it. Python drops an exception that
-# a handler raises while a finalizer runs, as one does when a refusal just read is freed: call()
-# raises it again before the next call.
+# Set as on_term raises Stopping. Python drops an exception that a handler raises while a finalizer
+# runs, as one does when a refusal just read is freed: call() raises it again before each later
+# call, until the turn's handler of Stopping sends the release.
 unwinding = False
 # A Stopping whose drop Python reported to sys.unraisablehook, the executor's: a second SIGTERM or
-# the step's deadline raises it again too, for code that makes no call. Python 3.12 and earlier
-# report none that a file object's close() dropped.
+# the step's deadline raises it again too, for code that makes no call. Python reports none that a
+# file object's `closed` dropped, nor, before 3.13, one its close() dropped. Each site that raises
+# it again clears this, as the turn's handler does: a later SIGTERM raises nothing in a cleanup or
+# in the release.
 dropped = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
@@ -628,7 +632,7 @@ def main():
             except Stopping:
                 # SIGTERM gives the run back, due now, counting nothing against it (#ending).
                 # The Stopping that was dropped, if one was, ends here too, however this one was
-                # raised: the release is sent.
+                # raised: the release is sent, whatever SIGTERM comes next.
                 unwinding = dropped = False
                 try:
                     call("ReleaseRun", {"lease": lease})
@@ -648,7 +652,7 @@ def main():
         sys.exit(1)
     finally:
         # No run is held: a later SIGTERM has nothing to stop.
-        unwinding = dropped = False
+        dropped = False
     log("stopped")
 
 
