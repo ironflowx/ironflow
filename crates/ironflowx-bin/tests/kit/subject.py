@@ -50,6 +50,11 @@ class Stopping(BaseException):
     """SIGTERM arrived."""
 
 
+# Set by SIGTERM. Python drops an exception that a handler raises inside a finalizer, as of a
+# refusal just read, so the loops that call again raise Stopping themselves.
+stopping = False
+
+
 def info(error):
     """A refusal's ErrorInfo as {field number: text}: kind 1, message 2, hint 3, reason 4."""
     fields = {}
@@ -111,6 +116,9 @@ def post(method, request):
 def call(method, request):
     """A lease call: sent again, unchanged, until the engine answers it."""
     while True:
+        # A Stopping that a finalizer dropped (see `stopping`).
+        if stopping:
+            raise Stopping
         try:
             return post(method, request)
         except Lost:
@@ -212,6 +220,8 @@ turn = None
 
 
 def on_term(signum, frame):
+    global stopping
+    stopping = True
     raise Stopping
 
 
@@ -221,6 +231,9 @@ def claims():
         # flaw: claims a code label it was not given.
         pairs += [pair.split("@")[0] + "@v2" for pair in PAIRS]
     while True:
+        # A Stopping that a finalizer dropped (see `stopping`).
+        if stopping:
+            raise Stopping
         try:
             claim = post("ClaimRun", {"functions": pairs, "lease_seconds": LEASE_SECONDS})
         except Lost:
@@ -271,4 +284,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # A tick once Python, exiting, has put SIGALRM's default action back would end it by the
+        # signal, not with its exit status.
+        signal.setitimer(signal.ITIMER_REAL, 0)

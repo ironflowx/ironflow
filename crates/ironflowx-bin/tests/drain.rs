@@ -106,8 +106,15 @@ impl Running {
     /// SIGTERM, and the subject exits 0, as the kit subject contract asks.
     fn stops(mut self) {
         kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+        self.exits_0("SIGTERM");
+    }
+
+    /// It exits 0 within 5 s of `what`.
+    fn exits_0(&mut self, what: &str) {
         let status = self.exits_within(Duration::from_secs(5));
-        assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", self.file);
+        let file = &self.file;
+        let status = status.unwrap_or_else(|| panic!("{file} still runs 5 s after {what}"));
+        assert_eq!(status.code(), Some(0), "{file} after {what}: {status}");
     }
 }
 
@@ -162,7 +169,7 @@ fn claims_once_then_exits_0(subject: &[&str], refusal: OpError) {
     let file = running.file.clone();
     let status = running.exits_within(Duration::from_secs(10));
     let status = status.unwrap_or_else(|| panic!("{file} still claims after {refusal:?}"));
-    assert_eq!(status.code(), Some(0), "{file} after {refusal:?}");
+    assert_eq!(status.code(), Some(0), "{file} after {refusal:?}: {status}");
     assert_eq!(door.claims(), 1, "{file} after {refusal:?}");
 }
 
@@ -210,16 +217,16 @@ fn the_text_with_another_reason_is_claimed_again(subject: &[&str]) {
 /// much of a claim as a subject reads.
 const CLAIM: &str = r#"{"claim":{"lease":{"run":"0190b5f0-0000-7000-8000-000000000006","execution":1},"function":"kit","code":"v1","input":"[{\"name\":\"a\"}]","renew_after_seconds":20}}"#;
 
-/// A door that grants each claim [`CLAIM`] and refuses every other call as a door that has
-/// stopped serving does: `Unavailable`, the reason `engine_stopping`, the text in the hint. The
-/// method of each call, in order.
-struct StoppedAfterClaim {
+/// A door that grants each claim [`CLAIM`], answers `ReleaseRun` if it `releases`, and refuses
+/// every other call as a door that has stopped serving does: `Unavailable`, the reason
+/// `engine_stopping`, the text in the hint. The method of each call, in order.
+struct Granting {
     url: String,
     methods: Arc<Mutex<Vec<String>>>,
 }
 
-impl StoppedAfterClaim {
-    fn serve() -> Self {
+impl Granting {
+    fn serve(releases: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let methods = Arc::new(Mutex::new(Vec::new()));
@@ -227,7 +234,7 @@ impl StoppedAfterClaim {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let seen = seen.clone();
-                std::thread::spawn(move || answer(stream, &seen));
+                std::thread::spawn(move || answer(stream, releases, &seen));
             }
         });
         Self { url, methods }
@@ -240,7 +247,7 @@ impl StoppedAfterClaim {
 }
 
 /// Reads one request, answers it and ends the connection.
-fn answer(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+fn answer(mut stream: TcpStream, releases: bool, seen: &Mutex<Vec<String>>) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -261,6 +268,8 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
     reader.read_exact(&mut vec![0; length])?;
     let (status, body) = if method == "ClaimRun" {
         ("200 OK", CLAIM.as_bytes().to_vec())
+    } else if method == "ReleaseRun" && releases {
+        ("200 OK", br#"{"due_at":"2026-12-16T00:00:00Z"}"#.to_vec())
     } else {
         let refusal = OpError {
             reason: Some(OpError::ENGINE_STOPPING.into()),
@@ -283,14 +292,43 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
 }
 
 /// A lease call is no claim: refused as the engine stops, it is sent again.
-fn a_lease_call_a_stopped_door_refuses_is_sent_again(
-    subject: &[&str],
-) -> (StoppedAfterClaim, Running) {
-    let door = StoppedAfterClaim::serve();
+fn a_lease_call_a_stopped_door_refuses_is_sent_again(subject: &[&str]) -> (Granting, Running) {
+    let door = Granting::serve(false);
     let mut running = Running::start(subject, &door.url);
     running.runs_until("second BeginStep", || door.sent("BeginStep") >= 2);
     assert_eq!(door.sent("ClaimRun"), 1, "{}", running.file);
     (door, running)
+}
+
+/// Runs `term_in_finalizer.py`, which sends the Python subject at `path` SIGTERM from inside the
+/// finalizer of its second refusal while its global `flag`, if any, is true. Python drops the
+/// `Stopping` that the handler raises there.
+const TERM_IN_FINALIZER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/kit/term_in_finalizer.py"
+);
+
+fn term_in_finalizer<'a>(path: &'a str, flag: Option<&'a str>) -> Vec<&'a str> {
+    let mut command = vec!["python3", TERM_IN_FINALIZER];
+    command.extend(flag.map(|flag| ["--while", flag]).into_iter().flatten());
+    command.push(path);
+    command
+}
+
+/// A SIGTERM whose `Stopping` was dropped while the subject claimed again still ends it.
+fn a_dropped_stop_ends_the_claims(path: &str, flag: Option<&str>) {
+    let door = Refusing::serve(unavailable("the engine is unavailable", None, None));
+    let mut running = Running::start(&term_in_finalizer(path, flag), &door.url);
+    running.exits_0("its second refused claim");
+}
+
+/// A SIGTERM whose `Stopping` was dropped while the subject sent a step's call again still gives
+/// the run back.
+fn a_dropped_stop_releases_the_run(path: &str, flag: &str) {
+    let door = Granting::serve(true);
+    let mut running = Running::start(&term_in_finalizer(path, Some(flag)), &door.url);
+    running.exits_0("its second refused BeginStep");
+    assert_eq!(door.sent("ReleaseRun"), 1, "{}", running.file);
 }
 
 #[test]
@@ -381,4 +419,24 @@ fn subject_sends_a_lease_call_again_that_a_stopped_door_refuses() {
     let (door, running) = a_lease_call_a_stopped_door_refuses_is_sent_again(SUBJECT);
     running.stops();
     assert_eq!(door.sent("ReleaseRun"), 1);
+}
+
+#[test]
+fn executor_py_stops_claiming_on_a_sigterm_a_finalizer_dropped() {
+    a_dropped_stop_ends_the_claims(EXECUTOR_PY[0], Some("claiming"));
+}
+
+#[test]
+fn subject_stops_claiming_on_a_sigterm_a_finalizer_dropped() {
+    a_dropped_stop_ends_the_claims(SUBJECT[1], None);
+}
+
+#[test]
+fn executor_py_releases_its_run_on_a_sigterm_a_finalizer_dropped() {
+    a_dropped_stop_releases_the_run(EXECUTOR_PY[0], "in_turn");
+}
+
+#[test]
+fn subject_releases_its_run_on_a_sigterm_a_finalizer_dropped() {
+    a_dropped_stop_releases_the_run(SUBJECT[1], "turn");
 }

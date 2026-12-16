@@ -131,16 +131,19 @@ working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
+# Set as on_term raises Stopping, until the main thread catches it: Python drops an exception that
+# a handler raises inside a finalizer, as of a refusal just read, and then call() raises it again.
+unwinding = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
 lost = None
 
 
 def on_term(signum, frame):
-    global stopping, in_turn
+    global stopping, in_turn, unwinding
     stopping = True
     if (in_turn and not timed_out) or claiming:
-        in_turn = False
+        in_turn, unwinding = False, True
         raise Stopping
 
 
@@ -282,9 +285,8 @@ def call(method, request):
         raise Refused({"code": "resource_exhausted", "message": "the request exceeds 16 MiB"})
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
-        # SIGTERM gives a claim up: on_term raises Stopping, but Python drops an exception that a
-        # handler raises inside a finalizer, as of a refusal just read. Then this does.
-        if claiming and stopping:
+        # A Stopping that a finalizer dropped, before the call is sent again.
+        if unwinding and threading.current_thread() is threading.main_thread():
             raise Stopping
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
         try:
@@ -537,7 +539,7 @@ def claim_run(request):
 
 
 def main():
-    global in_turn
+    global in_turn, unwinding
     if len(sys.argv) not in (1, 3, 4):
         print("usage: executor.py [NAME@CODE FILE [LEASE_SECONDS]]", file=sys.stderr)
         sys.exit(2)
@@ -593,6 +595,7 @@ def main():
                 pass
             except Stopping:
                 # SIGTERM gives the run back, due now, counting nothing against it (#ending).
+                unwinding = False
                 try:
                     call("ReleaseRun", {"lease": lease})
                     log(f"released {lease}")
