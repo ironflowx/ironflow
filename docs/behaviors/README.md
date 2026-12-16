@@ -64,7 +64,7 @@ On app revision `d5bc75b`, four concurrent runs of `serve.feature` reproduced th
 
 The serve, events and tenancy runners share a limit of eight concurrent binary scenarios. With that limit, all 47 serve scenarios passed in each of four concurrent runs.
 
-Since then, no step of `serve.feature` waits on the thread that runs the scenarios. Each wait for the engine, a command, a socket probe or a copy of the data directory runs on a thread of its own (`wait::apart`). Only short work stays on that thread, such as starting or signalling a process and reading a small file. Each `ironflowx` process still starts there (#53). The limit stays.
+Since then, the steps and the After hook of `serve.feature` block the thread that runs the scenarios only for short work, such as starting or signalling a process and reading a small file. Each wait for an engine to start, answer or stop, for a command to exit, for a socket probe, or for a copy of the data directory runs on a thread of its own (`wait::apart`). HOST-011's fixture engine runs on one with a bound, and HOST-012 watches the engine's exit on one from the signal. Calls to the engine are awaited on the scenarios' thread, which no step now holds for long. Each `ironflowx` process still starts there (#53). The limit stays.
 
 ## A hang of `executors.feature` on macOS
 
@@ -106,7 +106,7 @@ BEHAVIORS_TAG=@XTR RUNS=200 P=4 vendor/foundation/ci/stable.sh ironflowx-behavio
 
 One run failed between the two, and it was no hang: the Bash run of XTR-002 timed out ([below](#a-run-of-xtr-002-that-no-executor-claimed)).
 
-**What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover.
+**What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover. The copy of a data directory in each TEN-3 audit (`Audit::directory`, through foundation's vendored `leak::files`), in every feature that stops an engine.
 
 ## A run of XTR-002 that no executor claimed
 

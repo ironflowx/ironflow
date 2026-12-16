@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connectrpc::client::{
     BoxFuture, CallOptions, ClientBody, ClientConfig, ClientTransport, HttpClient, full_body,
@@ -33,7 +33,7 @@ use super::binary::{
     CALL, Served, answering, client, command, get, post_json, serve_command, until,
 };
 use super::output::{Audit, Delivery};
-use super::wait::{apart, joined, poll};
+use super::wait::{apart, joined, within};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
@@ -1047,8 +1047,9 @@ async fn first_still_answers(w: &mut Serve) {
 async fn different_format(w: &mut Serve) {
     use ironflowx_operations::{Engine, HostClock};
     let dir = w.data_dir();
-    // `apart`, on a runtime of its own: the engine waits for the disk as it opens.
-    let made = apart(move || {
+    // On a thread and a runtime of its own: the engine waits for the disk as it opens and closes.
+    // Bounded, unlike `apart`: it owns no process, so a thread left at the bound leaves none.
+    let made = within(Duration::from_secs(60), move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1065,7 +1066,8 @@ async fn different_format(w: &mut Serve) {
         drop(db);
         std::fs::read(control).unwrap()
     });
-    w.control_before = Some(made.await);
+    let made = made.await;
+    w.control_before = Some(made.expect("a data directory of another format, made in 60 s"));
 }
 
 #[then(
@@ -1229,9 +1231,14 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
         .with_parser(parser)
         .after(|_, _, _, _, world| {
             Box::pin(async move {
-                if let Some(world) = world
-                    && world.served.is_some()
-                {
+                let Some(world) = world else { return };
+                // A watch no step took: its engine is killed, if it still runs, and reaped before
+                // the run can end.
+                if let Some(watch) = world.stopping.take() {
+                    let (served, _) = joined(watch).await;
+                    apart(move || drop(served)).await;
+                }
+                if world.served.is_some() {
                     world.stop().await;
                 }
             })
@@ -1277,12 +1284,19 @@ async fn acknowledged_events(w: &mut Serve) {
 async fn signal(w: &mut Serve) {
     w.audit_directory().await;
     let mut served = w.served.take().expect("a served engine");
+    let deadline = Instant::now() + Duration::from_secs(11);
     kill_process(served.pid(), Signal::TERM).unwrap();
-    // Watched from the signal on, on a thread of its own: an exit seen only once the step is polled
-    // would count the steps of other scenarios against the engine, or a late exit as one in time.
+    // On a thread of its own, against the deadline of the signal: the exit is in time only if it is
+    // seen by then. One seen later may have come later, as when this process was held.
     let watch = move || {
-        let exited = poll(Duration::from_secs(11), || served.exited());
-        (served, exited)
+        loop {
+            let exited = served.exited();
+            let in_time = Instant::now() <= deadline;
+            if exited.is_some() || !in_time {
+                return (served, exited.filter(|_| in_time));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     };
     w.stopping = Some(std::thread::spawn(watch));
 }
@@ -1290,7 +1304,11 @@ async fn signal(w: &mut Serve) {
 #[then("serve exits with code 0 within 11 seconds")]
 async fn stopped(w: &mut Serve) {
     let (served, exited) = joined(w.stopping.take().expect("a signal")).await;
-    let status = exited.expect("serve did not stop within 11 seconds");
+    let Some(status) = exited else {
+        // Killed, if it still runs, and reaped apart.
+        apart(move || drop(served)).await;
+        panic!("serve did not stop within 11 seconds");
+    };
     assert_eq!(status.code(), Some(0));
     let (audit, data_dir) = (w.audit.clone(), w.data_dir());
     apart(move || served.finished(&data_dir, &audit)).await;

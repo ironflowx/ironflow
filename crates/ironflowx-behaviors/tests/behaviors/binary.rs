@@ -296,6 +296,15 @@ pub struct Answering {
     stderr: File,
 }
 
+/// Kills and reaps a command no `output` waited for, as when the thread for its wait did not
+/// start. One already reaped gets no signal: std keeps its status, and its ID may be another's.
+impl Drop for Answering {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// What `output` does before its wait: starts `command` and gives it `stdin`. For a caller that
 /// starts each process on one thread and waits elsewhere.
 pub fn answering(command: &mut Command, stdin: Option<&[u8]>) -> std::io::Result<Answering> {
