@@ -46,10 +46,17 @@ const CONNECT: Duration = Duration::from_secs(5);
 
 /// An executor or an engine that has exited or was killed: seen, and not reaped. Until the
 /// teardown reaps it, its ID is its own, and an executor's is its group's too, so no scenario step
-/// reaps one.
+/// reaps one. On macOS `waitid` gives a stopped child too, which these options do not ask for
+/// (`end`).
 const SEEN: WaitIdOptions = WaitIdOptions::EXITED
     .union(WaitIdOptions::NOHANG)
     .union(WaitIdOptions::NOWAIT);
+
+/// How the process `pid`, a child, ended, if it has: seen, and not reaped. A stop is no end.
+fn end(pid: Pid) -> Option<WaitIdStatus> {
+    let status = waitid(WaitId::Pid(pid), SEEN).unwrap();
+    status.filter(|status| status.exited() || status.killed() || status.dumped())
+}
 
 /// Whether the process `pid`, a child, runs, and how it ended if it does not.
 fn state(pid: Pid) -> String {
@@ -577,7 +584,7 @@ async fn serve(w: &mut Executors, listen: String) {
         w.killed.push(engine);
         let engine = w.killed.last().expect("the engine just killed");
         // An engine that has ended no longer holds the port or the data directory.
-        let ended = || waitid(WaitId::Pid(pid), SEEN).unwrap();
+        let ended = || end(pid);
         let status = until_seen("the killed engine ended", || w.report(engine), ended).await;
         // One that ended before the signal, as by a crash, was not killed there.
         assert_eq!(
@@ -594,9 +601,8 @@ async fn serve(w: &mut Executors, listen: String) {
     // An engine that ends before it listens, as one that finds its port taken does, fails the step
     // at once, with how it ended.
     let listening = || {
-        let ended = waitid(WaitId::Pid(pid), SEEN).unwrap();
         assert!(
-            ended.is_none(),
+            end(pid).is_none(),
             "the engine ended before it listened{}",
             w.engine_report()
         );
