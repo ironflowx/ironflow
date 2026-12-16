@@ -266,9 +266,8 @@ fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
     );
 }
 
-/// The status of `python3 <arguments>`, a Python executor and what runs it, after a SIGTERM as it
-/// waits for the answer to its claim. The engine here never answers. It must exit within 5 s of
-/// the signal.
+/// The status of `python3 <arguments>`, a Python executor and what runs it, after a SIGTERM once
+/// it has sent its claim. The engine here never answers. It must exit within 5 s of the signal.
 fn stopped_in_a_claim(arguments: &[&str]) -> ExitStatus {
     let engine = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut command = Command::new("python3");
@@ -284,7 +283,8 @@ fn stopped_in_a_claim(arguments: &[&str]) -> ExitStatus {
     let mut child = children::spawn(command).unwrap();
     let (mut claim, _) = engine.accept().unwrap();
     assert_ne!(claim.read(&mut [0; 1024]).unwrap(), 0);
-    // It has sent its claim: by now it waits for the answer.
+    // It has sent its claim, so its SIGTERM handler is set. 300 ms usually lets it begin to wait
+    // for the answer, which the lost-wake tests need, but no event shows that it has begun.
     std::thread::sleep(Duration::from_millis(300));
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
     let late = Instant::now() + Duration::from_secs(5);
