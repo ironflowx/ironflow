@@ -39,6 +39,25 @@ pub async fn within<T: Send + 'static>(
     )
 }
 
+/// What `thread` returns, waited for without holding the thread that awaits it. A panic of it is
+/// the caller's.
+pub async fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
+    while !thread.is_finished() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// What `f` returns, run on a thread of its own: for a wait that would otherwise hold the thread
+/// that runs the scenarios (`timed`). Unlike `within`, it has no bound: a thread that outlived one
+/// could own a started engine that nothing would then stop. Each wait given to it has its own,
+/// except the copy in `Audit::directory`, which has none on any thread.
+pub async fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    joined(std::thread::spawn(f)).await
+}
+
 /// What `f` gives, how long it took, and the longest its task went without being run meanwhile. The
 /// scenarios share one thread, so one that holds it holds the calls of the others too, and an
 /// engine closes a connection that sends it nothing for long enough (#11, #89).
@@ -76,6 +95,8 @@ pub async fn fixtures() {
     let stuck = within(Duration::from_millis(50), move || held.recv().is_ok());
     assert_eq!(stuck.await, None, "work that outlasts its bound");
     drop(release);
+
+    assert_eq!(apart(|| 7).await, 7);
 
     // A thread held for 300 ms during one wait, and one that runs through another.
     let hold = async { std::thread::sleep(Duration::from_millis(300)) };

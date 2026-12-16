@@ -5,8 +5,9 @@ use std::fmt;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, ExitStatus, Output};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use connectrpc::client::{
     BoxFuture, CallOptions, ClientBody, ClientConfig, ClientTransport, HttpClient, full_body,
@@ -32,7 +33,7 @@ use super::binary::{
     CALL, Served, answering, client, command, get, post_json, serve_command, until,
 };
 use super::output::{Audit, Delivery};
-use super::wait::within;
+use super::wait::{apart, joined, poll};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
@@ -59,7 +60,8 @@ pub struct Serve {
     batch: Option<Result<EmitBatchResponse, ConnectError>>,
     event: Option<Event>,
     acknowledged: Vec<ironflowx_core::EventId>,
-    signalled: Option<Instant>,
+    /// The watch of a signalled engine's exit (`signal`).
+    stopping: Option<JoinHandle<(Served, Option<ExitStatus>)>>,
     audit: Audit,
 }
 
@@ -69,26 +71,13 @@ impl fmt::Debug for Serve {
     }
 }
 
-/// Longer than any wait given to `apart`, each of which has an end of its own (#53): it only keeps
-/// one that would not end from holding the run.
-const APART: Duration = Duration::from_secs(180);
-
-/// What `f` gives, run on a thread of its own. The scenarios share one task, and a step that held
-/// it would hold the calls of the others too: the host closes a connection that sends it nothing
-/// for 10 seconds, and a client's call ends at its deadline (#11). `what` names `f` if it does not
-/// end in `APART`.
-async fn apart<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-    within(APART, f)
-        .await
-        .unwrap_or_else(|| panic!("{what} did not end in {APART:?}"))
-}
-
-/// What `command`, which answers and exits, gives. It starts on the thread that runs every
-/// scenario, as each process of this feature does: a child that another thread starts can inherit
-/// the ends of a pipe in the making on macOS (#53). It is waited for on a thread of its own.
+/// What `command`, which answers and exits, gives. It starts on the thread that runs the
+/// scenarios, as each `ironflowx` process of this feature does: a child that another thread starts
+/// can inherit the ends of a pipe in the making on macOS (#53). The one other process, the `cp` of
+/// `Audit::directory`, opens no pipe. The wait for it is `apart`.
 async fn answered(mut command: Command, what: &'static str) -> Output {
     let started = answering(&mut command, None).unwrap();
-    apart(what, move || started.output(what).unwrap()).await
+    apart(move || started.output(what).unwrap()).await
 }
 
 /// Sends every request with `query` in its URL.
@@ -154,7 +143,7 @@ impl Serve {
             batch: None,
             event: None,
             acknowledged: Vec::new(),
-            signalled: None,
+            stopping: None,
             audit: Audit::default(),
         }
     }
@@ -186,15 +175,10 @@ impl Serve {
         self.refused_start = Some(out);
     }
 
-    /// `Audit::directory` on the data directory, on a thread of its own (`apart`): it reads each
-    /// file there.
-    async fn audit_directory(&mut self) {
-        let (audit, data_dir) = (std::mem::take(&mut self.audit), self.data_dir());
-        let audited = apart("the audit of the data directory", move || {
-            audit.directory(&data_dir);
-            audit
-        });
-        self.audit = audited.await;
+    /// `Audit::directory` on the data directory, `apart`: it copies and reads each file there.
+    async fn audit_directory(&self) {
+        let (audit, data_dir) = (self.audit.clone(), self.data_dir());
+        apart(move || audit.directory(&data_dir)).await;
     }
 
     fn start_error(&self) -> (i32, Value) {
@@ -214,15 +198,14 @@ impl Serve {
         self.served.as_ref().expect("a served engine")
     }
 
-    /// What `f` makes of the engine, on a thread of its own (`apart`). The engine comes back to the
-    /// scenario even when `f` panics, so its teardown still stops and audits it.
+    /// What `f` makes of the engine, `apart`. The engine comes back to the scenario even when `f`
+    /// panics, so its teardown still stops and audits it.
     async fn with_served<T: Send + 'static>(
         &mut self,
-        what: &str,
         f: impl FnOnce(&Served) -> T + Send + 'static,
     ) -> T {
         let served = self.served.take().expect("a served engine");
-        let (served, value) = apart(what, move || {
+        let (served, value) = apart(move || {
             let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&served)));
             (served, value)
         })
@@ -232,12 +215,12 @@ impl Serve {
     }
 
     async fn ready(&mut self) {
-        self.with_served("the wait for ready", Served::ready).await;
+        self.with_served(Served::ready).await;
     }
 
     /// Until the log has a line that contains `text`.
     async fn logged(&mut self, text: String) {
-        self.with_served("the wait for the log", move |served| {
+        self.with_served(move |served| {
             until("logged", || served.log().contains(&text).then_some(()));
         })
         .await;
@@ -262,12 +245,8 @@ impl Serve {
 
     async fn stop(&mut self) -> String {
         let served = self.served.take().expect("a served engine");
-        let data_dir = self.data_dir();
-        let audit = std::mem::take(&mut self.audit);
-        let stopped = apart("the stop", move || (served.stop(&data_dir, &audit), audit));
-        let (log, audit) = stopped.await;
-        self.audit = audit;
-        log
+        let (audit, data_dir) = (self.audit.clone(), self.data_dir());
+        apart(move || served.stop(&data_dir, &audit)).await
     }
 
     /// Each call through it ends within `CALL`, as a `client`'s does.
@@ -386,7 +365,7 @@ async fn starts_and_becomes_ready(w: &mut Serve) {
 #[then(expr = "GET {string} answers 200 with no key")]
 async fn public_endpoint(w: &mut Serve, path: String) {
     let url = w.served().url();
-    assert_eq!(apart("a GET", move || get(&url, &path)).await, 200);
+    assert_eq!(apart(move || get(&url, &path)).await, 200);
 }
 
 #[then(regex = r#"^"ironflowx describe" lists neither$"#)]
@@ -465,7 +444,7 @@ async fn one_listening_line(w: &mut Serve) {
     assert_eq!(urls.len(), 1, "{}", w.served().log());
     assert!(!urls[0].ends_with(":0"), "{urls:?}");
     let url = urls[0].clone();
-    assert_eq!(apart("a GET", move || get(&url, "/health")).await, 200);
+    assert_eq!(apart(move || get(&url, "/health")).await, 200);
 }
 
 #[when(regex = "^whoami is called over Connect with (.+)$")]
@@ -660,7 +639,7 @@ async fn the_time_is(w: &mut Serve) {
     let body = format!(r#"{{"event_id":"{id}"}}"#);
     let rpc = Operation::GetEvent.rpc();
     let (url, key) = (w.served().url(), w.client_key().to_owned());
-    let event = apart("a POST", move || post_json(&url, rpc, &key, &body)).await;
+    let event = apart(move || post_json(&url, rpc, &key, &body)).await;
     let time = event["time"].as_str().expect("a time").to_owned();
     // 2027-01-15T08:00:00Z or 2027-01-15T08:00:00.123Z
     let shape: String = time
@@ -1068,8 +1047,8 @@ async fn first_still_answers(w: &mut Serve) {
 async fn different_format(w: &mut Serve) {
     use ironflowx_operations::{Engine, HostClock};
     let dir = w.data_dir();
-    // On a thread and a runtime of its own (`apart`): the engine waits for the disk as it opens.
-    let made = apart("a data directory of another format", move || {
+    // `apart`, on a runtime of its own: the engine waits for the disk as it opens.
+    let made = apart(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1297,32 +1276,24 @@ async fn acknowledged_events(w: &mut Serve) {
 #[when("serve receives SIGTERM")]
 async fn signal(w: &mut Serve) {
     w.audit_directory().await;
-    w.signalled = Some(Instant::now());
-    kill_process(w.served().pid(), Signal::TERM).unwrap();
+    let mut served = w.served.take().expect("a served engine");
+    kill_process(served.pid(), Signal::TERM).unwrap();
+    // Watched from the signal on, on a thread of its own: an exit seen only once the step is polled
+    // would count the steps of other scenarios against the engine, or a late exit as one in time.
+    let watch = move || {
+        let exited = poll(Duration::from_secs(11), || served.exited());
+        (served, exited)
+    };
+    w.stopping = Some(std::thread::spawn(watch));
 }
 
 #[then("serve exits with code 0 within 11 seconds")]
 async fn stopped(w: &mut Serve) {
-    let deadline = w.signalled.unwrap() + Duration::from_secs(11);
-    let mut served = w.served.take().unwrap();
-    // Its exit first: a task run late finds an engine that stopped in time stopped.
-    loop {
-        if let Some(status) = served.exited() {
-            assert_eq!(status.code(), Some(0));
-            let (audit, data_dir) = (std::mem::take(&mut w.audit), w.data_dir());
-            let finished = apart("the check of a stopped engine", move || {
-                served.finished(&data_dir, &audit);
-                audit
-            });
-            w.audit = finished.await;
-            return;
-        }
-        assert!(
-            Instant::now() <= deadline,
-            "serve did not stop within 11 seconds"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let (served, exited) = joined(w.stopping.take().expect("a signal")).await;
+    let status = exited.expect("serve did not stop within 11 seconds");
+    assert_eq!(status.code(), Some(0));
+    let (audit, data_dir) = (w.audit.clone(), w.data_dir());
+    apart(move || served.finished(&data_dir, &audit)).await;
 }
 
 #[then("after the engine is served again, all 100 events read back")]
