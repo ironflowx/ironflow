@@ -45,10 +45,10 @@ After a release is published, the maintainer runs `ci/clean-machine-trial.sh` on
 
 ```sh
 # The archive for the platform and the tag's source, from the release page; sha256sum -c also works.
-shasum -a 256 -c ironflowx-0.7.0-x86_64-unknown-linux-musl.tar.gz.sha256
-tar -xzf ironflowx-0.7.0-x86_64-unknown-linux-musl.tar.gz
-tar -xzf ironflow-0.7.0.tar.gz
-ironflow-0.7.0/ci/clean-machine-trial.sh ./ironflowx
+shasum -a 256 -c ironflowx-0.7.1-x86_64-unknown-linux-musl.tar.gz.sha256
+tar -xzf ironflowx-0.7.1-x86_64-unknown-linux-musl.tar.gz
+tar -xzf ironflow-0.7.1.tar.gz
+ironflow-0.7.1/ci/clean-machine-trial.sh ./ironflowx
 ```
 
 It ends with `trial: passed`, after one line for each of the eleven trials. A failure names the trial and what went wrong: a wait that ran out (`no ready engine`, `no end of run <id>`), a run that did not complete with the function's output, the steps' work in the order it ran against the order expected, or, for a timer, the run as it was read. The script then prints the directory it kept, with each trial's `serve.log`, and `executor.log` and `lines` where it has them. CI runs it against the debug binary in the `test` job.
