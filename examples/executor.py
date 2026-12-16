@@ -24,9 +24,9 @@ Stopping wherever the turn is, in a step too: a step that starts processes shoul
 that a `finally` starts is not begun. Python drops what a handler raises while a finalizer runs:
 a Stopping so dropped is raised again at the step's next call or deadline, or at the next
 SIGTERM, which is why sys.unraisablehook is the executor's while it runs. Python reports no drop
-from a file object's `closed` there, nor from its close() before 3.13: only the next call raises
-one of those again. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the
-engine and the key, as for the CLI.
+from a file object's `closed` there, nor, before 3.13 and outside development mode (-X dev), from
+its close(): only the next call raises one of those again. IRONFLOWX_URL and IRONFLOWX_KEY, a key
+with the `execute` scope, name the engine and the key, as for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
 (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -136,15 +136,15 @@ working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
-# Set as on_term raises Stopping. Python drops an exception that a handler raises while a finalizer
-# runs, as one does when a refusal just read is freed: call() raises it again before each later
-# call, until the turn's handler of Stopping sends the release.
+# Set as Stopping is raised at a SIGTERM, by on_term or overdue(). Python drops an exception that a
+# handler raises while a finalizer runs, as one does when a refusal just read is freed: call()
+# raises it again before each later call, until the turn's handler of Stopping sends the release.
 unwinding = False
 # A Stopping whose drop Python reported to sys.unraisablehook, the executor's: a second SIGTERM or
 # the step's deadline raises it again too, for code that makes no call. Python reports none that a
-# file object's `closed` dropped, nor, before 3.13, one its close() dropped. Each site that raises
-# it again clears this, as the turn's handler does: a later SIGTERM raises nothing in a cleanup or
-# in the release.
+# file object's `closed` dropped, nor, before 3.13 and outside -X dev, one its close() dropped.
+# Each site that raises it again clears this, as the turn's handler does: a later SIGTERM raises
+# nothing in a cleanup or in the release.
 dropped = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
@@ -396,13 +396,15 @@ class Turn:
         `ironflowx.step_timed_out`: a failure sent before it does would stand in that one's place,
         so none is sent. It may do so late, up to the lease's length after its own start, so the
         lease is renewed until the engine says that the execution is over."""
-        global timed_out, working, in_turn
+        global timed_out, working, in_turn, unwinding
         log(f"timeout: step {self.position}, {name}")
         # `working` too: the deadline may have passed just as the work ended.
         timed_out = working = False
         if stopping:
-            # SIGTERM came while the work was ending.
+            # SIGTERM came while the work was ending: as after any Stopping, each later call of the
+            # turn raises it again.
             in_turn = False
+            unwinding = True
             raise Stopping
         while True:
             result = call("Heartbeat", {"leases": [self.lease]})["results"][0]

@@ -6,7 +6,8 @@ a claim granted, with --claimed, which sends SIGTERM again as the subject is abo
 ReleaseRun, or no claim, with --stopped, which sends SIGTERM again as the subject logs that it
 stopped. Python runs the handler there, between two of the finalizer's bytecodes, and drops the
 exception the handler raises: the subject must stop all the same (tests/drain.rs). A run in which
-no handler raised there exits 1: it showed nothing.
+no handler raised there, or in which --claimed or --stopped sent no second SIGTERM, exits 1: it
+showed nothing.
 """
 
 import json
@@ -21,6 +22,16 @@ claimed = sys.argv[1] == "--claimed"
 stopped = sys.argv[1] == "--stopped"
 subject = sys.argv[-1]
 raised = False
+# Whether --claimed or --stopped has sent SIGTERM again.
+again = False
+
+
+def term_again():
+    global again
+    again = True
+    signal.raise_signal(signal.SIGTERM)
+    for _ in range(1000):
+        pass
 
 
 def term():
@@ -70,9 +81,7 @@ class Request(urllib.request.Request):
 
     def __init__(self, url, *args, **kwargs):
         if claimed and url.endswith("/ReleaseRun"):
-            signal.raise_signal(signal.SIGTERM)
-            for _ in range(1000):
-                pass
+            term_again()
         super().__init__(url, *args, **kwargs)
 
 
@@ -82,7 +91,7 @@ class Stderr:
     def write(self, text):
         sys.__stderr__.write(text)
         if "stopped" in text:
-            signal.raise_signal(signal.SIGTERM)
+            term_again()
 
     def flush(self):
         sys.__stderr__.flush()
@@ -99,3 +108,5 @@ try:
 finally:
     if not raised:
         sys.exit("term_in_finalizer: no handler raised inside a finalizer")
+    if (claimed or stopped) and not again:
+        sys.exit("term_in_finalizer: no second SIGTERM")

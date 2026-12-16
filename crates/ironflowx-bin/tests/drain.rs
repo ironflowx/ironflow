@@ -563,6 +563,35 @@ fn executor_py_releases_its_run_when_a_file_object_dropped_its_stop() {
     assert_eq!(door.sent("CompleteStep"), 0);
 }
 
+/// `tests/kit/step_in_finally.py`, the code of a step that SIGTERM stops, and of a step that the
+/// function's `finally` then starts.
+const STEP_IN_FINALLY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/step_in_finally.py");
+
+/// `executor.py` runs [`STEP_IN_FINALLY`], with SIGTERM where `mode` says, at a door that
+/// `answers`. It exits 0 within 5 s of `what`, and the run is given back: the step that the
+/// `finally` starts is not begun.
+fn a_finally_starts_a_step(answers: fn(&str) -> Option<String>, mode: &str, what: &str) {
+    let door = Granting::serve(answers);
+    let command = [EXECUTOR_PY[0], "kit@v1", STEP_IN_FINALLY];
+    let mut running = Running::start_with(&command, &door.url, &[("STEP_IN_FINALLY", mode)]);
+    running.waits_for("BeginStep", || door.sent("BeginStep") >= 1);
+    running.exits_0(what);
+    assert_eq!(door.sent("BeginStep"), 1, "the steps begun, after {what}");
+    assert_eq!(door.sent("ReleaseRun"), 1, "the release, after {what}");
+}
+
+#[test]
+fn executor_py_begins_no_step_that_a_finally_starts_after_a_sigterm() {
+    a_finally_starts_a_step(begins, "work", "the step's BeginStep");
+}
+
+/// So too when SIGTERM comes as the step's work ends after its deadline.
+#[test]
+fn executor_py_begins_no_step_that_a_finally_starts_after_a_sigterm_past_the_deadline() {
+    let what = "the step's BeginStep, the deadline 2 to 3 s later";
+    a_finally_starts_a_step(begins_with_a_deadline, "ending", what);
+}
+
 /// A SIGTERM whose `Stopping` was dropped as an empty claim was read ends the claims, and a later
 /// one, once the claims are over, has nothing left to stop.
 #[test]
