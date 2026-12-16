@@ -282,6 +282,10 @@ def call(method, request):
         raise Refused({"code": "resource_exhausted", "message": "the request exceeds 16 MiB"})
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
+        # SIGTERM gives a claim up: on_term raises Stopping, but Python drops an exception that a
+        # handler raises inside a finalizer, as of a refusal just read. Then this does.
+        if claiming and stopping:
+            raise Stopping
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
         try:
             # A claim waits up to 20 seconds.
