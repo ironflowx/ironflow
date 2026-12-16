@@ -286,8 +286,21 @@ fn listening(line: &str) -> Option<String> {
 /// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
 /// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing.
 pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
+    answering(command, stdin)?.output(what)
+}
+
+/// A command that `answering` started, which `Answering::output` waits for.
+pub struct Answering {
+    child: Child,
+    stdout: File,
+    stderr: File,
+}
+
+/// What `output` does before its wait: starts `command` and gives it `stdin`. For a caller that
+/// starts each process on one thread and waits elsewhere.
+pub fn answering(command: &mut Command, stdin: Option<&[u8]>) -> std::io::Result<Answering> {
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
     let mut child = command
         .stdin(stdin.map_or_else(Stdio::null, |_| Stdio::piped()))
         .stdout(stdout.try_clone()?)
@@ -297,23 +310,34 @@ pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::i
         // One that reads none of it can end first.
         let _ = child.stdin.take().expect("a pipe").write_all(stdin);
     }
-    let Some(status) = poll(ANSWER, || child.try_wait().transpose()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("{what} did not exit in {ANSWER:?}");
-    };
-    let status = status?;
-    let mut out = Output {
-        status,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    // The command wrote at the place it shares with these, which is now each one's end.
-    stdout.rewind()?;
-    stdout.read_to_end(&mut out.stdout)?;
-    stderr.rewind()?;
-    stderr.read_to_end(&mut out.stderr)?;
-    Ok(out)
+    Ok(Answering {
+        child,
+        stdout,
+        stderr,
+    })
+}
+
+impl Answering {
+    /// The rest of `output`: the wait, within `ANSWER`, and what the command wrote.
+    pub fn output(mut self, what: &str) -> std::io::Result<Output> {
+        let Some(status) = poll(ANSWER, || self.child.try_wait().transpose()) else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            panic!("{what} did not exit in {ANSWER:?}");
+        };
+        let status = status?;
+        let mut out = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        // The command wrote at the place it shares with these, which is now each one's end.
+        self.stdout.rewind()?;
+        self.stdout.read_to_end(&mut out.stdout)?;
+        self.stderr.rewind()?;
+        self.stderr.read_to_end(&mut out.stderr)?;
+        Ok(out)
+    }
 }
 
 /// What `f` gives, asked until it gives it. After `LATE` the wait fails as `what`.

@@ -28,8 +28,11 @@ use rustix::process::{Signal, kill_process};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use super::binary::{CALL, Served, client, command, get, output, post_json, serve_command, until};
+use super::binary::{
+    CALL, Served, answering, client, command, get, post_json, serve_command, until,
+};
 use super::output::{Audit, Delivery};
+use super::wait::within;
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 47;
@@ -64,6 +67,28 @@ impl fmt::Debug for Serve {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Serve").finish_non_exhaustive()
     }
+}
+
+/// Longer than any wait given to `apart`, each of which has an end of its own (#53): it only keeps
+/// one that would not end from holding the run.
+const APART: Duration = Duration::from_secs(180);
+
+/// What `f` gives, run on a thread of its own. The scenarios share one task, and a step that held
+/// it would hold the calls of the others too: the host closes a connection that sends it nothing
+/// for 10 seconds, and a client's call ends at its deadline (#11). `what` names `f` if it does not
+/// end in `APART`.
+async fn apart<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    within(APART, f)
+        .await
+        .unwrap_or_else(|| panic!("{what} did not end in {APART:?}"))
+}
+
+/// What `command`, which answers and exits, gives. It starts on the thread that runs every
+/// scenario, as each process of this feature does: a child that another thread starts can inherit
+/// the ends of a pipe in the making on macOS (#53). It is waited for on a thread of its own.
+async fn answered(mut command: Command, what: &'static str) -> Output {
+    let started = answering(&mut command, None).unwrap();
+    apart(what, move || started.output(what).unwrap()).await
 }
 
 /// Sends every request with `query` in its URL.
@@ -139,25 +164,37 @@ impl Serve {
         self.dir.path().join("data")
     }
 
-    fn serve(&mut self, listen: &str) {
-        self.start_unseeded(&mut serve_command(&self.data_dir(), listen));
+    async fn serve(&mut self, listen: &str) {
+        let cmd = serve_command(&self.data_dir(), listen);
+        self.start_unseeded(cmd).await;
     }
 
-    fn start_unseeded(&mut self, cmd: &mut Command) {
+    async fn start_unseeded(&mut self, mut cmd: Command) {
         let publishes = !self.data_dir().join("control.db").exists();
-        self.served = Some(Served::start_command(cmd));
+        self.served = Some(Served::start_command(&mut cmd));
         if publishes {
-            self.served().ready();
+            self.ready().await;
             self.read_published_key();
         }
     }
 
-    fn refused(&mut self, cmd: &mut Command) {
-        let out = output(cmd, None, "a serve that must refuse").unwrap();
+    async fn refused(&mut self, cmd: Command) {
+        let out = answered(cmd, "a serve that must refuse").await;
         assert!(!out.status.success(), "serve must refuse");
         self.audit.output(&out, None);
-        self.audit.directory(&self.data_dir());
+        self.audit_directory().await;
         self.refused_start = Some(out);
+    }
+
+    /// `Audit::directory` on the data directory, on a thread of its own (`apart`): it reads each
+    /// file there.
+    async fn audit_directory(&mut self) {
+        let (audit, data_dir) = (std::mem::take(&mut self.audit), self.data_dir());
+        let audited = apart("the audit of the data directory", move || {
+            audit.directory(&data_dir);
+            audit
+        });
+        self.audit = audited.await;
     }
 
     fn start_error(&self) -> (i32, Value) {
@@ -177,6 +214,35 @@ impl Serve {
         self.served.as_ref().expect("a served engine")
     }
 
+    /// What `f` makes of the engine, on a thread of its own (`apart`). The engine comes back to the
+    /// scenario even when `f` panics, so its teardown still stops and audits it.
+    async fn with_served<T: Send + 'static>(
+        &mut self,
+        what: &str,
+        f: impl FnOnce(&Served) -> T + Send + 'static,
+    ) -> T {
+        let served = self.served.take().expect("a served engine");
+        let (served, value) = apart(what, move || {
+            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&served)));
+            (served, value)
+        })
+        .await;
+        self.served = Some(served);
+        value.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    async fn ready(&mut self) {
+        self.with_served("the wait for ready", Served::ready).await;
+    }
+
+    /// Until the log has a line that contains `text`.
+    async fn logged(&mut self, text: String) {
+        self.with_served("the wait for the log", move |served| {
+            until("logged", || served.log().contains(&text).then_some(()));
+        })
+        .await;
+    }
+
     fn key(&self) -> &str {
         self.key.as_deref().expect("an admin key")
     }
@@ -194,9 +260,14 @@ impl Serve {
         self.audit.file_key(self.key.as_deref().unwrap());
     }
 
-    fn stop(&mut self) -> String {
+    async fn stop(&mut self) -> String {
+        let served = self.served.take().expect("a served engine");
         let data_dir = self.data_dir();
-        self.served.take().unwrap().stop(&data_dir, &self.audit)
+        let audit = std::mem::take(&mut self.audit);
+        let stopped = apart("the stop", move || (served.stop(&data_dir, &audit), audit));
+        let (log, audit) = stopped.await;
+        self.audit = audit;
+        log
     }
 
     /// Each call through it ends within `CALL`, as a `client`'s does.
@@ -282,44 +353,48 @@ fn fresh(w: &mut Serve) {
 fn no_variables(_: &mut Serve) {}
 
 #[when("the engine is served on the data directory")]
-fn served(w: &mut Serve) {
-    w.serve("127.0.0.1:0");
+async fn served(w: &mut Serve) {
+    w.serve("127.0.0.1:0").await;
 }
 
 #[when("the engine is served on it")]
-fn refused_start(w: &mut Serve) {
-    w.refused(&mut serve_command(&w.data_dir(), "127.0.0.1:0"));
+async fn refused_start(w: &mut Serve) {
+    let cmd = serve_command(&w.data_dir(), "127.0.0.1:0");
+    w.refused(cmd).await;
 }
 
 #[when(expr = "the engine is served on {string}")]
-fn served_on(w: &mut Serve, listen: String) {
-    w.serve(&listen);
+async fn served_on(w: &mut Serve, listen: String) {
+    w.serve(&listen).await;
 }
 
 #[given(r#"the engine is served and "admin.key" is still there"#)]
 #[given("the engine is served and an admin key is known")]
 #[given("the engine is served and a client holds the bootstrap key")]
-fn served_with_key(w: &mut Serve) {
-    w.serve("127.0.0.1:0");
-    w.served().ready();
+async fn served_with_key(w: &mut Serve) {
+    w.serve("127.0.0.1:0").await;
+    w.ready().await;
     w.read_key();
 }
 
 #[when("the engine is served and becomes ready")]
-fn starts_and_becomes_ready(w: &mut Serve) {
-    served(w);
-    becomes_ready(w);
+async fn starts_and_becomes_ready(w: &mut Serve) {
+    served(w).await;
+    becomes_ready(w).await;
 }
 
 #[then(expr = "GET {string} answers 200 with no key")]
-fn public_endpoint(w: &mut Serve, path: String) {
-    assert_eq!(get(&w.served().url(), &path), 200);
+async fn public_endpoint(w: &mut Serve, path: String) {
+    let url = w.served().url();
+    assert_eq!(apart("a GET", move || get(&url, &path)).await, 200);
 }
 
 #[then(regex = r#"^"ironflowx describe" lists neither$"#)]
-fn no_health_operations(w: &mut Serve) {
+async fn no_health_operations(w: &mut Serve) {
     w.read_key();
-    let out = output(command().arg("describe"), None, "ironflowx describe").unwrap();
+    let mut describe = command();
+    describe.arg("describe");
+    let out = answered(describe, "ironflowx describe").await;
     w.audit.output(&out, None);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
@@ -336,8 +411,8 @@ fn no_health_operations(w: &mut Serve) {
 }
 
 #[then("the engine becomes ready")]
-fn becomes_ready(w: &mut Serve) {
-    w.served().ready();
+async fn becomes_ready(w: &mut Serve) {
+    w.ready().await;
 }
 
 fn mode(path: &Path) -> String {
@@ -356,12 +431,12 @@ fn file_mode(w: &mut Serve, name: String, expected: String) {
 }
 
 #[then(expr = "the log names the path of {string} and does not contain the key")]
-fn log_names(w: &mut Serve, name: String) {
+async fn log_names(w: &mut Serve, name: String) {
     w.read_key();
     let path = w.data_dir().join(name);
     // As a log line holds it: a JSON string, its quotes included.
     let path = serde_json::to_string(&path.to_string_lossy()).unwrap();
-    until("logged", || w.served().log().contains(&path).then_some(()));
+    w.logged(path).await;
     let log = w.served().log();
     w.audit.check(log.as_bytes(), "bootstrap log");
 }
@@ -380,16 +455,17 @@ async fn key_scopes(w: &mut Serve) {
     assert_eq!(me.scopes, all.into());
     assert_eq!(me.expires_at, None);
     // The log, once it is whole.
-    w.stop();
+    w.stop().await;
 }
 
 #[then(regex = r#"^the log has one "listening" line whose URL answers GET "/health" with 200$"#)]
-fn one_listening_line(w: &mut Serve) {
-    w.served().ready();
+async fn one_listening_line(w: &mut Serve) {
+    w.ready().await;
     let urls = w.served().listening();
     assert_eq!(urls.len(), 1, "{}", w.served().log());
     assert!(!urls[0].ends_with(":0"), "{urls:?}");
-    assert_eq!(get(&urls[0], "/health"), 200);
+    let url = urls[0].clone();
+    assert_eq!(apart("a GET", move || get(&url, "/health")).await, 200);
 }
 
 #[when(regex = "^whoami is called over Connect with (.+)$")]
@@ -481,7 +557,7 @@ fn refused_as_invalid(w: &mut Serve) {
     regex = r#"^the engine is served(?: and|,) a client holds a ("write"|"read"|"write" and "read") key(?: and an observer holds a ("read") key)?$"#
 )]
 async fn served_with_client(w: &mut Serve, client: String, observer: String) {
-    served_with_key(w);
+    served_with_key(w).await;
     w.client_key = Some(w.create(&client).await);
     if !observer.is_empty() {
         w.observer_key = Some(w.create(&observer).await);
@@ -583,7 +659,8 @@ async fn the_time_is(w: &mut Serve) {
     let id = emitted.as_ref().expect("an event").event_id;
     let body = format!(r#"{{"event_id":"{id}"}}"#);
     let rpc = Operation::GetEvent.rpc();
-    let event = post_json(&w.served().url(), rpc, w.client_key(), &body);
+    let (url, key) = (w.served().url(), w.client_key().to_owned());
+    let event = apart("a POST", move || post_json(&url, rpc, &key, &body)).await;
     let time = event["time"].as_str().expect("a time").to_owned();
     // 2027-01-15T08:00:00Z or 2027-01-15T08:00:00.123Z
     let shape: String = time
@@ -708,14 +785,10 @@ async fn only_the_bootstrap_key(w: &mut Serve) {
     assert_eq!(page.next, None);
 }
 
-fn new_seed(audit: &mut Audit) -> String {
-    let seed = &mut command();
-    let out = output(
-        seed.args(["seed", "generate"]),
-        None,
-        "ironflowx seed generate",
-    )
-    .unwrap();
+async fn new_seed(audit: &mut Audit) -> String {
+    let mut generate = command();
+    generate.args(["seed", "generate"]);
+    let out = answered(generate, "ironflowx seed generate").await;
     assert_eq!(out.status.code(), Some(0));
     audit.output(&out, Some(Delivery::SeedOrRecovery));
     assert!(out.stderr.is_empty(), "seed generation wrote stderr");
@@ -724,9 +797,9 @@ fn new_seed(audit: &mut Audit) -> String {
 }
 
 #[given("the engine was served once and stopped")]
-fn was_served(w: &mut Serve) {
-    served_with_key(w);
-    w.stop();
+async fn was_served(w: &mut Serve) {
+    served_with_key(w).await;
+    w.stop().await;
 }
 
 #[given(r#""admin.key" was deleted"#)]
@@ -738,13 +811,13 @@ fn deleted_key(w: &mut Serve) {
 }
 
 #[when("the engine is served again")]
-fn served_again(w: &mut Serve) {
-    w.serve("127.0.0.1:0");
+async fn served_again(w: &mut Serve) {
+    w.serve("127.0.0.1:0").await;
 }
 
 #[then(r#""admin.key" does not exist"#)]
-fn no_key_file(w: &mut Serve) {
-    w.served().ready();
+async fn no_key_file(w: &mut Serve) {
+    w.ready().await;
     assert!(!w.data_dir().join("admin.key").exists());
 }
 
@@ -767,7 +840,7 @@ async fn authenticates(w: &mut Serve) {
 
 #[given("the engine is served and its bootstrap key revoked itself")]
 async fn revoked_bootstrap(w: &mut Serve) {
-    served_with_key(w);
+    served_with_key(w).await;
     let client = client(&w.served().url());
     let cx = Call::with_key(Secret::new(w.key().to_owned()));
     let key_id = w.key()[4..40].to_owned();
@@ -779,22 +852,22 @@ async fn revoked_bootstrap(w: &mut Serve) {
 
 #[when(r#""ironflowx recover-key" runs on the data directory"#)]
 #[when(r#""ironflowx recover-key" runs on the data directory and no other flag"#)]
-fn recover_to_file(w: &mut Serve) {
-    recover(w, false);
+async fn recover_to_file(w: &mut Serve) {
+    recover(w, false).await;
 }
 
 #[when(r#""ironflowx recover-key" runs on the data directory and --stdout"#)]
-fn recover_to_stdout(w: &mut Serve) {
-    recover(w, true);
+async fn recover_to_stdout(w: &mut Serve) {
+    recover(w, true).await;
 }
 
-fn recover(w: &mut Serve, stdout: bool) {
+async fn recover(w: &mut Serve, stdout: bool) {
     let mut cmd = command();
     cmd.args(["recover-key", "--data-dir"]).arg(w.data_dir());
     if stdout {
         cmd.arg("--stdout");
     }
-    let out = output(&mut cmd, None, "ironflowx recover-key").unwrap();
+    let out = answered(cmd, "ironflowx recover-key").await;
     if out.status.success() && !stdout {
         w.read_published_key();
     }
@@ -846,7 +919,7 @@ async fn recovered_origin(w: &mut Serve) {
     );
     assert_eq!(keys[1].1, KeyOrigin::Minted);
     assert_eq!(page.next, None);
-    w.stop();
+    w.stop().await;
 }
 
 #[then("it exits with code 2 and an envelope whose hint names --stdout")]
@@ -870,8 +943,8 @@ fn unchanged_key(w: &mut Serve) {
 
 #[given(r#"a seed key made with "ironflowx seed generate""#)]
 #[given("a seed key A in a file named by --seed-file")]
-fn generated_seed(w: &mut Serve) {
-    w.seed = Some(new_seed(&mut w.audit));
+async fn generated_seed(w: &mut Serve) {
+    w.seed = Some(new_seed(&mut w.audit).await);
 }
 
 #[when(regex = "^the engine is served with the seed given (.*)$")]
@@ -893,8 +966,8 @@ fn serve_seed(w: &mut Serve, source: String) {
 }
 
 #[given("a seed key B as the value of IRONFLOWX_SEED")]
-fn another_seed(w: &mut Serve) {
-    w.client_key = Some(new_seed(&mut w.audit));
+async fn another_seed(w: &mut Serve) {
+    w.client_key = Some(new_seed(&mut w.audit).await);
 }
 
 #[given(r#""not-a-key-but-secret" as the value of IRONFLOWX_SEED"#)]
@@ -907,20 +980,21 @@ fn malformed_seed(w: &mut Serve) {
 }
 
 #[when("the engine is served")]
-fn start_with_inputs(w: &mut Serve) {
+async fn start_with_inputs(w: &mut Serve) {
     let mut cmd = serve_command(&w.data_dir(), "127.0.0.1:0");
     if let Some(key) = &w.client_key {
         cmd.env("IRONFLOWX_SEED", key);
         if w.seed.is_some() {
             cmd.arg("--seed-file").arg(w.seed_file());
         }
-        w.refused(&mut cmd);
+        w.refused(cmd).await;
     } else if w.taken.is_some() {
         let listen = w.taken.as_ref().unwrap().local_addr().unwrap().to_string();
-        w.refused(&mut serve_command(&w.data_dir(), &listen));
+        let cmd = serve_command(&w.data_dir(), &listen);
+        w.refused(cmd).await;
     } else {
         cmd.envs(&w.start_environment);
-        w.start_unseeded(&mut cmd);
+        w.start_unseeded(cmd).await;
     }
 }
 
@@ -970,13 +1044,14 @@ fn address_taken(w: &mut Serve) {
 }
 
 #[given("the engine is served on the data directory")]
-fn first_engine(w: &mut Serve) {
-    served_with_key(w);
+async fn first_engine(w: &mut Serve) {
+    served_with_key(w).await;
 }
 
 #[when("a second engine is served on the same data directory and another address")]
-fn second_engine(w: &mut Serve) {
-    w.refused(&mut serve_command(&w.data_dir(), "127.0.0.1:0"));
+async fn second_engine(w: &mut Serve) {
+    let cmd = serve_command(&w.data_dir(), "127.0.0.1:0");
+    w.refused(cmd).await;
 }
 
 #[then(r#"the second exits with code 8 and an envelope with code "unavailable""#)]
@@ -993,15 +1068,25 @@ async fn first_still_answers(w: &mut Serve) {
 async fn different_format(w: &mut Serve) {
     use ironflowx_operations::{Engine, HostClock};
     let dir = w.data_dir();
-    let opened = Engine::open(&dir, HostClock, None).await.unwrap();
-    opened.engine.close().await;
-    std::fs::remove_dir_all(dir.join("ledgers")).unwrap();
-    std::fs::create_dir(dir.join("ledgers")).unwrap();
-    let control = dir.join("control.db");
-    let db = rusqlite::Connection::open(&control).unwrap();
-    db.execute_batch("UPDATE meta SET format = 1").unwrap();
-    drop(db);
-    w.control_before = Some(std::fs::read(control).unwrap());
+    // On a thread and a runtime of its own (`apart`): the engine waits for the disk as it opens.
+    let made = apart("a data directory of another format", move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let opened = Engine::open(&dir, HostClock, None).await.unwrap();
+            opened.engine.close().await;
+        });
+        std::fs::remove_dir_all(dir.join("ledgers")).unwrap();
+        std::fs::create_dir(dir.join("ledgers")).unwrap();
+        let control = dir.join("control.db");
+        let db = rusqlite::Connection::open(&control).unwrap();
+        db.execute_batch("UPDATE meta SET format = 1").unwrap();
+        drop(db);
+        std::fs::read(control).unwrap()
+    });
+    w.control_before = Some(made.await);
 }
 
 #[then(
@@ -1030,8 +1115,8 @@ fn still_other_format(w: &mut Serve) {
 }
 
 #[then(regex = "^the log (does|does not) warn that keys travel in clear without a TLS proxy$")]
-fn cleartext_warning(w: &mut Serve, expected: String) {
-    w.served().ready();
+async fn cleartext_warning(w: &mut Serve, expected: String) {
+    w.ready().await;
     assert_eq!(
         w.served()
             .log()
@@ -1047,9 +1132,9 @@ fn unknown_setting(w: &mut Serve) {
 }
 
 #[then("the log warns once that IRONFLOWX_LISEN is not a setting")]
-fn setting_warning(w: &mut Serve) {
-    w.served().ready();
-    let log = w.stop();
+async fn setting_warning(w: &mut Serve) {
+    w.ready().await;
+    let log = w.stop().await;
     assert_eq!(log.matches("IRONFLOWX_LISEN is not a setting").count(), 1);
 }
 
@@ -1060,15 +1145,15 @@ fn directory_a(w: &mut Serve) {
 }
 
 #[when("the engine is served with --data-dir naming directory B")]
-fn directory_b(w: &mut Serve) {
+async fn directory_b(w: &mut Serve) {
     let mut cmd = serve_command(&w.data_dir(), "127.0.0.1:0");
     cmd.envs(&w.start_environment);
-    w.start_unseeded(&mut cmd);
+    w.start_unseeded(cmd).await;
 }
 
 #[then("directory B holds the engine and directory A does not exist")]
-fn only_directory_b(w: &mut Serve) {
-    w.served().ready();
+async fn only_directory_b(w: &mut Serve) {
+    w.ready().await;
     assert!(w.data_dir().join("control.db").is_file());
     assert!(!w.dir.path().join("a").exists());
 }
@@ -1104,9 +1189,9 @@ fn stale_kept(w: &mut Serve) {
     "the engine was served with seed key A, which created an admin key K and was revoked by K, and stopped"
 )]
 async fn revoked_seed(w: &mut Serve) {
-    generated_seed(w);
+    generated_seed(w).await;
     serve_seed(w, "as the value of IRONFLOWX_SEED".into());
-    w.served().ready();
+    w.ready().await;
     let client = client(&w.served().url());
     let seed = w.seed.as_ref().unwrap();
     let a = Call::with_key(Secret::new(seed.to_owned()));
@@ -1131,7 +1216,7 @@ async fn revoked_seed(w: &mut Serve) {
         )
         .await
         .unwrap();
-    w.stop();
+    w.stop().await;
 }
 
 #[when("the engine is served with seed key A")]
@@ -1140,13 +1225,8 @@ fn restart_with_seed(w: &mut Serve) {
 }
 
 #[then("the log warns that the seed is revoked")]
-fn seed_warning(w: &mut Serve) {
-    until("seed revoked", || {
-        w.served()
-            .log()
-            .contains("the seed is revoked")
-            .then_some(())
-    });
+async fn seed_warning(w: &mut Serve) {
+    w.logged("the seed is revoked".to_owned()).await;
 }
 
 #[then("key A is refused as an invalid key")]
@@ -1169,12 +1249,13 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
         .max_concurrent_scenarios(super::adapter::BINARIES)
         .with_parser(parser)
         .after(|_, _, _, _, world| {
-            if let Some(world) = world
-                && world.served.is_some()
-            {
-                world.stop();
-            }
-            Box::pin(async {})
+            Box::pin(async move {
+                if let Some(world) = world
+                    && world.served.is_some()
+                {
+                    world.stop().await;
+                }
+            })
         })
         .fail_on_skipped()
         .filter_run(
@@ -1191,7 +1272,7 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
 
 #[given("the engine is served and a client emitted 100 events and saw each acknowledged")]
 async fn acknowledged_events(w: &mut Serve) {
-    served_with_key(w);
+    served_with_key(w).await;
     let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     for _ in 0..100 {
@@ -1214,8 +1295,8 @@ async fn acknowledged_events(w: &mut Serve) {
 }
 
 #[when("serve receives SIGTERM")]
-fn signal(w: &mut Serve) {
-    w.audit.directory(&w.data_dir());
+async fn signal(w: &mut Serve) {
+    w.audit_directory().await;
     w.signalled = Some(Instant::now());
     kill_process(w.served().pid(), Signal::TERM).unwrap();
 }
@@ -1224,24 +1305,30 @@ fn signal(w: &mut Serve) {
 async fn stopped(w: &mut Serve) {
     let deadline = w.signalled.unwrap() + Duration::from_secs(11);
     let mut served = w.served.take().unwrap();
+    // Its exit first: a task run late finds an engine that stopped in time stopped.
     loop {
+        if let Some(status) = served.exited() {
+            assert_eq!(status.code(), Some(0));
+            let (audit, data_dir) = (std::mem::take(&mut w.audit), w.data_dir());
+            let finished = apart("the check of a stopped engine", move || {
+                served.finished(&data_dir, &audit);
+                audit
+            });
+            w.audit = finished.await;
+            return;
+        }
         assert!(
             Instant::now() <= deadline,
             "serve did not stop within 11 seconds"
         );
-        if let Some(status) = served.exited() {
-            assert_eq!(status.code(), Some(0));
-            served.finished(&w.data_dir(), &w.audit);
-            return;
-        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[then("after the engine is served again, all 100 events read back")]
 async fn still_there(w: &mut Serve) {
-    served_again(w);
-    w.served().ready();
+    served_again(w).await;
+    w.ready().await;
     let client = client(&w.served().url());
     let call = Call::with_key(Secret::new(w.key().to_owned()));
     let page = client

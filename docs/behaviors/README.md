@@ -64,6 +64,8 @@ On app revision `d5bc75b`, four concurrent runs of `serve.feature` reproduced th
 
 The serve, events and tenancy runners share a limit of eight concurrent binary scenarios. With that limit, all 47 serve scenarios passed in each of four concurrent runs.
 
+No step of `serve.feature` now holds the thread that runs the scenarios. Each wait for the engine, a command, a socket probe or the disk runs on a thread of its own (`apart` in `serve.rs`), and each process still starts on that one thread. So a call's deadline and the host's 10 s timer measure the engine, not the steps of other scenarios. The limit stays.
+
 ## A hang of `executors.feature` on macOS
 
 For [issue #53](https://github.com/ironflowx/ironflow/issues/53): on macOS a run of `executors.feature` now and then stopped, for over an hour or for good, with every process idle.
