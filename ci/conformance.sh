@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Usage: ci/conformance.sh <path-to-foundation>
-# Runs this repository's suite (the `test` job of .github/workflows/ci.yml) against the foundation
-# checkout at <path>, in place of the crates.io version Cargo.toml pins (or the foundation commit,
-# while an app pair waits for foundation to publish), through a [patch] of that source in a
-# temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR. The vendored
-# test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten with
-# <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
-# pin. Cargo.lock and the vendored files are restored on exit. The build goes to
-# target/conformance, unless CARGO_TARGET_DIR is set.
+# Runs this repository's lints and suite (the `clippy` and `test` jobs of .github/workflows/ci.yml)
+# against the foundation checkout at <path>, in place of the crates.io version Cargo.toml pins (or
+# the foundation commit, while an app pair waits for foundation to publish), through a [patch] of
+# that source in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR.
+# The vendored test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten
+# with <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
+# pin. Cargo.lock and the vendored files are restored on exit. The build goes to target/conformance,
+# unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
@@ -81,6 +81,11 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/conformance}
 # pin's, so the suite's --locked calls build them; then refuse a run that would test the pin.
 cargo update "${crates[@]/#/--package=}"
 ci/patched.sh "$foundation"
+# The clippy job's two passes, with <path>'s helpers in: a helper change can leave an item unused,
+# or an #[expect] unmet, in a test binary that includes it, and only the lints see that. First, as
+# they fail in minutes and the suite takes many.
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked --features ironflowx-bin/__fault-points -- -D warnings
 # The kit's link test reads the lock as pinned, not as this run moved it (kit.rs).
 CONFORMANCE_PINNED_LOCK=$lock cargo test --workspace --locked
 ci/serve-lifecycle.sh
