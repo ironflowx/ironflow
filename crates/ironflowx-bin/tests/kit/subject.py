@@ -12,6 +12,7 @@ With --broken it breaks one rule for each kit scenario, at the lines marked `fla
 kit must fail every scenario and name its rule, and it exits 1 on SIGTERM, which the kit notes.
 """
 
+import base64
 import json
 import os
 import signal
@@ -49,6 +50,27 @@ class Stopping(BaseException):
     """SIGTERM arrived."""
 
 
+def info(error):
+    """A refusal's ErrorInfo as {field number: text}: kind 1, message 2, hint 3, reason 4."""
+    fields = {}
+    for detail in error.get("details") or []:
+        if detail.get("type") != "ironflowx.v1.ErrorInfo":
+            continue
+        value = detail["value"]
+        data, at = base64.b64decode(value + "=" * (-len(value) % 4)), 0
+        # Each field is a tag byte, a varint length and that many bytes of UTF-8.
+        while at < len(data):
+            number, size, shift, at = data[at] >> 3, 0, 0, at + 1
+            while True:
+                size |= (data[at] & 0x7F) << shift
+                shift, at = shift + 7, at + 1
+                if data[at - 1] < 0x80:
+                    break
+            fields[number] = data[at : at + size].decode()
+            at += size
+    return fields
+
+
 def post(method, request):
     """One call: its answer, or Conflict, Draining or Lost."""
     url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
@@ -65,7 +87,11 @@ def post(method, request):
             raise Lost from None
         if code == "failed_precondition":
             raise Conflict from None
-        if code == "unavailable" and error.get("message") == "the engine is stopping":
+        fields = info(error)
+        # By the reason, or, from an engine of 0.7.0 or earlier, which names none, by the text: in
+        # the message, or in the hint from a door that has stopped serving.
+        stopping = "the engine is stopping" in (error.get("message"), fields.get(3))
+        if code == "unavailable" and (fields.get(4) == "engine_stopping" or stopping):
             raise Draining from None
         if code in ("unavailable", "unknown"):
             raise Lost from None

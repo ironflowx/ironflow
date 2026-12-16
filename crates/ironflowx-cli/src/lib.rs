@@ -635,6 +635,10 @@ pub fn end(result: Result<(), OpError>) -> ExitCode {
     if let Some(hint) = e.hint {
         envelope["hint"] = hint.into();
     }
+    // What a client branches on within a kind, as `engine_stopping` (foundation's D192).
+    if let Some(reason) = e.reason {
+        envelope["reason"] = reason.into();
+    }
     // The exit code still says what happened.
     let _ = writeln!(io::stderr(), "{envelope}");
     ExitCode::from(e.kind.exit_code())

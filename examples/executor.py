@@ -69,7 +69,9 @@ STATUS = {
     "unavailable": 503,
 }
 
-# What a draining engine says as it refuses a claim.
+# The reason of a claim's refusal by a draining engine, and what an engine of 0.7.0 or earlier,
+# which names no reason, says instead.
+ENGINE_STOPPING = "engine_stopping"
 DRAINING = "the engine is stopping"
 
 # What each answer holds one of; an answer with none of them is not the engine's.
@@ -260,9 +262,11 @@ def info(error):
 
 
 def draining(error):
-    """Whether a claim's refusal says the engine is stopping (#unavailable-drain): the engine in
-    the refusal's message, and a door that has stopped serving in its hint."""
-    return DRAINING in (error.get("message"), info(error).get(3))
+    """Whether a claim's refusal says the engine is stopping (#unavailable-drain): by its reason,
+    or, from an engine of 0.7.0 or earlier, which names none, the engine in the refusal's message
+    and a door that has stopped serving in its hint."""
+    fields = info(error)
+    return fields.get(4) == ENGINE_STOPPING or DRAINING in (error.get("message"), fields.get(3))
 
 
 def call(method, request):
@@ -289,7 +293,7 @@ def call(method, request):
                 code = error["code"] if engines(error, e.code) else None
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 code = None
-            # A draining engine refuses claims, and says so in these words (#unavailable-drain).
+            # A draining engine refuses claims, and says so (#unavailable-drain).
             # Its other calls are still served, and are sent again like any other.
             if (code, method) == ("unavailable", "ClaimRun") and draining(error):
                 raise Draining from None
