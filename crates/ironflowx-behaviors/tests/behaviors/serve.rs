@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +43,8 @@ pub const RUNS: usize = 47;
 #[world(init = Self::new)]
 pub struct Serve {
     served: Option<Served>,
-    dir: TempDir,
+    /// Shared with a thread that may outlive the scenario (HOST-011), so it stays until both end.
+    dir: Arc<TempDir>,
     refused_start: Option<Output>,
     recovery: Option<Output>,
     taken: Option<TcpListener>,
@@ -61,9 +63,13 @@ pub struct Serve {
     event: Option<Event>,
     acknowledged: Vec<ironflowx_core::EventId>,
     /// The watch of a signalled engine's exit (`signal`).
-    stopping: Option<JoinHandle<(Served, Option<ExitStatus>)>>,
+    stopping: Option<JoinHandle<Watched>>,
     audit: Audit,
 }
+
+/// What the watch of `signal` saw: the engine, its exit if it was seen, and whether that was by
+/// the deadline.
+type Watched = (Served, Option<ExitStatus>, bool);
 
 impl fmt::Debug for Serve {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,7 +139,7 @@ impl Serve {
             seed: None,
             control_before: None,
             start_environment: BTreeMap::new(),
-            dir,
+            dir: Arc::new(dir),
             key: None,
             answer: None,
             created: None,
@@ -212,6 +218,24 @@ impl Serve {
         .await;
         self.served = Some(served);
         value.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// The end of the watch that `signal` began: the engine's exit, if it was seen by the deadline.
+    /// Then the engine is checked whole, `apart`, as a stop checks it. One that still runs is
+    /// killed first: it is not reaped, so its ID is still its own. `stopped` and the After hook
+    /// both end the watch here, so no scenario skips the check.
+    async fn watched(&mut self, watch: JoinHandle<Watched>) -> Option<ExitStatus> {
+        let (mut served, exited, in_time) = joined(watch).await;
+        let (audit, data_dir) = (self.audit.clone(), self.data_dir());
+        apart(move || {
+            if exited.is_none() {
+                let _ = kill_process(served.pid(), Signal::KILL);
+                until("killed", || served.exited());
+            }
+            served.finished(&data_dir, &audit);
+        })
+        .await;
+        exited.filter(|_| in_time)
     }
 
     async fn ready(&mut self) {
@@ -1046,10 +1070,12 @@ async fn first_still_answers(w: &mut Serve) {
 #[given("a data directory whose control plane has another format version")]
 async fn different_format(w: &mut Serve) {
     use ironflowx_operations::{Engine, HostClock};
-    let dir = w.data_dir();
+    let (dir, keep) = (w.data_dir(), w.dir.clone());
     // On a thread and a runtime of its own: the engine waits for the disk as it opens and closes.
-    // Bounded, unlike `apart`: it owns no process, so a thread left at the bound leaves none.
+    // Bounded, unlike `apart`: it owns no process, so a thread left at the bound leaves none, and
+    // it holds the scenario's directory, so it cannot make it again once the scenario has ended.
     let made = within(Duration::from_secs(60), move || {
+        let _keep = keep;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1232,11 +1258,10 @@ pub async fn run(parser: super::Unescaped) -> (bool, usize) {
         .after(|_, _, _, _, world| {
             Box::pin(async move {
                 let Some(world) = world else { return };
-                // A watch no step took: its engine is killed, if it still runs, and reaped before
-                // the run can end.
+                // A watch no step took: its engine is checked, as `stopped` checks it, before the
+                // run can end.
                 if let Some(watch) = world.stopping.take() {
-                    let (served, _) = joined(watch).await;
-                    apart(move || drop(served)).await;
+                    world.watched(watch).await;
                 }
                 if world.served.is_some() {
                     world.stop().await;
@@ -1293,7 +1318,7 @@ async fn signal(w: &mut Serve) {
             let exited = served.exited();
             let in_time = Instant::now() <= deadline;
             if exited.is_some() || !in_time {
-                return (served, exited.filter(|_| in_time));
+                return (served, exited, in_time);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1303,15 +1328,10 @@ async fn signal(w: &mut Serve) {
 
 #[then("serve exits with code 0 within 11 seconds")]
 async fn stopped(w: &mut Serve) {
-    let (served, exited) = joined(w.stopping.take().expect("a signal")).await;
-    let Some(status) = exited else {
-        // Killed, if it still runs, and reaped apart.
-        apart(move || drop(served)).await;
-        panic!("serve did not stop within 11 seconds");
-    };
+    let watch = w.stopping.take().expect("a signal");
+    let status = w.watched(watch).await;
+    let status = status.expect("serve did not stop within 11 seconds");
     assert_eq!(status.code(), Some(0));
-    let (audit, data_dir) = (w.audit.clone(), w.data_dir());
-    apart(move || served.finished(&data_dir, &audit)).await;
 }
 
 #[then("after the engine is served again, all 100 events read back")]
