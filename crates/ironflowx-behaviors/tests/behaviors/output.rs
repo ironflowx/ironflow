@@ -30,7 +30,8 @@ impl Delivery {
     }
 }
 
-#[derive(Default)]
+/// Cloned for a check on another thread, so the scenario keeps its own when the check panics.
+#[derive(Clone, Default)]
 pub struct Audit {
     keys: Vec<String>,
     malformed: Vec<String>,
