@@ -54,20 +54,25 @@ def info(error):
     """A refusal's ErrorInfo as {field number: text}: kind 1, message 2, hint 3, reason 4."""
     fields = {}
     for detail in error.get("details") or []:
-        if detail.get("type") != "ironflowx.v1.ErrorInfo":
+        if not isinstance(detail, dict) or detail.get("type") != "ironflowx.v1.ErrorInfo":
             continue
-        value = detail["value"]
-        data, at = base64.b64decode(value + "=" * (-len(value) % 4)), 0
-        # Each field is a tag byte, a varint length and that many bytes of UTF-8.
-        while at < len(data):
-            number, size, shift, at = data[at] >> 3, 0, 0, at + 1
-            while True:
-                size |= (data[at] & 0x7F) << shift
-                shift, at = shift + 7, at + 1
-                if data[at - 1] < 0x80:
+        try:
+            value = detail["value"]
+            data, at = base64.b64decode(value + "=" * (-len(value) % 4)), 0
+            # Each field is a tag byte, a varint length and that many bytes of UTF-8.
+            while at < len(data):
+                number, kind, size, shift, at = data[at] >> 3, data[at] & 7, 0, 0, at + 1
+                while True:
+                    size |= (data[at] & 0x7F) << shift
+                    shift, at = shift + 7, at + 1
+                    if data[at - 1] < 0x80:
+                        break
+                if kind != 2:
                     break
-            fields[number] = data[at : at + size].decode()
-            at += size
+                fields[number] = data[at : at + size].decode()
+                at += size
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
     return fields
 
 
@@ -87,12 +92,15 @@ def post(method, request):
             raise Lost from None
         if code == "failed_precondition":
             raise Conflict from None
-        fields = info(error)
-        # By the reason, or, from an engine of 0.7.0 or earlier, which names none, by the text: in
-        # the message, or in the hint from a door that has stopped serving.
-        stopping = "the engine is stopping" in (error.get("message"), fields.get(3))
-        if code == "unavailable" and (fields.get(4) == "engine_stopping" or stopping):
-            raise Draining from None
+        # A claim refused because the engine is stopping (#unavailable-drain): by the reason, or,
+        # from an engine of 0.7.0 or earlier, which names none, by the text, in the message or in
+        # the hint from a door that has stopped serving. A lease call refused so is sent again.
+        if (code, method) == ("unavailable", "ClaimRun"):
+            fields = info(error)
+            reason = fields.get(4)
+            text = "the engine is stopping" in (error.get("message"), fields.get(3))
+            if reason == "engine_stopping" or (not reason and text):
+                raise Draining from None
         if code in ("unavailable", "unknown"):
             raise Lost from None
         sys.exit(f"subject: {method} refused: {error}")

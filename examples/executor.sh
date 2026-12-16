@@ -164,8 +164,8 @@ claim_run() {
     [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || return "$code"
     hint=$(jq -r '.hint // empty' "$tmp/claim" 2>/dev/null)
     reason=$(jq -r '.reason // empty' "$tmp/claim" 2>/dev/null)
-    if [ "$code" -eq 8 ] && { [ "$reason" = engine_stopping ] || [ "$message" = "$draining" ] ||
-      [ "$hint" = "$draining" ]; }; then
+    if [ "$code" -eq 8 ] && { [ "$reason" = engine_stopping ] || { [ -z "$reason" ] &&
+      { [ "$message" = "$draining" ] || [ "$hint" = "$draining" ]; }; }; }; then
       log "$draining"
       stopping=1
       return 0

@@ -3,7 +3,8 @@
 //! an engine of 0.7.0 or earlier, which names no reason, by the text in its message or, from a
 //! door that has stopped serving, in its hint. A door here answers every claim with one refusal:
 //! the kit's `drain` scenario drains an engine of this build, which sends the reason and the text
-//! together, so it cannot tell which of them a subject reads.
+//! together, so it cannot tell which of them a subject reads. A lease call refused so is sent
+//! again, as any `Unavailable`.
 
 #[allow(dead_code)]
 mod children;
@@ -11,15 +12,16 @@ mod children;
 #[allow(dead_code)]
 mod common;
 
-use std::net::SocketAddr;
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{KEY, Recording, serving};
 use ironflowx_core::ErrorKind;
-use ironflowx_proto::OpError;
+use ironflowx_proto::{OpError, wire};
 use rustix::process::{Pid, Signal, kill_process};
 
 const STOPPING: &str = "the engine is stopping";
@@ -38,17 +40,18 @@ const SUBJECT: &[&str] = &[
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/subject.py"),
 ];
 
-/// A door that refuses every call with `refusal`, and one kit subject claiming from it.
-struct Claiming {
+/// How long a subject has to send a call again: each pauses a second at most, but a loaded
+/// machine is slow to start one.
+const AGAIN: Duration = Duration::from_secs(20);
+
+/// One kit subject, claiming from the door at `url`, ended when dropped.
+struct Running {
     child: Child,
-    door: Arc<Recording>,
-    _runtime: tokio::runtime::Runtime,
+    file: String,
 }
 
-impl Claiming {
-    fn start(subject: &[&str], refusal: OpError) -> Self {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (addr, door): (SocketAddr, _) = runtime.block_on(serving(Err(refusal)));
+impl Running {
+    fn start(subject: &[&str], url: &str) -> Self {
         // `executor.sh` calls the CLI by name.
         let binary = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
         let mut paths = vec![binary.parent().expect("a directory").to_owned()];
@@ -59,26 +62,17 @@ impl Claiming {
         command
             .args(&subject[1..])
             .env("PATH", std::env::join_paths(paths).unwrap())
-            .env("IRONFLOWX_URL", format!("http://{addr}"))
+            .env("IRONFLOWX_URL", url)
             .env("IRONFLOWX_KEY", KEY)
             .env("IRONFLOWX_FUNCTIONS", "kit@v1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let path = subject.last().expect("a subject");
         Self {
             child: children::spawn(command).unwrap(),
-            door,
-            _runtime: runtime,
+            file: path.rsplit('/').next().expect("a name").to_owned(),
         }
-    }
-
-    /// How many claims the door has been sent.
-    fn claims(&self) -> usize {
-        let requests = self.door.requests.lock().unwrap();
-        requests
-            .iter()
-            .filter(|r| r.starts_with("ClaimRunRequest"))
-            .count()
     }
 
     /// Its exit status, if it exits within `within`.
@@ -92,19 +86,64 @@ impl Claiming {
         }
         None
     }
+
+    /// Waits for `done` while it runs: it fails as soon as the subject exits, or after `AGAIN`.
+    fn runs_until(&mut self, what: &str, done: impl Fn() -> bool) {
+        let late = Instant::now() + AGAIN;
+        while !done() {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("{} exited with {status} before {what}", self.file);
+            }
+            assert!(
+                Instant::now() < late,
+                "{}: no {what} in {AGAIN:?}",
+                self.file
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// SIGTERM, and the subject exits 0, as the kit subject contract asks.
+    fn stops(mut self) {
+        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+        let status = self.exits_within(Duration::from_secs(5));
+        assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", self.file);
+    }
 }
 
-impl Drop for Claiming {
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// The file a subject runs, for a failure's message.
-fn name<'a>(subject: &[&'a str]) -> &'a str {
-    let path = subject.last().expect("a subject");
-    path.rsplit('/').next().expect("a name")
+/// The doors' stub, refusing every call with one refusal.
+struct Refusing {
+    url: String,
+    door: Arc<Recording>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Refusing {
+    fn serve(refusal: OpError) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (addr, door): (SocketAddr, _) = runtime.block_on(serving(Err(refusal)));
+        Self {
+            url: format!("http://{addr}"),
+            door,
+            _runtime: runtime,
+        }
+    }
+
+    /// How many claims it has been sent.
+    fn claims(&self) -> usize {
+        let requests = self.door.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|r| r.starts_with("ClaimRunRequest"))
+            .count()
+    }
 }
 
 fn unavailable(message: &str, hint: Option<&str>, reason: Option<&str>) -> OpError {
@@ -118,12 +157,21 @@ fn unavailable(message: &str, hint: Option<&str>, reason: Option<&str>) -> OpErr
 
 /// A refusal that says the engine is stopping ends the claims: one claim, then exit 0.
 fn claims_once_then_exits_0(subject: &[&str], refusal: OpError) {
-    let file = name(subject);
-    let mut claiming = Claiming::start(subject, refusal.clone());
-    let status = claiming.exits_within(Duration::from_secs(10));
+    let door = Refusing::serve(refusal.clone());
+    let mut running = Running::start(subject, &door.url);
+    let file = running.file.clone();
+    let status = running.exits_within(Duration::from_secs(10));
     let status = status.unwrap_or_else(|| panic!("{file} still claims after {refusal:?}"));
     assert_eq!(status.code(), Some(0), "{file} after {refusal:?}");
-    assert_eq!(claiming.claims(), 1, "{file} after {refusal:?}");
+    assert_eq!(door.claims(), 1, "{file} after {refusal:?}");
+}
+
+/// Any other refusal `Unavailable` is a pause: the subject claims again, until SIGTERM.
+fn claims_again(subject: &[&str], refusal: OpError) {
+    let door = Refusing::serve(refusal);
+    let mut running = Running::start(subject, &door.url);
+    running.runs_until("second claim", || door.claims() >= 2);
+    running.stops();
 }
 
 /// 0.7.1's drain with other text: the reason alone says it.
@@ -144,18 +192,105 @@ fn the_hint_alone_ends_the_claims(subject: &[&str]) {
     claims_once_then_exits_0(subject, refusal);
 }
 
-/// Any other `Unavailable`, with another reason too, is a pause: it claims again, until SIGTERM.
+/// No reason and no text of a drain: the engine is only unavailable.
 fn another_unavailable_is_claimed_again(subject: &[&str]) {
-    let file = name(subject);
-    let refusal = unavailable("the engine is unavailable", None, Some("future_code"));
-    let mut claiming = Claiming::start(subject, refusal);
-    // Each claims again within a second of a refusal.
-    let status = claiming.exits_within(Duration::from_millis(3500));
-    assert_eq!(status, None, "{file} stopped claiming");
-    assert!(claiming.claims() >= 2, "{file}: {}", claiming.claims());
-    kill_process(Pid::from_child(&claiming.child), Signal::TERM).unwrap();
-    let status = claiming.exits_within(Duration::from_secs(5));
-    assert_eq!(status.and_then(|s| s.code()), Some(0), "{file}");
+    claims_again(
+        subject,
+        unavailable("the engine is unavailable", None, None),
+    );
+}
+
+/// A reason is what a client branches on: the text counts only when there is none.
+fn the_text_with_another_reason_is_claimed_again(subject: &[&str]) {
+    let refusal = unavailable(STOPPING, Some(STOPPING), Some("future_code"));
+    claims_again(subject, refusal);
+}
+
+/// What the door answers a claim: one run, whose input is a step script of one step. It is as
+/// much of a claim as a subject reads.
+const CLAIM: &str = r#"{"claim":{"lease":{"run":"0190b5f0-0000-7000-8000-000000000006","execution":1},"function":"kit","code":"v1","input":"[{\"name\":\"a\"}]","renew_after_seconds":20}}"#;
+
+/// A door that grants each claim [`CLAIM`] and refuses every other call as a door that has
+/// stopped serving does: `Unavailable`, the reason `engine_stopping`, the text in the hint. The
+/// method of each call, in order.
+struct StoppedAfterClaim {
+    url: String,
+    methods: Arc<Mutex<Vec<String>>>,
+}
+
+impl StoppedAfterClaim {
+    fn serve() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || answer(stream, &seen));
+            }
+        });
+        Self { url, methods }
+    }
+
+    fn sent(&self, method: &str) -> usize {
+        let methods = self.methods.lock().unwrap();
+        methods.iter().filter(|m| *m == method).count()
+    }
+}
+
+/// Reads one request, answers it and ends the connection.
+fn answer(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let path = line.split(' ').nth(1).unwrap_or_default();
+    let method = path.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut length = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    reader.read_exact(&mut vec![0; length])?;
+    let (status, body) = if method == "ClaimRun" {
+        ("200 OK", CLAIM.as_bytes().to_vec())
+    } else {
+        let refusal = OpError {
+            reason: Some(OpError::ENGINE_STOPPING.into()),
+            ..unavailable("the engine is unavailable", Some(STOPPING), None)
+        };
+        (
+            "503 Service Unavailable",
+            wire::connect_error(&refusal).to_json().to_vec(),
+        )
+    };
+    seen.lock().unwrap().push(method);
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.shutdown(Shutdown::Both)
+}
+
+/// A lease call is no claim: refused as the engine stops, it is sent again.
+fn a_lease_call_a_stopped_door_refuses_is_sent_again(
+    subject: &[&str],
+) -> (StoppedAfterClaim, Running) {
+    let door = StoppedAfterClaim::serve();
+    let mut running = Running::start(subject, &door.url);
+    running.runs_until("second BeginStep", || door.sent("BeginStep") >= 2);
+    assert_eq!(door.sent("ClaimRun"), 1, "{}", running.file);
+    (door, running)
 }
 
 #[test]
@@ -216,4 +351,34 @@ fn executor_py_claims_again_after_another_unavailable() {
 #[test]
 fn subject_claims_again_after_another_unavailable() {
     another_unavailable_is_claimed_again(SUBJECT);
+}
+
+#[test]
+fn executor_sh_claims_again_when_the_text_comes_with_another_reason() {
+    the_text_with_another_reason_is_claimed_again(EXECUTOR_SH);
+}
+
+#[test]
+fn executor_py_claims_again_when_the_text_comes_with_another_reason() {
+    the_text_with_another_reason_is_claimed_again(EXECUTOR_PY);
+}
+
+#[test]
+fn subject_claims_again_when_the_text_comes_with_another_reason() {
+    the_text_with_another_reason_is_claimed_again(SUBJECT);
+}
+
+/// On SIGTERM `executor.py` sends `ReleaseRun` until it is answered, as any lease call, and this
+/// door never answers: the test ends it.
+#[test]
+fn executor_py_sends_a_lease_call_again_that_a_stopped_door_refuses() {
+    a_lease_call_a_stopped_door_refuses_is_sent_again(EXECUTOR_PY);
+}
+
+/// On SIGTERM the subject sends `ReleaseRun` once, and exits 0 though it is refused.
+#[test]
+fn subject_sends_a_lease_call_again_that_a_stopped_door_refuses() {
+    let (door, running) = a_lease_call_a_stopped_door_refuses_is_sent_again(SUBJECT);
+    running.stops();
+    assert_eq!(door.sent("ReleaseRun"), 1);
 }

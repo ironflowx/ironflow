@@ -279,7 +279,7 @@ ironflowx kit -- examples/executor.py
 ironflowx kit -- examples/executor.sh
 ```
 
-`crates/ironflowx-bin/tests/kit.rs` runs the kit against both in CI: each passes all 12 scenarios and exits 0 every time the kit stops it. It also runs the kit against [`tests/kit/subject.py`](../crates/ironflowx-bin/tests/kit/subject.py), a subject that follows the protocol and passes every scenario, and against the same subject with `--broken`, which breaks one rule per scenario: each must fail and name its rule. The kit's `drain` scenario cannot tell the drain's reason from its text, since the engine sends both, so `tests/drain.rs` points each of the three at a door that refuses every claim with one of them alone: each must claim once and exit 0, and claim again after any other `Unavailable`.
+`crates/ironflowx-bin/tests/kit.rs` runs the kit against both in CI: each passes all 12 scenarios and exits 0 every time the kit stops it. It also runs the kit against [`tests/kit/subject.py`](../crates/ironflowx-bin/tests/kit/subject.py), a subject that follows the protocol and passes every scenario, and against the same subject with `--broken`, which breaks one rule per scenario: each must fail and name its rule. The kit's `drain` scenario cannot tell the drain's reason from its text, since the engine sends both, so `tests/drain.rs` points each of the three at a door that refuses every claim with one of them alone: each must claim once and exit 0. Each must claim again after any other `Unavailable`, the text with another reason included. `executor.py` and the subject must also send a lease call again when a door that has stopped serving refuses it, as only a claim refused so is the last.
 
 ## Testing what the kit cannot see
 

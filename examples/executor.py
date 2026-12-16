@@ -266,7 +266,10 @@ def draining(error):
     or, from an engine of 0.7.0 or earlier, which names none, the engine in the refusal's message
     and a door that has stopped serving in its hint."""
     fields = info(error)
-    return fields.get(4) == ENGINE_STOPPING or DRAINING in (error.get("message"), fields.get(3))
+    reason = fields.get(4)
+    if reason:
+        return reason == ENGINE_STOPPING
+    return DRAINING in (error.get("message"), fields.get(3))
 
 
 def call(method, request):

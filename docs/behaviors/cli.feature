@@ -74,17 +74,17 @@ Feature: CLI: generated commands, one envelope, and describe
     Given <setup>
     When "<command>" runs
     Then stdout is empty
-    And stderr is one JSON object with code "<code>", a message, retryable <retryable>, a hint or none and a reason or none
+    And stderr is one JSON object with code "<code>", a message, retryable <retryable>, a hint or none and the reason <reason>
     And it exits with code <exit>
 
     Examples:
-      | setup                                  | command                                       | code               | retryable | exit |
-      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --name ""               | invalid            | false     | 2    |
-      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --json '{"name":"a.b","idempotncy_key":"k"}' | invalid | false | 2    |
-      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --json '{"name":"a.b","data":{"id":1}}' | invalid | false | 2    |
-      | no key is given                        | ironflowx whoami                              | unauthenticated    | false     | 3    |
-      | IRONFLOWX_KEY holds a "read" key       | ironflowx events emit --name a.b              | permission_denied  | false     | 4    |
-      | IRONFLOWX_KEY holds a "read" key       | ironflowx events get --event-id an-unknown-id       | not_found          | false     | 5    |
+      | setup                                  | command                                       | code               | retryable | reason        | exit |
+      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --name ""               | invalid            | false     | name_required | 2    |
+      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --json '{"name":"a.b","idempotncy_key":"k"}' | invalid | false | none | 2    |
+      | IRONFLOWX_KEY holds a "write" key      | ironflowx events emit --json '{"name":"a.b","data":{"id":1}}' | invalid | false | none | 2    |
+      | no key is given                        | ironflowx whoami                              | unauthenticated    | false     | none          | 3    |
+      | IRONFLOWX_KEY holds a "read" key       | ironflowx events emit --name a.b              | permission_denied  | false     | none          | 4    |
+      | IRONFLOWX_KEY holds a "read" key       | ironflowx events get --event-id an-unknown-id       | not_found          | false     | none          | 5    |
 
   @CLI-004 @release-0.3 @door:cli
   Scenario: No engine at the address is unavailable and retryable
