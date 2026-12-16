@@ -133,7 +133,7 @@ ironflowx-store = { path = "../foundation/crates/ironflowx-store" }
 
 Cargo takes a patch only at a version the lock allows: for a checkout at another version, run `cargo update -p <crate>` for each foundation crate, as `ci/conformance.sh` does, and `ci/patched.sh <path>` says whether every foundation crate now comes from the checkout. Cargo then rewrites `Cargo.lock` for the patched sources, so `--locked` refuses until you run one command without it; do not commit that `Cargo.lock`. The patch also reaches the fixture workspace `ci/purity.sh` runs Cargo in, so move the file aside before running that script, or `ci/fixtures/engine-dep/Cargo.lock` changes too.
 
-`ci/conformance.sh <path-to-foundation>` runs this repository's suite against a foundation checkout through the same `[patch]`, written for the run and removed after it. It builds the vendored test helpers (`vendor/foundation/**/*.rs`) from the checkout too, keeps the vendored feature files at the pin, and restores the helpers and `Cargo.lock` after. Foundation's CI runs it for each foundation PR.
+`ci/conformance.sh <path-to-foundation>` runs this repository's lints and suite against a foundation checkout through the same `[patch]`, written for the run and removed after it. It builds the vendored test helpers (`vendor/foundation/**/*.rs`) from the checkout too, keeps the vendored feature files at the pin, and restores the helpers and `Cargo.lock` after. Foundation's CI runs it for each foundation PR that changes more than `docs/` and Markdown files.
 
 ## Checks
 

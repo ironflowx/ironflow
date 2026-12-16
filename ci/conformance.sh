@@ -3,11 +3,11 @@
 # Runs this repository's lints and suite (the `clippy` and `test` jobs of .github/workflows/ci.yml)
 # against the foundation checkout at <path>, in place of the crates.io version Cargo.toml pins (or
 # the foundation commit, while an app pair waits for foundation to publish), through a [patch] of
-# that source in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR.
-# The vendored test helpers and run steps (the *.rs files under vendor/foundation/) are overwritten
-# with <path>'s copies, so they build against <path>'s types; the vendored feature files stay at the
-# pin. Cargo.lock and the vendored files are restored on exit. The build goes to target/conformance,
-# unless CARGO_TARGET_DIR is set.
+# that source in a temporary .cargo/config.toml. Foundation's CI calls it for each foundation PR
+# that changes more than docs/ and Markdown files. The vendored test helpers and run steps (the *.rs
+# files under vendor/foundation/) are overwritten with <path>'s copies, so they build against
+# <path>'s types; the vendored feature files stay at the pin. Cargo.lock and the vendored files are
+# restored on exit. The build goes to target/conformance, unless CARGO_TARGET_DIR is set.
 set -euo pipefail
 foundation=$(cd "${1:?usage: ci/conformance.sh <path-to-foundation>}" && pwd -P)
 cd "$(dirname "$0")/.."
