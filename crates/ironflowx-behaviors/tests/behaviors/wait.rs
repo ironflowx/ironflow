@@ -103,11 +103,16 @@ pub async fn fixtures() {
         here,
         "f on a thread of its own"
     );
-    // While f waits, the future that awaits it yields: the one joined with it can release f. One
-    // that held its thread would see f give up after 30 seconds.
+    // While f waits, the future that awaits it yields: the one joined with it can release f. The
+    // release comes after a timer, so a future that yields only at first and then holds its thread
+    // is held by then, and f gives up after 5 seconds.
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let waits = apart(move || released.recv_timeout(Duration::from_secs(30)).is_ok());
-    let releases = async move { release.send(()).unwrap() };
+    let waits = apart(move || released.recv_timeout(Duration::from_secs(5)).is_ok());
+    let releases = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // f is gone if it gave up: the assert below then names the fault.
+        let _ = release.send(());
+    };
     let (was_released, ()) = tokio::join!(biased; waits, releases);
     assert!(was_released, "the wait apart yields while f waits");
 
