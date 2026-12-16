@@ -142,8 +142,7 @@ pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
-    /// The engines that `serve` killed (XTR-003), each seen to end, and left to the teardown to
-    /// reap.
+    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to reap.
     killed: Vec<Served>,
     /// The client of the served engine, one for all its calls, which so share a connection. With
     /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
@@ -263,6 +262,12 @@ impl Executors {
         let Some(served) = &self.served else {
             return "\nno engine is served".to_owned();
         };
+        self.report(served)
+    }
+
+    /// Whether `served`, the engine or one that `serve` killed, runs, and the end of its log,
+    /// searched for keys first.
+    fn report(&self, served: &Served) -> String {
         let log = served.log();
         self.audit.diagnostics(log.as_bytes(), "serve stderr");
         let lines: Vec<_> = log.lines().collect();
@@ -415,10 +420,11 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors, reaps the engines that `serve` killed, and stops the engine. The waits
-    /// are off the thread every scenario runs on: a stop that takes its time must not hold another
-    /// scenario's next poll. A teardown that outlasts `TEARDOWN` fails the scenario, which names it
-    /// and what it waited for, and what it had not come to reap is killed.
+    /// Kills the executors. Then, on a thread of its own, reaps the engines that `serve` killed and
+    /// the executors, and stops the engine. The waits are off the thread every scenario runs on: a
+    /// stop that takes its time must not hold another scenario's next poll. A teardown that
+    /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
+    /// had not come to reap is killed.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let killed = std::mem::take(&mut self.killed);
@@ -442,23 +448,31 @@ impl Executors {
         // Each is the watchdog's, and this scenario's, to kill until the teardown comes to reap it.
         let ended = self.begun().reaper();
         let teardown = move || {
-            for (n, mut child) in executors.into_iter().enumerate() {
-                ended(Started::Group(Pid::from_child(&child)));
-                let _ = child.wait();
-                let log = dir.join(format!("executor-{n}.log"));
-                audit.check(&std::fs::read(log).unwrap(), "executor output");
-            }
+            // The drop of an engine reaps it, in a panic too, so a panic here must drop no engine
+            // that is still on the watchdog's list. The killed engines come off it and are reaped
+            // first. When a check of the executors' output fails, the teardown panics only after
+            // the stop.
             for engine in killed {
                 ended(Started::Process(engine.pid()));
                 // Dropping it sends SIGKILL, and reaps it. It is not reaped yet, so the ID is still
                 // its own.
                 drop(engine);
             }
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for (n, mut child) in executors.into_iter().enumerate() {
+                    ended(Started::Group(Pid::from_child(&child)));
+                    let _ = child.wait();
+                    let log = dir.join(format!("executor-{n}.log"));
+                    audit.check(&std::fs::read(log).unwrap(), "executor output");
+                }
+            }));
             if let Some(served) = served {
-                // The stop reaps it, and each of its waits has an end: a stop that fails kills it.
+                // The stop reaps it. Each of its waits has an end, but for the copy of the data
+                // directory (README), and a stop that fails kills the engine.
                 ended(Started::Process(served.pid()));
                 served.stop(&data_dir, &audit);
             }
+            checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         };
         if within(TEARDOWN, teardown).await.is_none() {
             self.begun().kill();
@@ -561,16 +575,34 @@ async fn serve(w: &mut Executors, listen: String) {
         // teardown comes to reap it.
         let _ = kill_process(pid, Signal::KILL);
         w.killed.push(engine);
+        let engine = w.killed.last().expect("the engine just killed");
         // An engine that has ended no longer holds the port or the data directory.
-        until("the killed engine ended", || {
-            waitid(WaitId::Pid(pid), SEEN).unwrap()
-        })
-        .await;
+        let ended = || waitid(WaitId::Pid(pid), SEEN).unwrap();
+        let status = until_seen("the killed engine ended", || w.report(engine), ended).await;
+        // One that ended before the signal, as by a crash, was not killed there.
+        assert_eq!(
+            status.terminating_signal(),
+            Some(Signal::KILL.as_raw()),
+            "the engine ended before its SIGKILL{}",
+            w.report(engine)
+        );
     }
     let served = Served::start(&w.data_dir(), &listen);
-    w.begun().started(Started::Process(served.pid()));
-    let served = w.served.insert(served);
-    let url = until("the engine listening", || served.listens()).await;
+    let pid = served.pid();
+    w.begun().started(Started::Process(pid));
+    w.served = Some(served);
+    // An engine that ends before it listens, as one that finds its port taken does, fails the step
+    // at once, with how it ended.
+    let listening = || {
+        let ended = waitid(WaitId::Pid(pid), SEEN).unwrap();
+        assert!(
+            ended.is_none(),
+            "the engine ended before it listened{}",
+            w.engine_report()
+        );
+        w.served.as_ref().expect("a served engine").listens()
+    };
+    let url = until("the engine listening", listening).await;
     w.client = Some(client(&url));
     let started = Instant::now();
     loop {
