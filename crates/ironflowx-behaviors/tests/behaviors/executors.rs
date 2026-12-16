@@ -427,15 +427,17 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors. Then, on a thread of its own, reaps the engines that `serve` killed and
-    /// the executors, and stops the engine. The waits are off the thread every scenario runs on: a
+    /// Kills the executors. Then, on a thread of its own, reaps the executors and the engines that
+    /// `serve` killed, and stops the engine. The waits are off the thread every scenario runs on: a
     /// stop that takes its time must not hold another scenario's next poll. A teardown that
     /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
     /// had not come to reap is killed.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
-        let killed = std::mem::take(&mut self.killed);
-        let served = self.served.take();
+        let (killed, served) = (std::mem::take(&mut self.killed), self.served.take());
+        let listed = |engine| Listed::new(engine, self.begun().reaper());
+        let killed: Vec<_> = killed.into_iter().map(&listed).collect();
+        let served = served.map(listed);
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
@@ -455,36 +457,59 @@ impl Executors {
         // Each is the watchdog's, and this scenario's, to kill until the teardown comes to reap it.
         let ended = self.begun().reaper();
         let teardown = move || {
-            // The drop of an engine reaps it, in a panic too, so a panic here must drop no engine
-            // that is still on the watchdog's list. The killed engines come off it and are reaped
-            // first. When a check of the executors' output fails, the teardown panics only after
-            // the stop.
-            for engine in killed {
-                ended(Started::Process(engine.pid()));
-                // Dropping it sends SIGKILL, and reaps it. It is not reaped yet, so the ID is still
-                // its own.
-                drop(engine);
+            for (n, mut child) in executors.into_iter().enumerate() {
+                ended(Started::Group(Pid::from_child(&child)));
+                let _ = child.wait();
+                let log = dir.join(format!("executor-{n}.log"));
+                audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
-            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                for (n, mut child) in executors.into_iter().enumerate() {
-                    ended(Started::Group(Pid::from_child(&child)));
-                    let _ = child.wait();
-                    let log = dir.join(format!("executor-{n}.log"));
-                    audit.check(&std::fs::read(log).unwrap(), "executor output");
-                }
-            }));
+            drop(killed);
             if let Some(served) = served {
                 // The stop reaps it. Each of its waits has an end, but for the copy of the data
                 // directory (README), and a stop that fails kills the engine.
-                ended(Started::Process(served.pid()));
-                served.stop(&data_dir, &audit);
+                served.taken().stop(&data_dir, &audit);
             }
-            checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         };
         if within(TEARDOWN, teardown).await.is_none() {
             self.begun().kill();
             let scenario = self.begun().name();
             panic!("{scenario}: {what} did not end in {TEARDOWN:?}");
+        }
+    }
+}
+
+/// An engine that the teardown owns, on the watchdog's list until it is dropped or `taken`. The
+/// drop takes it off the list, and only then drops the engine, which kills and reaps it. So no
+/// engine is reaped while it is on the list: not in a panic, and not when the teardown's thread
+/// does not start and its closure is dropped.
+struct Listed {
+    engine: Option<Served>,
+    ended: Box<dyn Fn(Started) + Send>,
+}
+
+impl Listed {
+    fn new(engine: Served, ended: impl Fn(Started) + Send + 'static) -> Self {
+        Self {
+            engine: Some(engine),
+            ended: Box::new(ended),
+        }
+    }
+
+    /// The engine, off the watchdog's list, for a stop that reaps it.
+    fn taken(mut self) -> Served {
+        let engine = self.engine.take().expect("an engine");
+        (self.ended)(Started::Process(engine.pid()));
+        engine
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            (self.ended)(Started::Process(engine.pid()));
+            // Dropping it sends SIGKILL, and reaps it. It is not reaped yet, so the ID is still its
+            // own.
+            drop(engine);
         }
     }
 }
@@ -598,12 +623,12 @@ async fn serve(w: &mut Executors, listen: String) {
     let pid = served.pid();
     w.begun().started(Started::Process(pid));
     w.served = Some(served);
-    // An engine that ends before it listens, as one that finds its port taken does, fails the step
-    // at once, with how it ended.
+    // An engine that ends while the step waits for it to listen, as one that finds its port taken
+    // does, fails the step at once, with how it ended.
     let listening = || {
         assert!(
             end(pid).is_none(),
-            "the engine ended before it listened{}",
+            "the engine ended while the step waited for it to listen{}",
             w.engine_report()
         );
         w.served.as_ref().expect("a served engine").listens()
