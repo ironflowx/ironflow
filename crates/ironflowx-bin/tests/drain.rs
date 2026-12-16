@@ -17,7 +17,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{KEY, Recording, serving};
 use ironflowx_core::ErrorKind;
@@ -94,6 +94,20 @@ impl Running {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("{} exited with {status} before {what}", self.file);
             }
+            assert!(
+                Instant::now() < late,
+                "{}: no {what} in {AGAIN:?}",
+                self.file
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for `done`, which the subject may have brought about just before it exited: it fails
+    /// after `AGAIN`.
+    fn waits_for(&self, what: &str, done: impl Fn() -> bool) {
+        let late = Instant::now() + AGAIN;
+        while !done() {
             assert!(
                 Instant::now() < late,
                 "{}: no {what} in {AGAIN:?}",
@@ -217,16 +231,64 @@ fn the_text_with_another_reason_is_claimed_again(subject: &[&str]) {
 /// much of a claim as a subject reads.
 const CLAIM: &str = r#"{"claim":{"lease":{"run":"0190b5f0-0000-7000-8000-000000000006","execution":1},"function":"kit","code":"v1","input":"[{\"name\":\"a\"}]","renew_after_seconds":20}}"#;
 
-/// A door that grants each claim [`CLAIM`], answers `ReleaseRun` if it `releases`, and refuses
-/// every other call as a door that has stopped serving does: `Unavailable`, the reason
+/// A door that answers each call with what `answers` gives for its method, and refuses each call
+/// it gives none for as a door that has stopped serving does: `Unavailable`, the reason
 /// `engine_stopping`, the text in the hint. The method of each call, in order.
 struct Granting {
     url: String,
     methods: Arc<Mutex<Vec<String>>>,
 }
 
+/// Grants each claim [`CLAIM`].
+fn claims(method: &str) -> Option<String> {
+    (method == "ClaimRun").then(|| CLAIM.into())
+}
+
+/// Grants each claim, and answers `ReleaseRun`.
+fn releases(method: &str) -> Option<String> {
+    match method {
+        "ReleaseRun" => Some(r#"{"due_at":"2026-12-16T00:00:00Z"}"#.into()),
+        _ => claims(method),
+    }
+}
+
+/// Grants each claim, answers `ReleaseRun`, and has each step run, with no deadline.
+fn begins(method: &str) -> Option<String> {
+    match method {
+        "BeginStep" => Some(r#"{"run":{}}"#.into()),
+        _ => releases(method),
+    }
+}
+
+/// The same, with a deadline 3 s after the step begins.
+fn begins_with_a_deadline(method: &str) -> Option<String> {
+    match method {
+        "BeginStep" => {
+            let at = timestamp(SystemTime::now() + Duration::from_secs(3));
+            Some(format!(r#"{{"run":{{"timeout_at":"{at}"}}}}"#))
+        }
+        _ => releases(method),
+    }
+}
+
+/// A time as the engine writes one, as 2026-12-16T00:00:03Z: Howard Hinnant's `civil_from_days`.
+fn timestamp(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3_600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 impl Granting {
-    fn serve(releases: bool) -> Self {
+    fn serve(answers: fn(&str) -> Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let methods = Arc::new(Mutex::new(Vec::new()));
@@ -234,7 +296,7 @@ impl Granting {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let seen = seen.clone();
-                std::thread::spawn(move || answer(stream, releases, &seen));
+                std::thread::spawn(move || answer(stream, answers, &seen));
             }
         });
         Self { url, methods }
@@ -247,7 +309,11 @@ impl Granting {
 }
 
 /// Reads one request, answers it and ends the connection.
-fn answer(mut stream: TcpStream, releases: bool, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+fn answer(
+    mut stream: TcpStream,
+    answers: fn(&str) -> Option<String>,
+    seen: &Mutex<Vec<String>>,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -266,10 +332,8 @@ fn answer(mut stream: TcpStream, releases: bool, seen: &Mutex<Vec<String>>) -> i
         }
     }
     reader.read_exact(&mut vec![0; length])?;
-    let (status, body) = if method == "ClaimRun" {
-        ("200 OK", CLAIM.as_bytes().to_vec())
-    } else if method == "ReleaseRun" && releases {
-        ("200 OK", br#"{"due_at":"2026-12-16T00:00:00Z"}"#.to_vec())
+    let (status, body) = if let Some(body) = answers(&method) {
+        ("200 OK", body.into_bytes())
     } else {
         let refusal = OpError {
             reason: Some(OpError::ENGINE_STOPPING.into()),
@@ -293,7 +357,7 @@ fn answer(mut stream: TcpStream, releases: bool, seen: &Mutex<Vec<String>>) -> i
 
 /// A lease call is no claim: refused as the engine stops, it is sent again.
 fn a_lease_call_a_stopped_door_refuses_is_sent_again(subject: &[&str]) -> (Granting, Running) {
-    let door = Granting::serve(false);
+    let door = Granting::serve(claims);
     let mut running = Running::start(subject, &door.url);
     running.runs_until("second BeginStep", || door.sent("BeginStep") >= 2);
     assert_eq!(door.sent("ClaimRun"), 1, "{}", running.file);
@@ -319,14 +383,16 @@ fn term_in_finalizer<'a>(path: &'a str, flag: Option<&'a str>) -> Vec<&'a str> {
 fn a_dropped_stop_ends_the_claims(path: &str, flag: Option<&str>) {
     let door = Refusing::serve(unavailable("the engine is unavailable", None, None));
     let mut running = Running::start(&term_in_finalizer(path, flag), &door.url);
+    running.waits_for("second refused claim", || door.claims() >= 2);
     running.exits_0("its second refused claim");
 }
 
 /// A SIGTERM whose `Stopping` was dropped while the subject sent a step's call again still gives
 /// the run back.
 fn a_dropped_stop_releases_the_run(path: &str, flag: &str) {
-    let door = Granting::serve(true);
+    let door = Granting::serve(releases);
     let mut running = Running::start(&term_in_finalizer(path, Some(flag)), &door.url);
+    running.waits_for("second refused BeginStep", || door.sent("BeginStep") >= 2);
     running.exits_0("its second refused BeginStep");
     assert_eq!(door.sent("ReleaseRun"), 1, "{}", running.file);
 }
@@ -434,6 +500,36 @@ fn subject_stops_claiming_on_a_sigterm_a_finalizer_dropped() {
 #[test]
 fn executor_py_releases_its_run_on_a_sigterm_a_finalizer_dropped() {
     a_dropped_stop_releases_the_run(EXECUTOR_PY[0], "in_turn");
+}
+
+/// `tests/kit/drop_in_a_step.py`, the code of a step whose work has its `Stopping` dropped and
+/// then works on, a minute, making no call.
+const DROP_IN_A_STEP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/drop_in_a_step.py");
+
+/// `executor.py` runs [`DROP_IN_A_STEP`] at a door that `answers`, until the `Stopping` is dropped.
+fn a_step_drops_its_stop(answers: fn(&str) -> Option<String>) -> (Granting, Running) {
+    let door = Granting::serve(answers);
+    let command = [EXECUTOR_PY[0], "kit@v1", DROP_IN_A_STEP];
+    let running = Running::start(&command, &door.url);
+    running.waits_for("dropped Stopping", || door.sent("Dropped") >= 1);
+    (door, running)
+}
+
+/// A second SIGTERM ends a step whose first one's `Stopping` was dropped, and gives the run back.
+#[test]
+fn executor_py_ends_a_step_at_a_sigterm_after_one_a_finalizer_dropped() {
+    let (door, mut running) = a_step_drops_its_stop(begins);
+    kill_process(Pid::from_child(&running.child), Signal::TERM).unwrap();
+    running.exits_0("a second SIGTERM");
+    assert_eq!(door.sent("ReleaseRun"), 1);
+}
+
+/// So does the step's deadline.
+#[test]
+fn executor_py_ends_a_step_at_its_deadline_after_a_sigterm_a_finalizer_dropped() {
+    let (door, mut running) = a_step_drops_its_stop(begins_with_a_deadline);
+    running.exits_0("the dropped Stopping, the deadline at most 3 s later");
+    assert_eq!(door.sent("ReleaseRun"), 1);
 }
 
 #[test]
