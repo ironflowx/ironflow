@@ -4,26 +4,26 @@ members = ["crates/*"]
 
 # The binary carries foundation's release number until 1.0.0.
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 
-# Foundation 0.7.0, from crates.io. During an app pair these name a foundation commit instead,
+# Foundation 0.7.1, from crates.io. During an app pair these name a foundation commit instead,
 # before foundation publishes (foundation's ci/README.md, "A change the app must follow"). A
 # sibling checkout can stand in for it through a gitignored .cargo/config.toml (README.md,
 # "Working on foundation too").
 [workspace.dependencies]
-ironflowx-authz = "0.7.0"
-ironflowx-cell = "0.7.0"
-ironflowx-codegen = "0.7.0"
-ironflowx-core = "0.7.0"
-ironflowx-doors = "0.7.0"
-ironflowx-events = "0.7.0"
-ironflowx-execution = "0.7.0"
-ironflowx-operations = "0.7.0"
-ironflowx-proto = "0.7.0"
-ironflowx-store = "0.7.0"
+ironflowx-authz = "0.7.1"
+ironflowx-cell = "0.7.1"
+ironflowx-codegen = "0.7.1"
+ironflowx-core = "0.7.1"
+ironflowx-doors = "0.7.1"
+ironflowx-events = "0.7.1"
+ironflowx-execution = "0.7.1"
+ironflowx-operations = "0.7.1"
+ironflowx-proto = "0.7.1"
+ironflowx-store = "0.7.1"
 # Event rules parse JSON with a visitor (foundation D12); no derive, no preserve_order.
 serde_core = { version = "1.0.229", default-features = false, features = ["std"] }
 # Exact, as foundation pins it (its D187): the 127-depth rule relies on serde_json's internal recursion limit.

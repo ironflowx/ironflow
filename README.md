@@ -8,7 +8,7 @@ The engine itself, with its ledger, credentials, control plane, wire, HTTP door 
 
 ## Why
 
-A durable event log and function runner in one binary, for agents first. Every write goes through one commit path and is acknowledged only after `fsync`; a function in any language runs step by step and survives a crash of either side, because the engine, not the executor, holds the history. Milestone goals and PRDs are GitHub issues: [0.4 Runs](https://github.com/ironflowx/foundation/issues/209) and [0.5 Operate](https://github.com/ironflowx/foundation/issues/323), released as 0.5.0, and [0.6 Timers](https://github.com/ironflowx/ironflow/issues/52) and [0.7 Contract](https://github.com/ironflowx/ironflow/issues/67), released as 0.7.0.
+A durable event log and function runner in one binary, for agents first. Every write goes through one commit path and is acknowledged only after `fsync`; a function in any language runs step by step and survives a crash of either side, because the engine, not the executor, holds the history. Milestone goals and PRDs are GitHub issues: [0.4 Runs](https://github.com/ironflowx/foundation/issues/209) and [0.5 Operate](https://github.com/ironflowx/foundation/issues/323), released as 0.5.0, and [0.6 Timers](https://github.com/ironflowx/ironflow/issues/52) and [0.7 Contract](https://github.com/ironflowx/ironflow/issues/67), released as 0.7.1.
 
 ```mermaid
 flowchart LR
@@ -107,7 +107,7 @@ All three are unpublished. The design is in [`docs/architecture.md`](docs/archit
 
 ## How it depends on foundation
 
-Foundation comes from crates.io, at the version the root `Cargo.toml` names and `Cargo.lock` pins, and CI tests that pin; a release here depends on crates.io versions only. The binary carries foundation's release number until 1.0.0: `v0.7.0` is built on foundation 0.7.0, and the app skips 0.4.0 ([#35](https://github.com/ironflowx/ironflow/issues/35)) and 0.6.0 ([#85](https://github.com/ironflowx/ironflow/issues/85)).
+Foundation comes from crates.io, at the version the root `Cargo.toml` names and `Cargo.lock` pins, and CI tests that pin; a release here depends on crates.io versions only. The binary carries foundation's release number until 1.0.0: `v0.7.1` is built on foundation 0.7.1, and the app skips 0.4.0 ([#35](https://github.com/ironflowx/ironflow/issues/35)), 0.6.0 ([#85](https://github.com/ironflowx/ironflow/issues/85)) and 0.7.0 ([#98](https://github.com/ironflowx/ironflow/issues/98)).
 
 While an app pair waits for foundation to publish (foundation's D122), `Cargo.toml` pins a foundation commit instead, by `git` and `rev`, and `ci/vendored.sh` checks `vendor/foundation/` against that commit. A sibling checkout then stands in through `[patch."https://github.com/ironflowx/foundation"]` rather than `[patch.crates-io]`. The pin returns to crates.io when foundation publishes; no release is made from a commit pin.
 

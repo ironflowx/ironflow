@@ -133,7 +133,7 @@ These runs came before the binary's timer driver ([#81](https://github.com/ironf
 
 ## A call of `executors.feature` that the engine did not answer
 
-For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client gives that message for every connection it could not make, or lost before an answer began, and leaves out the system's error. A call that times out says `deadline_exceeded` instead.
+For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client of foundation 0.7.0 gave that message for every connection it could not make, or lost before an answer began, and left out the system's error; from 0.7.1 it names the error, as `connection refused` or `address not available` ([foundation#420](https://github.com/ironflowx/foundation/issues/420)). What this section says of the output below was found with 0.7.0's client, and [#97](https://github.com/ironflowx/ironflow/issues/97) brings it up to date. A call that times out says `deadline_exceeded` instead.
 
 | Sighting | When, in UTC-5 | Cause |
 |---|---|---|
