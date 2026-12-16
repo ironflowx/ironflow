@@ -21,7 +21,9 @@ step(name, sleep_seconds=N) is a sleep: the run waits in the engine, and the cod
 later turn. When main lets a StepFailed out, the run fails with that step's error. SIGTERM raises
 Stopping wherever the turn is, in a step too: a step that starts processes should end them in a
 `finally`. Python drops what a handler raises while a finalizer runs: a Stopping so dropped is
-raised again at the step's next call or deadline, or at the next SIGTERM. IRONFLOWX_URL and
+raised again at the step's next call or deadline, or at the next SIGTERM, which is why
+sys.unraisablehook is the executor's while it runs. Python 3.12 and earlier report no drop by a
+file object's close() there: only the next call raises one again. IRONFLOWX_URL and
 IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
@@ -132,9 +134,13 @@ working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
-# A Stopping that Python dropped: it drops an exception that a handler raises while a finalizer
-# runs, as one does when a refusal just read is freed. The next call, SIGTERM or step deadline
-# raises it again.
+# Set as on_term raises Stopping, until the main thread catches it. Python drops an exception that
+# a handler raises while a finalizer runs, as one does when a refusal just read is freed: call()
+# raises it again before the next call.
+unwinding = False
+# A Stopping whose drop Python reported to sys.unraisablehook, the executor's: a second SIGTERM or
+# the step's deadline raises it again too, for code that makes no call. Python 3.12 and earlier
+# report none that a file object's close() dropped.
 dropped = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
@@ -142,10 +148,11 @@ lost = None
 
 
 def on_term(signum, frame):
-    global stopping, in_turn, dropped
+    global stopping, in_turn, dropped, unwinding
     stopping = True
     if (in_turn and not timed_out) or claiming or dropped:
         in_turn = dropped = False
+        unwinding = True
         raise Stopping
 
 
@@ -181,10 +188,12 @@ def interrupt(ran):
 
 
 def watch(signals):
-    """Reads the number of each signal as it arrives, whatever the main thread does then."""
-    while os.read(signals, 1)[0] not in (signal.SIGTERM, signal.SIGINT):
-        pass
-    interrupt(lambda: stopping)
+    """Reads the number of each signal as it arrives, whatever the main thread does then. At each
+    SIGTERM or SIGINT it interrupts the main thread until the handler has run, and while a Stopping
+    that was dropped waits to be raised again, which a later SIGTERM does."""
+    while True:
+        if os.read(signals, 1)[0] in (signal.SIGTERM, signal.SIGINT):
+            interrupt(lambda: stopping and not dropped)
 
 
 def on_deadline(signum, frame):
@@ -307,7 +316,7 @@ def call(method, request):
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
         # A Stopping that was dropped, before the call is sent.
-        if dropped and threading.current_thread() is threading.main_thread():
+        if unwinding and threading.current_thread() is threading.main_thread():
             dropped = False
             raise Stopping
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
@@ -561,7 +570,7 @@ def claim_run(request):
 
 
 def main():
-    global in_turn, dropped
+    global in_turn, dropped, unwinding
     if len(sys.argv) not in (1, 3, 4):
         print("usage: executor.py [NAME@CODE FILE [LEASE_SECONDS]]", file=sys.stderr)
         sys.exit(2)
@@ -620,7 +629,7 @@ def main():
                 # SIGTERM gives the run back, due now, counting nothing against it (#ending).
                 # The Stopping that was dropped, if one was, ends here too, however this one was
                 # raised: the release is sent.
-                dropped = False
+                unwinding = dropped = False
                 try:
                     call("ReleaseRun", {"lease": lease})
                     log(f"released {lease}")
@@ -637,6 +646,9 @@ def main():
     except Refused as e:
         log(f"refused: {e}")
         sys.exit(1)
+    finally:
+        # No run is held: a later SIGTERM has nothing to stop.
+        unwinding = dropped = False
     log("stopped")
 
 
