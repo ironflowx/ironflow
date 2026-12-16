@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 
+use super::start;
 use super::wait::poll;
 
 /// A process a scenario started, to kill if its run is failed.
@@ -35,6 +36,12 @@ fn kill(started: &[Started]) {
 
 /// The scenarios begun and not finished, each with what it started.
 type Open = Arc<Mutex<BTreeMap<String, Vec<Started>>>>;
+
+/// Puts `process` on what `scenario` started.
+fn list(open: &Open, scenario: &str, process: Started) {
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    open.entry(scenario.to_owned()).or_default().push(process);
+}
 
 /// Takes `process` off what `scenario` started, if the scenario is still open.
 fn end(open: &Open, scenario: &str, process: Started) {
@@ -139,8 +146,13 @@ impl Begun {
     /// A process the scenario started, for the watchdog to kill. It is the scenario's to say when
     /// it `ended`, before it reaps it: a reaped process's ID may be another's.
     pub fn started(&self, process: Started) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.entry(self.scenario.clone()).or_default().push(process);
+        list(&self.open, &self.scenario, process);
+    }
+
+    /// `started`, for the starter thread (`start`), which can list a process at its start.
+    pub fn lister(&self) -> impl Fn(Started) + Send + 'static {
+        let (open, scenario) = (self.open.clone(), self.scenario.clone());
+        move |process| list(&open, &scenario, process)
     }
 
     /// A process the scenario is about to reap: not the watchdog's to kill any more.
@@ -182,11 +194,12 @@ pub fn fixtures() {
     drop(quick);
     assert!(fires.try_recv().is_err(), "a run that ended was failed");
 
-    let mut child = Command::new("sleep")
-        .arg("600")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let sleep = || {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("600").process_group(0);
+        start::blocking(move || start::spawn(&mut sleep).unwrap())
+    };
+    let mut child = sleep();
     let slow = Watchdog::start_with(
         "a slow run".into(),
         Duration::from_millis(50),
@@ -217,10 +230,6 @@ pub fn fixtures() {
     drop(slow);
 
     // A scenario's own kill takes what it started, and not what it has said ended.
-    let sleep = || {
-        let mut sleep = Command::new("sleep");
-        sleep.arg("600").process_group(0).spawn().unwrap()
-    };
     let (mut kept, mut left) = (sleep(), sleep());
     let run = Watchdog::start_with("a run".into(), Duration::from_secs(60), |_| {});
     let open = run.scenarios().begin("open (a.feature:3)".into());

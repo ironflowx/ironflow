@@ -34,6 +34,7 @@ use super::binary::{
     CALL, Served, answering, client, command, get, post_json, serve_command, until,
 };
 use super::output::{Audit, Delivery};
+use super::start;
 use super::wait::{apart, joined, within};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
@@ -77,12 +78,11 @@ impl fmt::Debug for Serve {
     }
 }
 
-/// What `command`, which answers and exits, gives. It starts on the thread that runs the
-/// scenarios, as each `ironflowx` process of this feature does: a child that another thread starts
-/// can inherit the ends of a pipe in the making on macOS (#53). The one other process, the `cp` of
-/// `Audit::directory`, opens no pipe. The wait for it is `apart`.
+/// What `command`, which answers and exits, gives. It starts on the starter thread, as each
+/// process of the runner does (`start`), and the wait for it is `apart`.
 async fn answered(mut command: Command, what: &'static str) -> Output {
-    let started = answering(&mut command, None).unwrap();
+    let started = start::started(move || answering(&mut command, false)).await;
+    let started = started.unwrap();
     apart(move || started.output(what).unwrap()).await
 }
 
@@ -164,9 +164,9 @@ impl Serve {
         self.start_unseeded(cmd).await;
     }
 
-    async fn start_unseeded(&mut self, mut cmd: Command) {
+    async fn start_unseeded(&mut self, cmd: Command) {
         let publishes = !self.data_dir().join("control.db").exists();
-        self.served = Some(Served::start_command(&mut cmd));
+        self.start(cmd).await;
         if publishes {
             self.ready().await;
             self.read_published_key();
@@ -202,6 +202,12 @@ impl Serve {
 
     fn served(&self) -> &Served {
         self.served.as_ref().expect("a served engine")
+    }
+
+    /// Serves an engine by `cmd`, started on the starter thread (`start`).
+    async fn start(&mut self, mut cmd: Command) {
+        let served = start::started(move || Served::start_command(&mut cmd)).await;
+        self.served = Some(served);
     }
 
     /// What `f` makes of the engine, `apart`. The engine comes back to the scenario even when `f`
@@ -951,7 +957,7 @@ async fn generated_seed(w: &mut Serve) {
 }
 
 #[when(regex = "^the engine is served with the seed given (.*)$")]
-fn serve_seed(w: &mut Serve, source: String) {
+async fn serve_seed(w: &mut Serve, source: String) {
     let mut cmd = serve_command(&w.data_dir(), "127.0.0.1:0");
     match source.as_str() {
         "in a file named by --seed-file" => {
@@ -965,7 +971,7 @@ fn serve_seed(w: &mut Serve, source: String) {
         }
         _ => unreachable!(),
     }
-    w.served = Some(Served::start_command(&mut cmd));
+    w.start(cmd).await;
 }
 
 #[given("a seed key B as the value of IRONFLOWX_SEED")]
@@ -1197,7 +1203,7 @@ fn stale_kept(w: &mut Serve) {
 )]
 async fn revoked_seed(w: &mut Serve) {
     generated_seed(w).await;
-    serve_seed(w, "as the value of IRONFLOWX_SEED".into());
+    serve_seed(w, "as the value of IRONFLOWX_SEED".into()).await;
     w.ready().await;
     let client = client(&w.served().url());
     let seed = w.seed.as_ref().unwrap();
@@ -1227,8 +1233,8 @@ async fn revoked_seed(w: &mut Serve) {
 }
 
 #[when("the engine is served with seed key A")]
-fn restart_with_seed(w: &mut Serve) {
-    serve_seed(w, "as the value of IRONFLOWX_SEED".into());
+async fn restart_with_seed(w: &mut Serve) {
+    serve_seed(w, "as the value of IRONFLOWX_SEED".into()).await;
 }
 
 #[then("the log warns that the seed is revoked")]

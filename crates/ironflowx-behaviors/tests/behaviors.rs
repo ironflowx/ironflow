@@ -21,6 +21,8 @@ mod output;
 mod runs;
 #[path = "behaviors/serve.rs"]
 mod serve;
+#[path = "behaviors/start.rs"]
+mod start;
 #[path = "behaviors/tenancy.rs"]
 mod tenancy;
 #[path = "behaviors/wait.rs"]
@@ -1122,6 +1124,7 @@ async fn events(remote: bool) -> (bool, usize) {
 #[tokio::main]
 async fn main() {
     output::fixtures();
+    start::fixtures().await;
     wait::fixtures().await;
     watchdog::fixtures();
     executors::fixtures().await;
