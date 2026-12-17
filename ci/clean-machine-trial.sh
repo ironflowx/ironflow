@@ -136,12 +136,34 @@ ended() {
   [ "$status" = completed ] || [ "$status" = failed ]
 }
 
-gone() { ! kill -0 -- "-$1" 2>/dev/null; }
+# Whether no process is left in the group $1, a zombie neither. Only ESRCH says so: on macOS
+# kill(2) gives EPERM for a group whose processes are zombies or still exiting, and an engine that
+# SIGKILL ends there can still hold its listener then. By errno, not by message.
+gone() {
+  python3 -c '
+import os, sys
+try:
+    os.killpg(int(sys.argv[1]), 0)
+except ProcessLookupError:
+    sys.exit(0)
+except PermissionError:
+    pass
+sys.exit(1)' "$1"
+}
 
 # Kills the group $1 with SIGKILL, and waits for all of it, not its leader alone: an engine still
-# dying holds its address.
+# dying holds its address. The group leaves `groups` as it is killed: once it has ended, the
+# system can give its ID to another, which cleanup must not kill. A signal that arrives in between
+# is acted on after.
 crash() {
+  local group kept=() pending=
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
   kill -KILL -- "-$1"
+  for group in ${groups[@]+"${groups[@]}"}; do [ "$group" = "$1" ] || kept+=("$group"); done
+  groups=(${kept[@]+"${kept[@]}"})
+  signals
+  [ -z "$pending" ] || exit "$pending"
   wait "$1" 2>/dev/null || true
   until_ok "end of the killed processes" 20 gone "$1"
 }
@@ -160,17 +182,14 @@ trial() {
   case $2 in
   executor)
     until_ok "step 2" 30 written
-    # The executor's whole group, the step it was running too, as a crash of its machine would;
-    # once reaped, the group is out of `groups`, whose IDs cleanup kills.
+    # The executor's whole group, the step it was running too, as a crash of its machine would.
     crash "$executor_pid"
-    groups=("$serve_pid")
     touch "$dir/go"
     executor order "$functions/order"
     ;;
   engine)
     until_ok "step 2" 30 written
     crash "$serve_pid"
-    groups=("$executor_pid")
     serve "${url#http://}"
     until_ok "ready engine after the kill" 20 ready
     touch "$dir/go"
