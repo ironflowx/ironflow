@@ -25,7 +25,7 @@ that a `finally` starts is not begun. Python drops what a handler raises while a
 a Stopping so dropped is raised again at the step's next call or deadline, or at the next
 SIGTERM, which is why sys.unraisablehook is the executor's while it runs. Python reports no drop
 from a file object's `closed` there, and before 3.13 none from its close() except in development
-mode (-X dev) or a debug build. Only the next call raises an unreported drop again.
+mode (-X dev) or a debug build. After such a drop, only the next call raises the Stopping again.
 IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
 for the CLI.
 
