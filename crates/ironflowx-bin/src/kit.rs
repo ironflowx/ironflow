@@ -28,7 +28,7 @@ use world::{Halt, World};
 /// The rules a failure's anchor is in: foundation's `docs/protocol.md`, at the tag of the
 /// foundation release `Cargo.lock` holds. A test holds the three together: this, the lock, and
 /// the links in `docs/executors.md`.
-const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/v0.7.1/docs/protocol.md";
+const PROTOCOL: &str = "https://github.com/ironflowx/foundation/blob/v0.7.2/docs/protocol.md";
 
 /// A foundation release, whose protocol a subject targets: `0.4`, the first with the step
 /// protocol, or a later one.
