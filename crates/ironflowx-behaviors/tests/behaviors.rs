@@ -1131,7 +1131,8 @@ async fn main() {
     executors::fixtures().await;
     discover();
     let tag = adapter::tag();
-    binary::build();
+    // Its drop, at the run's end, removes the binary's copy.
+    let _binary = binary::build();
     binary::fixtures();
     // Foundation runs its files on the engine and through its door; this repository, against the
     // binary. The steps keep foundation's engine branch, so the runner stays a copy of

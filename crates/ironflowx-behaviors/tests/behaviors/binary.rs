@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ironflowx_proto::Client;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
+use tempfile::TempDir;
 
 use super::output::Audit;
 use super::output::leak::COPY_BOUND;
@@ -72,8 +73,12 @@ pub fn client(url: &str) -> Client {
 static BINARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
-/// package.
-pub fn build() {
+/// package. Then copies it into a directory of this run's own, which the returned `TempDir` removes
+/// when dropped: `main` keeps it to the run's end. Each engine, command and executor starts from
+/// that copy, which no later build touches. Cargo's file is not for them: on macOS each
+/// `cargo build`, a no-op too, deletes it and copies it again (cargo#10196, which copies there and
+/// does not link). A start from it while another run's build had deleted it found no file.
+pub fn build() -> TempDir {
     let mut cargo = std::process::Command::new(env!("CARGO"));
     // Run by cargo, this has the toolchain rustup chose in RUSTUP_TOOLCHAIN. Run alone, as
     // ci/stable.sh runs it, it has not, and rustup would choose again for each rustc by its
@@ -101,7 +106,31 @@ pub fn build() {
         .filter(|m| m["target"]["name"] == "ironflowx" && m["target"]["kind"][0] == "bin")
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
         .expect("cargo names the binary");
-    BINARY.set(binary).expect("built once");
+    let dir = tempfile::Builder::new()
+        .prefix("behaviors-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    // As cargo names it: an executor finds it by that name in its PATH.
+    let copy = dir.path().join("ironflowx");
+    let to = copy.clone();
+    // On the starter thread, so that no process starts while the copy is open for writing.
+    start::blocking(move || copied(&binary, &to, || {}));
+    BINARY.set(copy).expect("built once");
+    dir
+}
+
+/// Copies the file at `built` to `copy`. Another run's build may have deleted that file and not yet
+/// copied it again: a copy that finds no file calls `missed` and asks again, for `LATE` at most.
+fn copied(built: &Path, copy: &Path, mut missed: impl FnMut()) {
+    let done = poll(LATE, || match std::fs::copy(built, copy) {
+        Ok(_) => Some(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            missed();
+            None
+        }
+        Err(e) => panic!("the copy of {}: {e}", built.display()),
+    });
+    done.unwrap_or_else(|| panic!("no file at {} in {LATE:?}", built.display()));
 }
 
 fn binary() -> &'static Path {
@@ -427,11 +456,17 @@ pub fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
     poll(LATE, f).unwrap_or_else(|| panic!("not {what} in time"))
 }
 
-/// A command that reads a file, and a started engine on cases made for it, under a watchdog: a stop
-/// that waited for another process is failed by it, and not left to hang the run. The command has a
-/// bound of its own, `ANSWER`, so it runs before the watchdog starts.
+/// A command that reads a file, a copy after a miss, and a started engine on cases made for it,
+/// under a watchdog: a stop that waited for another process is failed by it, and not left to hang
+/// the run. The command has a bound of its own, `ANSWER`, and the copy `LATE`, so they run before
+/// the watchdog starts.
 pub fn fixtures() {
     stdin_file();
+    copy_after_a_miss();
+    assert!(
+        binary().starts_with(env!("CARGO_TARGET_TMPDIR")),
+        "the binary is the run's own copy, not cargo's file"
+    );
     let what = "the fixtures of a started engine";
     let watchdog = Watchdog::start(what.into(), FIXTURES);
     let scenarios = watchdog.scenarios();
@@ -468,6 +503,31 @@ fn anchored(fixture: &Begun, data_dir: &Path) -> (Served, Sleep) {
         };
         lister.start(start, |(_, held)| Started::Group(held.group()))
     })
+}
+
+/// A copy that finds no file asks again, until the file is there: as when another run's build has
+/// deleted it and not yet copied it again. The file comes only after a miss, whole, by a rename.
+fn copy_after_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = dir.path().join("built");
+    let copy = dir.path().join("copy");
+    let (missed, misses) = std::sync::mpsc::channel();
+    let (written, file) = (dir.path().join("written"), built.clone());
+    let writer = std::thread::spawn(move || {
+        misses.recv().unwrap();
+        std::fs::write(&written, "the binary").unwrap();
+        std::fs::rename(written, file).unwrap();
+    });
+    // The writer waits for one miss. A send after it has ended finds no receiver.
+    copied(&built, &copy, || {
+        let _ = missed.send(());
+    });
+    writer.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy).unwrap(),
+        "the binary",
+        "the copy of a file that came after a miss"
+    );
 }
 
 /// Stops an engine whose stderr another process still holds once it has exited: a `sleep` in its

@@ -34,7 +34,7 @@ The steps call `Operations`, never a URL or a status code, but for `/health` and
 
 | Adapter | Drives | Runs |
 |---|---|---|
-| Proto client (`Client`) | The `ironflowx` binary, built once at the suite's start with `cargo build -p ironflowx-bin --locked` (Cargo gives a test a binary's path only within its own package), started by each scenario on a fresh data directory and `127.0.0.1:0` | Foundation's files, but for what is `@local` and, in the eight run files, the cases that need the scenario's clock (below); `serve.feature`, but for the calls that name a protocol |
+| Proto client (`Client`) | The `ironflowx` binary, built once at the suite's start with `cargo build -p ironflowx-bin --locked` (Cargo gives a test a binary's path only within its own package) and copied into a directory of the run's own under the target directory's `tmp`, which no later build touches, started by each scenario on a fresh data directory and `127.0.0.1:0` | Foundation's files, but for what is `@local` and, in the eight run files, the cases that need the scenario's clock (below); `serve.feature`, but for the calls that name a protocol |
 | The CLI | The same binary, each command a process of its own with the scenario's variables, calling an engine the scenario serves | `cli.feature` |
 | A reference executor | `examples/executor.sh`, `examples/executor.py`, then release 0.5's two in `ci/fixtures/executors-v0.5/`, each a process group of its own with the built binary first on `PATH` and an `execute` key, performing a function in `crates/ironflowx-behaviors/tests/behaviors/executors/`; the steps set up, start and read runs through `Client` | `executors.feature`, once with each executor |
 
