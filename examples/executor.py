@@ -20,8 +20,14 @@ fn's included. While a step has a timeout, SIGALRM and ITIMER_REAL are the execu
 step(name, sleep_seconds=N) is a sleep: the run waits in the engine, and the code goes on in a
 later turn. When main lets a StepFailed out, the run fails with that step's error. SIGTERM raises
 Stopping wherever the turn is, in a step too: a step that starts processes should end them in a
-`finally`. IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the
-key, as for the CLI.
+`finally`. Once SIGTERM has raised Stopping, each later call of the turn raises it again: a step
+that a `finally` starts is not begun. Python drops what a handler raises while a finalizer runs:
+a Stopping so dropped is raised again at the step's next call or deadline, or at the next
+SIGTERM, which is why sys.unraisablehook is the executor's while it runs. Python reports no drop
+from a file object's `closed` there, and before 3.13 none from its close() except in development
+mode (-X dev) or a debug build. After such a drop, only the next call raises the Stopping again.
+IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
+for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
 (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -69,7 +75,9 @@ STATUS = {
     "unavailable": 503,
 }
 
-# What a draining engine says as it refuses a claim.
+# The reason of a claim's refusal by a draining engine, and what an engine of 0.7.0 or earlier,
+# which names no reason, says instead.
+ENGINE_STOPPING = "engine_stopping"
 DRAINING = "the engine is stopping"
 
 # What each answer holds one of; an answer with none of them is not the engine's.
@@ -129,17 +137,42 @@ working = False
 timed_out = False
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
+# Set as Stopping is raised at a SIGTERM, by on_term or overdue(). Python drops an exception that a
+# handler raises while a finalizer runs, as one does when a refusal just read is freed: call()
+# raises it again before each later call, until the turn's handler of Stopping sends the release.
+unwinding = False
+# A Stopping whose drop Python reported to sys.unraisablehook, the executor's: a second SIGTERM or
+# the step's deadline raises it again too, for code that makes no call. Python reports none that a
+# file object's `closed` dropped, and before 3.13 none that its close() dropped except under -X dev
+# or in a debug build. Each site that raises it again clears this, as the turn's handler does: a
+# later SIGTERM raises nothing in a cleanup or in the release.
+dropped = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
 lost = None
 
 
 def on_term(signum, frame):
-    global stopping, in_turn
+    global stopping, in_turn, dropped, unwinding
     stopping = True
-    if (in_turn and not timed_out) or claiming:
-        in_turn = False
+    if (in_turn and not timed_out) or claiming or dropped:
+        in_turn = dropped = False
+        unwinding = True
         raise Stopping
+
+
+def dropping(theirs):
+    """An unraisablehook that notes a dropped Stopping in `dropped`, and passes the rest to
+    theirs."""
+
+    def hook(unraisable):
+        global dropped
+        if unraisable.exc_type is Stopping:
+            dropped = True
+        else:
+            theirs(unraisable)
+
+    return hook
 
 
 def on_lost(signum, frame):
@@ -160,15 +193,21 @@ def interrupt(ran):
 
 
 def watch(signals):
-    """Reads the number of each signal as it arrives, whatever the main thread does then."""
-    while os.read(signals, 1)[0] not in (signal.SIGTERM, signal.SIGINT):
-        pass
-    interrupt(lambda: stopping)
+    """Reads the number of each signal as it arrives, whatever the main thread does then. At each
+    SIGTERM or SIGINT it interrupts the main thread until the handler has run, and while a Stopping
+    that was dropped waits to be raised again, which a later SIGTERM does."""
+    while True:
+        if os.read(signals, 1)[0] in (signal.SIGTERM, signal.SIGINT):
+            interrupt(lambda: stopping and not dropped)
 
 
 def on_deadline(signum, frame):
-    """The deadline of the step passed: stop its work, unless the turn is stopping already."""
-    global timed_out
+    """The deadline of the step passed: stop its work, unless the turn is stopping already. A
+    Stopping that was dropped stops it now."""
+    global timed_out, dropped
+    if working and dropped:
+        dropped = False
+        raise Stopping
     if working and in_turn:
         timed_out = True
         raise TimedOut
@@ -260,9 +299,14 @@ def info(error):
 
 
 def draining(error):
-    """Whether a claim's refusal says the engine is stopping (#unavailable-drain): the engine in
-    the refusal's message, and a door that has stopped serving in its hint."""
-    return DRAINING in (error.get("message"), info(error).get(3))
+    """Whether a claim's refusal says the engine is stopping (#unavailable-drain): by its reason,
+    or, from an engine of 0.7.0 or earlier, which names none, the engine in the refusal's message
+    and a door that has stopped serving in its hint."""
+    fields = info(error)
+    reason = fields.get(4)
+    if reason:
+        return reason == ENGINE_STOPPING
+    return DRAINING in (error.get("message"), fields.get(3))
 
 
 def call(method, request):
@@ -270,11 +314,16 @@ def call(method, request):
     answer was lost (#lost-answer), it sends the call again, unchanged: an execution call sent
     again repeats no work, and the run of a claim whose answer was lost waits for its lease to
     lapse. Any other refusal is Refused, which the caller reads by its code."""
+    global dropped
     body = json.dumps(request).encode()
     if len(body) > 16 << 20:
         raise Refused({"code": "resource_exhausted", "message": "the request exceeds 16 MiB"})
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
     while True:
+        # A Stopping that was dropped, before the call is sent.
+        if unwinding and threading.current_thread() is threading.main_thread():
+            dropped = False
+            raise Stopping
         url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
         try:
             # A claim waits up to 20 seconds.
@@ -289,7 +338,7 @@ def call(method, request):
                 code = error["code"] if engines(error, e.code) else None
             except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 code = None
-            # A draining engine refuses claims, and says so in these words (#unavailable-drain).
+            # A draining engine refuses claims, and says so (#unavailable-drain).
             # Its other calls are still served, and are sent again like any other.
             if (code, method) == ("unavailable", "ClaimRun") and draining(error):
                 raise Draining from None
@@ -348,13 +397,15 @@ class Turn:
         `ironflowx.step_timed_out`: a failure sent before it does would stand in that one's place,
         so none is sent. It may do so late, up to the lease's length after its own start, so the
         lease is renewed until the engine says that the execution is over."""
-        global timed_out, working, in_turn
+        global timed_out, working, in_turn, unwinding
         log(f"timeout: step {self.position}, {name}")
         # `working` too: the deadline may have passed just as the work ended.
         timed_out = working = False
         if stopping:
-            # SIGTERM came while the work was ending.
+            # SIGTERM came while the work was ending: as after any Stopping, each later call of the
+            # turn raises it again.
             in_turn = False
+            unwinding = True
             raise Stopping
         while True:
             result = call("Heartbeat", {"leases": [self.lease]})["results"][0]
@@ -526,7 +577,7 @@ def claim_run(request):
 
 
 def main():
-    global in_turn
+    global in_turn, dropped, unwinding
     if len(sys.argv) not in (1, 3, 4):
         print("usage: executor.py [NAME@CODE FILE [LEASE_SECONDS]]", file=sys.stderr)
         sys.exit(2)
@@ -551,6 +602,7 @@ def main():
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     signal.signal(signal.SIGUSR1, on_lost)
+    sys.unraisablehook = dropping(sys.unraisablehook)
     signals, arrived = os.pipe()
     os.set_blocking(arrived, False)
     signal.set_wakeup_fd(arrived, warn_on_full_buffer=False)
@@ -582,6 +634,9 @@ def main():
                 pass
             except Stopping:
                 # SIGTERM gives the run back, due now, counting nothing against it (#ending).
+                # The Stopping that was dropped, if one was, ends here too, however this one was
+                # raised: the release is sent, whatever SIGTERM comes next.
+                unwinding = dropped = False
                 try:
                     call("ReleaseRun", {"lease": lease})
                     log(f"released {lease}")
@@ -598,6 +653,9 @@ def main():
     except Refused as e:
         log(f"refused: {e}")
         sys.exit(1)
+    finally:
+        # No run is held: a later SIGTERM has nothing to stop.
+        dropped = False
     log("stopped")
 
 

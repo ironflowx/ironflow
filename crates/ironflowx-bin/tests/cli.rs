@@ -1383,6 +1383,27 @@ fn every_kind_is_one_envelope_and_one_exit_code() {
     }
 }
 
+/// #99: a refusal's reason, `ErrorInfo.reason`, is in its envelope, for a client to branch on
+/// within the kind, as on a drain's `engine_stopping` (foundation's D192).
+#[test]
+fn a_refusals_reason_is_in_its_envelope() {
+    let served = Served::answering(Err(OpError {
+        reason: Some(OpError::ENGINE_STOPPING.into()),
+        kind: ErrorKind::Unavailable,
+        message: "the engine is stopping".into(),
+        hint: Some("claim again once the engine is back".into()),
+    }));
+    let expected = json!({
+        "code": "unavailable",
+        "hint": "claim again once the engine is back",
+        "message": "the engine is stopping",
+        "reason": "engine_stopping",
+        "retryable": true,
+    });
+    let out = children::output(served.whoami()).unwrap();
+    assert_eq!(envelope(&out), (expected, 8));
+}
+
 /// TEN-3: what answers may be no engine, and repeat what it was sent.
 #[test]
 fn a_key_an_answer_repeats_is_not_printed() {

@@ -130,11 +130,12 @@ call() {
 # so that SIGTERM, whose trap ends it, ends the wait at once. A claim the CLI had already printed
 # is kept, and the run is released; one the engine answered and the CLI had yet to print is lost,
 # and its run waits for the lease to lapse, as after any lost answer. A claim is sent again while
-# the engine is unavailable or its answer was lost, but not once the engine says it is stopping,
-# in the refusal's message or, from a door that has stopped serving, in its hint: a draining
-# engine takes no more claims, so this sets `stopping`.
+# the engine is unavailable or its answer was lost, but not once the engine says it is stopping:
+# by the refusal's reason, `engine_stopping`, or, from an engine of 0.7.0 or earlier, which names
+# no reason, in its message or, from a door that has stopped serving, in its hint
+# (#unavailable-drain). A draining engine takes no more claims, so this sets `stopping`.
 claim_run() {
-  local code pair hint draining="the engine is stopping" args=()
+  local code pair hint reason draining="the engine is stopping" args=()
   for pair in "${pairs[@]}"; do
     args+=(--functions="$pair")
   done
@@ -162,7 +163,9 @@ claim_run() {
     message=$(jq -r .message "$tmp/claim" 2>/dev/null) || message=$(cat "$tmp/claim")
     [ "$code" -eq 8 ] || [ "$code" -eq 6 ] || return "$code"
     hint=$(jq -r '.hint // empty' "$tmp/claim" 2>/dev/null)
-    if [ "$code" -eq 8 ] && { [ "$message" = "$draining" ] || [ "$hint" = "$draining" ]; }; then
+    reason=$(jq -r '.reason // empty' "$tmp/claim" 2>/dev/null)
+    if [ "$code" -eq 8 ] && { [ "$reason" = engine_stopping ] || { [ -z "$reason" ] &&
+      { [ "$message" = "$draining" ] || [ "$hint" = "$draining" ]; }; }; }; then
       log "$draining"
       stopping=1
       return 0

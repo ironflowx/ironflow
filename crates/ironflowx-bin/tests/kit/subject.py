@@ -12,6 +12,7 @@ With --broken it breaks one rule for each kit scenario, at the lines marked `fla
 kit must fail every scenario and name its rule, and it exits 1 on SIGTERM, which the kit notes.
 """
 
+import base64
 import json
 import os
 import signal
@@ -49,6 +50,37 @@ class Stopping(BaseException):
     """SIGTERM arrived."""
 
 
+# Set by SIGTERM. Python drops an exception that a handler raises inside a finalizer, as of a
+# refusal just read, so the loops that call again raise Stopping themselves.
+stopping = False
+
+
+def info(error):
+    """A refusal's ErrorInfo as {field number: text}: kind 1, message 2, hint 3, reason 4."""
+    fields = {}
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict) or detail.get("type") != "ironflowx.v1.ErrorInfo":
+            continue
+        try:
+            value = detail["value"]
+            data, at = base64.b64decode(value + "=" * (-len(value) % 4)), 0
+            # Each field is a tag byte, a varint length and that many bytes of UTF-8.
+            while at < len(data):
+                number, kind, size, shift, at = data[at] >> 3, data[at] & 7, 0, 0, at + 1
+                while True:
+                    size |= (data[at] & 0x7F) << shift
+                    shift, at = shift + 7, at + 1
+                    if data[at - 1] < 0x80:
+                        break
+                if kind != 2:
+                    break
+                fields[number] = data[at : at + size].decode()
+                at += size
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
+    return fields
+
+
 def post(method, request):
     """One call: its answer, or Conflict, Draining or Lost."""
     url = f"{URL}/ironflowx.v1.ExecutionService/{method}"
@@ -65,8 +97,15 @@ def post(method, request):
             raise Lost from None
         if code == "failed_precondition":
             raise Conflict from None
-        if code == "unavailable" and error.get("message") == "the engine is stopping":
-            raise Draining from None
+        # A claim refused because the engine is stopping (#unavailable-drain): by the reason, or,
+        # from an engine of 0.7.0 or earlier, which names none, by the text, in the message or in
+        # the hint from a door that has stopped serving. A lease call refused so is sent again.
+        if (code, method) == ("unavailable", "ClaimRun"):
+            fields = info(error)
+            reason = fields.get(4)
+            text = "the engine is stopping" in (error.get("message"), fields.get(3))
+            if reason == "engine_stopping" or (not reason and text):
+                raise Draining from None
         if code in ("unavailable", "unknown"):
             raise Lost from None
         sys.exit(f"subject: {method} refused: {error}")
@@ -77,6 +116,9 @@ def post(method, request):
 def call(method, request):
     """A lease call: sent again, unchanged, until the engine answers it."""
     while True:
+        # A Stopping that a finalizer dropped (see `stopping`).
+        if stopping:
+            raise Stopping
         try:
             return post(method, request)
         except Lost:
@@ -178,6 +220,8 @@ turn = None
 
 
 def on_term(signum, frame):
+    global stopping
+    stopping = True
     raise Stopping
 
 
@@ -187,6 +231,9 @@ def claims():
         # flaw: claims a code label it was not given.
         pairs += [pair.split("@")[0] + "@v2" for pair in PAIRS]
     while True:
+        # A Stopping that a finalizer dropped (see `stopping`).
+        if stopping:
+            raise Stopping
         try:
             claim = post("ClaimRun", {"functions": pairs, "lease_seconds": LEASE_SECONDS})
         except Lost:
@@ -237,4 +284,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # A tick once Python, exiting, has put SIGALRM's default action back would end it by the
+        # signal, not with its exit status.
+        signal.setitimer(signal.ITIMER_REAL, 0)

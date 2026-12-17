@@ -324,9 +324,9 @@ fn lists_the_key(w: &mut Cli, line: String, label: String) {
 }
 
 #[then(
-    regex = r#"^stderr is one JSON object with code "([^"]*)", a message, retryable (true|false) and a hint or none$"#
+    regex = r#"^stderr is one JSON object with code "([^"]*)", a message, retryable (true|false), a hint or none and the reason ([a-z_]+)$"#
 )]
-fn one_envelope(w: &mut Cli, code: String, retryable: bool) {
+fn one_envelope(w: &mut Cli, code: String, retryable: bool, reason: String) {
     let envelope = w.envelope();
     let message = envelope["message"].as_str().expect("a message");
     assert!(!message.is_empty());
@@ -334,6 +334,10 @@ fn one_envelope(w: &mut Cli, code: String, retryable: bool) {
     if let Some(hint) = envelope.get("hint") {
         assert!(!hint.as_str().expect("text").is_empty());
         expected["hint"] = hint.clone();
+    }
+    // What a client branches on within the kind; `none` when the refusal names none.
+    if reason != "none" {
+        expected["reason"] = reason.into();
     }
     assert_eq!(envelope, expected);
 }
