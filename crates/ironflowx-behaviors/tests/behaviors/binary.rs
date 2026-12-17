@@ -216,6 +216,22 @@ impl Served {
         log
     }
 
+    /// Searches the entire output of an engine that has ended and that no stop checks, as the
+    /// engine `whose` (TEN-3): stdout must be empty, and stderr must hold no key. Stderr is read as
+    /// bytes to its end, since a kill can cut its last line. The data directory is not checked
+    /// here: the next engine serves it, and the stop of that engine checks it.
+    ///
+    /// It misses a key that a line writes with `\u` escapes when the line does not decode, as one
+    /// that a kill cut: no byte holds the key, and `Audit::diagnostics` decodes only whole JSON.
+    /// The engine logs through tracing's JSON layer (`main.rs`), whose serde_json escapes only
+    /// quotes, backslashes and control characters, and a key holds none of them.
+    pub fn searched(&self, audit: &Audit, whose: &str) {
+        let stdout = whole(&self.stdout);
+        assert!(stdout.is_empty(), "TEN-3: {whose} stdout");
+        let stderr = whole(&self.log.lock().unwrap().file);
+        audit.diagnostics(&stderr, &format!("{whose} stderr"));
+    }
+
     /// Serves `data_dir` at `listen`, on the starter thread, as `start_command` does.
     pub fn start(data_dir: &Path, listen: &str) -> Self {
         Self::start_command(&mut serve_command(data_dir, listen))
@@ -258,6 +274,11 @@ impl Served {
         Pid::from_child(&self.child)
     }
 
+    /// Sends the engine SIGKILL and returns: the drop waits for its end.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
     /// The URLs of the `listening` lines so far.
     pub fn listening(&self) -> Vec<String> {
         self.lines(|lines| lines.iter().filter_map(|line| listening(line)).collect())
@@ -276,6 +297,19 @@ impl Served {
     pub fn ready(&self) {
         let url = self.url();
         until("ready", || (get(&url, "/ready") == 200).then_some(()));
+    }
+}
+
+/// The bytes of `file` from its start, each read at a place of its own (`Log::read`).
+fn whole(file: &File) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = file.read_at(&mut chunk, bytes.len() as u64).unwrap();
+        if read == 0 {
+            return bytes;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
     }
 }
 

@@ -150,7 +150,7 @@ pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
-    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to reap.
+    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to search and reap.
     killed: Vec<Served>,
     /// The client of the served engine, one for all its calls, which so share a connection. With
     /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
@@ -431,9 +431,10 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors. Then, on a thread of its own, reaps the executors and the engines that
-    /// `serve` killed, and stops the engine. The waits are off the thread every scenario runs on: a
-    /// stop that takes its time must not hold another scenario's next poll. A teardown that
+    /// Kills the executors. Then, on a thread of its own, reaps the executors, searches the output
+    /// of the engines that `serve` killed for keys and reaps them, and stops the engine. The waits
+    /// are off the thread every scenario runs on: a stop that takes its time must not hold another
+    /// scenario's next poll. A teardown that
     /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
     /// had not come to reap is killed.
     async fn finish(&mut self) {
@@ -467,6 +468,10 @@ impl Executors {
                 let log = dir.join(format!("executor-{n}.log"));
                 audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
+            // Before the drop, which reaps each, and closes its files.
+            for engine in &killed {
+                engine.searched(&audit);
+            }
             drop(killed);
             if let Some(served) = served {
                 // The stop reaps it. Each of its waits has an end, but for the copy of the data
@@ -497,6 +502,14 @@ impl Listed {
             engine: Some(engine),
             ended: Box::new(ended),
         }
+    }
+
+    /// Searches the engine's entire output for keys (TEN-3), as a stop searches it: for an engine
+    /// that no stop checks, such as one that `serve` killed. That one has ended, so its output is
+    /// whole.
+    fn searched(&self, audit: &Audit) {
+        let engine = self.engine.as_ref().expect("an engine");
+        engine.searched(audit, "killed engine");
     }
 
     /// The engine, off the watchdog's list, for a stop that reaps it.
@@ -788,7 +801,9 @@ async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
     let pid = Pid::from_child(&w.executors[0]);
     kill_process(pid, Signal::TERM).unwrap();
-    until("stopped", || waitid(WaitId::Pid(pid), SEEN).unwrap()).await;
+    // An end only: on macOS `waitid` gives a stopped child too (`end`).
+    let ended = || end(pid);
+    until_seen("the executor ended", || w.executor_report(), ended).await;
     let log = w.log(0);
     w.audit.check(log.as_bytes(), "executor output");
     assert_eq!(state(pid), "exited with 0", "{log}");
