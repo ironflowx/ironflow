@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use cucumber::gherkin::{Feature, Scenario};
 use ironflowx_core::{Clock, Timestamp};
@@ -21,11 +22,17 @@ use ironflowx_proto::{
     RunJournal, RunPage, StartRunRequest, StartRunResponse, Whoami, WhoamiRequest,
 };
 
-use super::binary::{Served as Binary, client};
+use super::binary::{Served as Binary, admin_key, client};
 use super::output::Audit;
+use super::start;
+use super::wait::aside;
 
 /// How many scenarios run at once against the binary, each with one of its own to start.
 pub const BINARIES: usize = 8;
+
+/// How long the read of `admin.key` may take, on a thread of its own: foundation's bound for the
+/// file work of its run steps (foundation#434).
+const READ: Duration = Duration::from_secs(60);
 
 /// The tag `BEHAVIORS_TAG` names, without its `@`: `@XTR-007` for one scenario, or `@XTR`, on the
 /// `Feature:` line, for all of `executors.feature`. The run takes only what carries it, and
@@ -205,27 +212,56 @@ impl Remote {
     }
 }
 
+/// A started engine that its step can still fail to give to the World. Dropped, as in that step's
+/// panic or with the output of the task that started it, it is killed at once, and a thread of its
+/// own waits for its end: not the thread every scenario runs on. So a run that ends first leaves no
+/// engine behind. If no thread starts, the wait is on the dropping thread, for an engine killed.
+struct Starting(Option<Binary>);
+
+impl Starting {
+    /// The engine, lent while the step can still fail.
+    fn served(&self) -> &Binary {
+        self.0.as_ref().expect("an engine")
+    }
+
+    /// The engine, for the World: the step does nothing more that can fail.
+    fn engine(mut self) -> Binary {
+        self.0.take().expect("an engine")
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(mut engine) = self.0.take() {
+            engine.kill();
+            // If no thread starts, std drops the closure, and the engine with it, here.
+            let _ = std::thread::Builder::new().spawn(move || drop(engine));
+        }
+    }
+}
+
 impl Adapter {
     /// Serves a fresh data directory: the adapter, and the key in `admin.key`.
     pub async fn served(data_dir: &Path) -> (Self, String) {
-        let key_file = data_dir.join("admin.key");
         let data_dir = data_dir.to_owned();
-        // Off the thread every scenario runs on.
+        // Started on the starter thread, as each process of the runner but the copy of a data
+        // directory is, and waited for off the thread every scenario runs on.
         let dir = data_dir.clone();
         let start = tokio::task::spawn_blocking(move || {
-            let served = Binary::start(&dir, "127.0.0.1:0");
+            let served = start::blocking(move || Binary::start(&dir, "127.0.0.1:0"));
             served.ready();
-            served
+            Starting(Some(served))
         });
-        let served = start.await.unwrap();
-        let key = std::fs::read_to_string(key_file).unwrap();
-        let key = key.strip_suffix('\n').expect("a newline").to_owned();
-        let client = client(&served.url());
+        let starting = start.await.unwrap();
+        // Off that thread too, with an end. The thread left at the bound holds only a path.
+        let dir = data_dir.clone();
+        let key = aside("the read of admin.key", READ, move || admin_key(&dir)).await;
+        let client = client(&starting.served().url());
         let mut audit = Audit::default();
         audit.file_key(&key);
         let remote = Remote {
             client,
-            served,
+            served: starting.engine(),
             data_dir,
             audit: Mutex::new(audit),
         };

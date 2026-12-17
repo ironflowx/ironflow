@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 use super::binary::{Served, command, output, serve_command};
 use super::output::{Audit, Delivery};
+use super::start;
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 22;
@@ -89,7 +90,7 @@ impl Cli {
         let mut words = args.split_whitespace();
         // The command's name: an argument after it may be a key.
         let what = format!("ironflowx {}", words.clone().next().unwrap_or_default());
-        let out = output(&mut shell, Some(stdin.as_bytes()), &what).unwrap();
+        let out = output(shell, Some(stdin.as_bytes()), &what).unwrap();
         let delivery = match (words.next(), words.next()) {
             (Some("keys"), Some("create")) => Some(Delivery::Create),
             (Some("seed"), Some("generate")) => Some(Delivery::SeedOrRecovery),
@@ -143,7 +144,8 @@ impl Cli {
 
 #[given("the engine is served on a fresh data directory")]
 fn served(w: &mut Cli) {
-    let served = Served::start(&w.dir.path().join(DATA_DIR), "127.0.0.1:0");
+    let data_dir = w.dir.path().join(DATA_DIR);
+    let served = start::blocking(move || Served::start(&data_dir, "127.0.0.1:0"));
     served.ready();
     w.audit.file_key(&w.key());
     w.served = Some(served);
@@ -401,7 +403,8 @@ fn fails(w: &mut Cli, exit: i32, code: String) {
 )]
 fn version(w: &mut Cli) {
     let mut git = Command::new("git");
-    let head = output(git.args(["rev-parse", "HEAD"]), None, "git rev-parse");
+    git.args(["rev-parse", "HEAD"]);
+    let head = output(git, None, "git rev-parse");
     let head = head.ok().filter(|out| out.status.success());
     let commit = head.map_or_else(
         || "unknown".into(),
@@ -959,7 +962,8 @@ fn use_seed(w: &mut Cli) {
     let key = seed["key"].as_str().unwrap().to_owned();
     let dir = w.dir.path().join("seeded");
     let mut cmd = serve_command(&dir, "127.0.0.1:0");
-    let served = Served::start_command(cmd.env("IRONFLOWX_SEED", &key));
+    cmd.env("IRONFLOWX_SEED", &key);
+    let served = start::blocking(move || Served::start_command(&mut cmd));
     served.ready();
     w.variables.insert("IRONFLOWX_URL", served.url());
     w.variables.insert("IRONFLOWX_KEY", key);

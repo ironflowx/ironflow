@@ -28,6 +28,7 @@ use tempfile::TempDir;
 
 use super::binary::{Served, admin_key, client, command, ready_at};
 use super::output::Audit;
+use super::start;
 use super::wait::{poll, timed, within};
 use super::watchdog::{Begun, Started, Watchdog};
 
@@ -149,7 +150,7 @@ pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
-    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to reap.
+    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to search and reap.
     killed: Vec<Served>,
     /// The client of the served engine, one for all its calls, which so share a connection. With
     /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
@@ -309,11 +310,12 @@ impl Executors {
         self.lines().iter().filter(|line| *line == name).count()
     }
 
-    /// Starts one more executor, logging to `executor-<n>.log`.
-    fn spawn(&mut self) {
+    /// Starts one more executor, logging to `executor-<n>.log`, on the starter thread (`start`).
+    /// That thread puts it on the watchdog's list as soon as the start returns.
+    async fn spawn(&mut self) {
         let (executor, function) = self.executor.files(self.file);
         let n = self.executors.len();
-        let log = File::create(self.dir.path().join(format!("executor-{n}.log"))).unwrap();
+        let log = self.dir.path().join(format!("executor-{n}.log"));
         let binary = command();
         let bin_dir = Path::new(binary.get_program()).parent().unwrap().to_owned();
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -327,8 +329,7 @@ impl Executors {
                 cmd.env_remove(name);
             }
         }
-        let child = cmd
-            .env("PATH", std::env::join_paths(paths).unwrap())
+        cmd.env("PATH", std::env::join_paths(paths).unwrap())
             .env("IRONFLOWX_URL", self.url())
             .env("IRONFLOWX_KEY", &self.execute)
             .env("XTR_DIR", self.dir.path())
@@ -336,13 +337,16 @@ impl Executors {
             // Teardown's SIGKILL leaves the bash executor's scratch directory here.
             .env("TMPDIR", self.dir.path())
             .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        self.begun()
-            .started(Started::Group(Pid::from_child(&child)));
+            .stdin(Stdio::null());
+        let listed = self.begun().lister();
+        let child = start::started(move || {
+            let log = File::create(log).unwrap();
+            cmd.stdout(log.try_clone().unwrap()).stderr(log);
+            let child = start::spawn(&mut cmd).unwrap();
+            listed(Started::Group(Pid::from_child(&child)));
+            child
+        })
+        .await;
         self.executors.push(child);
     }
 
@@ -427,9 +431,10 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors. Then, on a thread of its own, reaps the executors and the engines that
-    /// `serve` killed, and stops the engine. The waits are off the thread every scenario runs on: a
-    /// stop that takes its time must not hold another scenario's next poll. A teardown that
+    /// Kills the executors. Then, on a thread of its own, reaps the executors, searches the output
+    /// of the engines that `serve` killed for keys and reaps them, and stops the engine. The waits
+    /// are off the thread every scenario runs on: a stop that takes its time must not hold another
+    /// scenario's next poll. A teardown that
     /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
     /// had not come to reap is killed.
     async fn finish(&mut self) {
@@ -463,6 +468,10 @@ impl Executors {
                 let log = dir.join(format!("executor-{n}.log"));
                 audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
+            // Before the drop, which reaps each, and closes its files.
+            for engine in &killed {
+                engine.searched(&audit);
+            }
             drop(killed);
             if let Some(served) = served {
                 // The stop reaps it. Each of its waits has an end, but for the copy of the data
@@ -493,6 +502,14 @@ impl Listed {
             engine: Some(engine),
             ended: Box::new(ended),
         }
+    }
+
+    /// Searches the engine's entire output for keys (TEN-3), as a stop searches it: for an engine
+    /// that no stop checks, such as one that `serve` killed. That one has ended, so its output is
+    /// whole.
+    fn searched(&self, audit: &Audit) {
+        let engine = self.engine.as_ref().expect("an engine");
+        engine.searched(audit, "killed engine");
     }
 
     /// The engine, off the watchdog's list, for a stop that reaps it.
@@ -543,7 +560,10 @@ async fn connections() {
 
 /// The state of an executor, on processes made for it.
 fn states() {
-    let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+    let spawn = |mut command: Command| start::blocking(move || start::spawn(&mut command).unwrap());
+    let mut sleep = Command::new("sleep");
+    sleep.arg("600");
+    let mut child = spawn(sleep);
     let pid = Pid::from_child(&child);
     let late = Duration::from_secs(10);
     assert_eq!(state(pid), "running");
@@ -556,7 +576,9 @@ fn states() {
     // Seen, and not reaped.
     assert_eq!(state(pid), "ended by signal 9");
     child.wait().unwrap();
-    let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+    let mut sh = Command::new("sh");
+    sh.args(["-c", "exit 3"]);
+    let mut child = spawn(sh);
     let pid = Pid::from_child(&child);
     let exited = poll(late, || (state(pid) == "exited with 3").then_some(()));
     assert!(exited.is_some(), "{}", state(pid));
@@ -596,10 +618,10 @@ async fn until_seen<T>(
 }
 
 /// Serves the scenario's data directory, in place of the engine it had, if any, which it kills
-/// first. Each engine starts on the thread every scenario runs on (#53), and is waited for between
-/// the polls of the others: each probe of it, which may wait for an answer, is on a thread of its
-/// own. The killed engine's end is seen with no reap, which would hold the others until the system
-/// had ended the engine. The teardown reaps it on its own thread.
+/// first. Each engine starts on the starter thread (`start`), and is waited for between the polls
+/// of the others: its start is awaited, and each probe of it, which may wait for an answer, is on
+/// a thread of its own. The killed engine's end is seen with no reap, which would hold the others
+/// until the system had ended the engine. The teardown reaps it on its own thread.
 async fn serve(w: &mut Executors, listen: String) {
     if let Some(engine) = w.served.take() {
         let pid = engine.pid();
@@ -619,9 +641,14 @@ async fn serve(w: &mut Executors, listen: String) {
             w.report(engine)
         );
     }
-    let served = Served::start(&w.data_dir(), &listen);
+    let (data_dir, listed) = (w.data_dir(), w.begun().lister());
+    let served = start::started(move || {
+        let served = Served::start(&data_dir, &listen);
+        listed(Started::Process(served.pid()));
+        served
+    })
+    .await;
     let pid = served.pid();
-    w.begun().started(Started::Process(pid));
     w.served = Some(served);
     let listening = || {
         alive(w, pid, "listen");
@@ -685,7 +712,7 @@ async fn execute_key(w: &mut Executors) {
 #[given(regex = r#"^the function waits in "pay"(?: after writing its line)?$"#)]
 async fn waits(w: &mut Executors) {
     w.pay = "wait";
-    w.spawn();
+    w.spawn().await;
     start(w).await;
 }
 
@@ -706,7 +733,7 @@ fn unhandled(_: &mut Executors) {}
 
 #[when("a client emits the event that triggers it")]
 async fn emit(w: &mut Executors) {
-    w.spawn();
+    w.spawn().await;
     let request = EmitRequest {
         name: "order.placed".into(),
         data: Some(br#"{"id": 7}"#.to_vec()),
@@ -741,7 +768,7 @@ async fn start(w: &mut Executors) {
 
 #[when("the function is started")]
 async fn started(w: &mut Executors) {
-    w.spawn();
+    w.spawn().await;
     start(w).await;
 }
 
@@ -757,7 +784,7 @@ async fn killed(w: &mut Executors) {
     })
     .await;
     w.go();
-    w.spawn();
+    w.spawn().await;
 }
 
 #[when("the engine is killed there with SIGKILL and served again, and the function is let go")]
@@ -774,13 +801,15 @@ async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
     let pid = Pid::from_child(&w.executors[0]);
     kill_process(pid, Signal::TERM).unwrap();
-    until("stopped", || waitid(WaitId::Pid(pid), SEEN).unwrap()).await;
+    // An end only: on macOS `waitid` gives a stopped child too (`end`).
+    let ended = || end(pid);
+    until_seen("the executor ended", || w.executor_report(), ended).await;
     let log = w.log(0);
     w.audit.check(log.as_bytes(), "executor output");
     assert_eq!(state(pid), "exited with 0", "{log}");
     assert!(log.contains("executor: released"), "{log}");
     w.go();
-    w.spawn();
+    w.spawn().await;
 }
 
 #[then("the run completes with the function's output")]
@@ -879,7 +908,7 @@ async fn starts_a_child(w: &mut Executors, name: String, timeout: String, attemp
 async fn executor_runs(w: &mut Executors, name: String, lease: String) {
     assert_eq!(name, w.function);
     w.lease_seconds = lease.parse().ok();
-    w.spawn();
+    w.spawn().await;
     let claiming = || w.log(0).contains("executor: claiming").then_some(());
     until_seen("claiming", || w.executor_report(), claiming).await;
 }

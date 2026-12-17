@@ -1,6 +1,6 @@
 //! The `ironflowx` binary as the features start it: built once, then served as an engine whose
-//! output goes to files, or run as a command that answers and exits. Each wait on it has an end
-//! (#53).
+//! output goes to files, or run as a command that answers and exits. Each start is on the starter
+//! thread (`start`), and each wait on it has an end (#53).
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -18,6 +18,7 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::Value;
 
 use super::output::Audit;
+use super::start;
 use super::wait::poll;
 use super::watchdog::{Begun, Started, Watchdog};
 
@@ -46,13 +47,16 @@ pub fn build() {
     if let Some(toolchain) = option_env!("RUSTUP_TOOLCHAIN") {
         cargo.env("RUSTUP_TOOLCHAIN", toolchain);
     }
-    let out = cargo
+    cargo
         .args(["build", "-p", "ironflowx-bin", "--locked"])
         .arg("--message-format=json")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap();
+        // What `output` would set.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let cargo = start::blocking(move || start::spawn(&mut cargo).unwrap());
+    let out = cargo.wait_with_output().unwrap();
     assert!(out.status.success(), "ironflowx-bin builds");
     let binary = String::from_utf8(out.stdout)
         .unwrap()
@@ -212,19 +216,36 @@ impl Served {
         log
     }
 
+    /// Searches the entire output of an engine that has ended and that no stop checks, as the
+    /// engine `whose` (TEN-3): stdout must be empty, and stderr must hold no key. Stderr is read as
+    /// bytes to its end, since a kill can cut its last line. The data directory is not checked
+    /// here: the next engine serves it, and the stop of that engine checks it.
+    ///
+    /// It misses a key that a line writes with `\u` escapes when the line does not decode, as one
+    /// that a kill cut: no byte holds the key, and `Audit::diagnostics` decodes only whole JSON.
+    /// The engine logs through tracing's JSON layer (`main.rs`), whose serde_json escapes only
+    /// quotes, backslashes and control characters, and a key holds none of them.
+    pub fn searched(&self, audit: &Audit, whose: &str) {
+        let stdout = whole(&self.stdout);
+        assert!(stdout.is_empty(), "TEN-3: {whose} stdout");
+        let stderr = whole(&self.log.lock().unwrap().file);
+        audit.diagnostics(&stderr, &format!("{whose} stderr"));
+    }
+
+    /// Serves `data_dir` at `listen`, on the starter thread, as `start_command` does.
     pub fn start(data_dir: &Path, listen: &str) -> Self {
         Self::start_command(&mut serve_command(data_dir, listen))
     }
 
+    /// Starts `command`, which serves an engine. It runs on the starter thread (`start`).
     pub fn start_command(command: &mut Command) -> Self {
         let stdout = tempfile::tempfile().unwrap();
         let stderr = tempfile::tempfile().unwrap();
-        let child = command
+        command
             .stdin(Stdio::null())
             .stdout(stdout.try_clone().unwrap())
-            .stderr(stderr.try_clone().unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(stderr.try_clone().unwrap());
+        let child = start::spawn(command).unwrap();
         let log = Log {
             file: stderr,
             lines: Vec::new(),
@@ -253,6 +274,11 @@ impl Served {
         Pid::from_child(&self.child)
     }
 
+    /// Sends the engine SIGKILL and returns: the drop waits for its end.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
     /// The URLs of the `listening` lines so far.
     pub fn listening(&self) -> Vec<String> {
         self.lines(|lines| lines.iter().filter_map(|line| listening(line)).collect())
@@ -274,6 +300,19 @@ impl Served {
     }
 }
 
+/// The bytes of `file` from its start, each read at a place of its own (`Log::read`).
+fn whole(file: &File) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = file.read_at(&mut chunk, bytes.len() as u64).unwrap();
+        if read == 0 {
+            return bytes;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
 /// The URL of a `listening` line of the log, if `line` is one.
 fn listening(line: &str) -> Option<String> {
     let line = serde_json::from_str::<Value>(line).ok()?;
@@ -284,9 +323,15 @@ fn listening(line: &str) -> Option<String> {
 /// What `command` writes and how it exits, as `Command::output` gives them, but through files and
 /// within `ANSWER`: no pipe for another process to hold (`Log`), and no wait without an end. One
 /// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
-/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing.
-pub fn output(command: &mut Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
-    answering(command, stdin)?.output(what)
+/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing. It starts
+/// on the starter thread, and this thread waits for it.
+pub fn output(mut command: Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
+    let piped = stdin.is_some();
+    let mut started = start::blocking(move || answering(&mut command, piped))?;
+    if let Some(stdin) = stdin {
+        started.give(stdin);
+    }
+    started.output(what)
 }
 
 /// A command that `answering` started, which `Answering::output` waits for.
@@ -305,20 +350,17 @@ impl Drop for Answering {
     }
 }
 
-/// What `output` does before its wait: starts `command` and gives it `stdin`. For a caller that
-/// starts each process on one thread and waits elsewhere.
-pub fn answering(command: &mut Command, stdin: Option<&[u8]>) -> std::io::Result<Answering> {
+/// What `output` does before its wait: starts `command`, with a pipe for its stdin if `piped`, and
+/// else none. It runs on the starter thread (`start`), which makes that pipe: std makes one in a
+/// start. For a caller that waits elsewhere.
+pub fn answering(command: &mut Command, piped: bool) -> std::io::Result<Answering> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(stdin.map_or_else(Stdio::null, |_| Stdio::piped()))
+    command
+        .stdin(if piped { Stdio::piped() } else { Stdio::null() })
         .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    if let Some(stdin) = stdin {
-        // One that reads none of it can end first.
-        let _ = child.stdin.take().expect("a pipe").write_all(stdin);
-    }
+        .stderr(stderr.try_clone()?);
+    let child = start::spawn(command)?;
     Ok(Answering {
         child,
         stdout,
@@ -327,6 +369,13 @@ pub fn answering(command: &mut Command, stdin: Option<&[u8]>) -> std::io::Result
 }
 
 impl Answering {
+    /// Writes `stdin` to the pipe `answering` made, and closes it. Each end of it is close-on-exec
+    /// by now, so this can be on any thread.
+    pub fn give(&mut self, stdin: &[u8]) {
+        // One that reads none of it can end first.
+        let _ = self.child.stdin.take().expect("a pipe").write_all(stdin);
+    }
+
     /// The rest of `output`: the wait, within `ANSWER`, and what the command wrote.
     pub fn output(mut self, what: &str) -> std::io::Result<Output> {
         let Some(status) = poll(ANSWER, || self.child.try_wait().transpose()) else {
@@ -376,7 +425,7 @@ fn held_stderr(fixture: &Begun) {
         .arg(binary())
         .args(serve_args(&data_dir, "127.0.0.1:0"))
         .process_group(0);
-    let served = Served::start_command(&mut cmd);
+    let served = start::blocking(move || Served::start_command(&mut cmd));
     let group = served.pid();
     fixture.started(Started::Group(group));
     served.ready();
@@ -392,7 +441,8 @@ fn held_stderr(fixture: &Begun) {
 fn gone_engine(fixture: &Begun) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
-    let mut served = Served::start(&data_dir, "127.0.0.1:0");
+    let started = data_dir.clone();
+    let mut served = start::blocking(move || Served::start(&started, "127.0.0.1:0"));
     fixture.started(Started::Process(served.pid()));
     served.ready();
     // The log's end is in the report, so it is searched for the key the engine published.
