@@ -24,9 +24,10 @@ Stopping wherever the turn is, in a step too: a step that starts processes shoul
 that a `finally` starts is not begun. Python drops what a handler raises while a finalizer runs:
 a Stopping so dropped is raised again at the step's next call or deadline, or at the next
 SIGTERM, which is why sys.unraisablehook is the executor's while it runs. Python reports no drop
-from a file object's `closed` there, nor, before 3.13, from its close(), but in development mode
-(-X dev) or a debug build: only the next call raises one of those again. IRONFLOWX_URL and
-IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as for the CLI.
+from a file object's `closed` there, and before 3.13 none from its close() except in development
+mode (-X dev) or a debug build. Only the next call raises an unreported drop again.
+IRONFLOWX_URL and IRONFLOWX_KEY, a key with the `execute` scope, name the engine and the key, as
+for the CLI.
 
 With no argument it is a kit subject, for `ironflowx kit -- examples/executor.py`
 (docs/executors.md, "The executor test kit"): it claims every pair IRONFLOWX_FUNCTIONS names,
@@ -142,9 +143,9 @@ claiming = False
 unwinding = False
 # A Stopping whose drop Python reported to sys.unraisablehook, the executor's: a second SIGTERM or
 # the step's deadline raises it again too, for code that makes no call. Python reports none that a
-# file object's `closed` dropped, nor, before 3.13, one its close() dropped, but under -X dev or
-# in a debug build. Each site that raises it again clears this, as the turn's handler does: a later
-# SIGTERM raises nothing in a cleanup or in the release.
+# file object's `closed` dropped, and before 3.13 none that its close() dropped except under -X dev
+# or in a debug build. Each site that raises it again clears this, as the turn's handler does: a
+# later SIGTERM raises nothing in a cleanup or in the release.
 dropped = False
 # The lease of the current turn, and one whose renewal was refused.
 current = None
