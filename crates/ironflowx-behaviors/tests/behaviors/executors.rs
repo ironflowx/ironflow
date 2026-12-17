@@ -474,8 +474,8 @@ impl Executors {
             }
             drop(killed);
             if let Some(served) = served {
-                // The stop reaps it. Each of its waits has an end, but for the copy of the data
-                // directory (README), and a stop that fails kills the engine.
+                // The stop reaps it. Each of its waits has an end, the copy of the data directory's
+                // too (README), and a stop that fails kills the engine.
                 served.taken().stop(&data_dir, &audit);
             }
         };

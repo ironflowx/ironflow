@@ -111,7 +111,7 @@ BEHAVIORS_TAG=@XTR RUNS=200 P=4 vendor/foundation/ci/stable.sh ironflowx-behavio
 
 One run failed between the two, and it was no hang: the Bash run of XTR-002 timed out ([below](#a-run-of-xtr-002-that-no-executor-claimed)).
 
-**What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover. The copy of a data directory in each TEN-3 audit (`Audit::directory`, through foundation's vendored `leak::files`), in every feature that stops an engine. Each start on the starter thread, and so the wait of a step for its start, which also waits for each start asked before it.
+**What has no bound of its own.** The build of the binary at the runner's start, which the job's 45 minutes cover. Each start on the starter thread, and so the wait of a step for its start, which also waits for each start asked before it. The copy of a data directory in each TEN-3 audit (`Audit::directory`, through foundation's vendored `leak::files`) has one from foundation 0.7.2 ([foundation#436](https://github.com/ironflowx/foundation/pull/436)): if `cp -R` still runs past `COPY_BOUND`, in the vendored `leak/mod.rs`, `leak::files` kills it and fails, and it reads no FIFO.
 
 ## A run of XTR-002 that no executor claimed
 

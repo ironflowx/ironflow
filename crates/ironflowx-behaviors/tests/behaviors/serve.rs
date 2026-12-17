@@ -182,7 +182,8 @@ impl Serve {
         self.refused_start = Some(out);
     }
 
-    /// `Audit::directory` on the data directory, `apart`: it copies and reads each file there.
+    /// `Audit::directory` on the data directory, `apart`: it copies the directory and reads each
+    /// regular file there.
     async fn audit_directory(&self) {
         let (audit, data_dir) = (self.audit.clone(), self.data_dir());
         apart(move || audit.directory(&data_dir)).await;
