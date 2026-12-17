@@ -153,7 +153,7 @@ pub async fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
 /// What `f` returns, run on a thread of its own: for a wait that would otherwise hold the thread
 /// that runs the scenarios (`timed`). Unlike `within`, it has no bound: a thread that outlived one
 /// could own a started engine that nothing would then stop. So each wait given to it must have its
-/// own. The copy in `Audit::directory` has none, on any thread (README).
+/// own. The copy in `Audit::directory` has `leak::COPY_BOUND` (README).
 pub async fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     joined(std::thread::spawn(f)).await
 }
