@@ -44,11 +44,19 @@ const TEARDOWN: Duration = Duration::from_secs(90);
 /// How long the plain connection that follows a failed call may take.
 const CONNECT: Duration = Duration::from_secs(5);
 
-/// An executor that has exited or was killed: seen, and not reaped. Until the teardown reaps it,
-/// its ID is its group's and no other's, so no scenario step reaps one.
+/// An executor or an engine that has exited or was killed: seen, and not reaped. Until the
+/// teardown reaps it, its ID is its own, and an executor's is its group's too, so no scenario step
+/// reaps one. On macOS `waitid` gives a stopped child too, which these options do not ask for
+/// (`end`).
 const SEEN: WaitIdOptions = WaitIdOptions::EXITED
     .union(WaitIdOptions::NOHANG)
     .union(WaitIdOptions::NOWAIT);
+
+/// How the process `pid`, a child, ended, if it has: seen, and not reaped. A stop is no end.
+fn end(pid: Pid) -> Option<WaitIdStatus> {
+    let status = waitid(WaitId::Pid(pid), SEEN).unwrap();
+    status.filter(|status| status.exited() || status.killed() || status.dumped())
+}
 
 /// Whether the process `pid`, a child, runs, and how it ended if it does not.
 fn state(pid: Pid) -> String {
@@ -141,6 +149,8 @@ pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
     served: Option<Served>,
+    /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to reap.
+    killed: Vec<Served>,
     /// The client of the served engine, one for all its calls, which so share a connection. With
     /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
     /// a closed one for 30 seconds (#89). No call here is sent again, but for what hyper does by
@@ -180,6 +190,7 @@ impl Executors {
         Self {
             executor: Executor::Bash,
             served: None,
+            killed: Vec::new(),
             client: None,
             executors: Vec::new(),
             dir: tempfile::tempdir().unwrap(),
@@ -258,6 +269,12 @@ impl Executors {
         let Some(served) = &self.served else {
             return "\nno engine is served".to_owned();
         };
+        self.report(served)
+    }
+
+    /// Whether `served`, the engine or one that `serve` killed, runs, and the end of its log,
+    /// searched for keys first.
+    fn report(&self, served: &Served) -> String {
         let log = served.log();
         self.audit.diagnostics(log.as_bytes(), "serve stderr");
         let lines: Vec<_> = log.lines().collect();
@@ -410,18 +427,23 @@ impl Executors {
         run.error.expect("a failed run's error")
     }
 
-    /// Kills the executors and stops the engine. The waits are off the thread every scenario runs
-    /// on: a stop that takes its time must not hold another scenario's next poll. A teardown that
+    /// Kills the executors. Then, on a thread of its own, reaps the executors and the engines that
+    /// `serve` killed, and stops the engine. The waits are off the thread every scenario runs on: a
+    /// stop that takes its time must not hold another scenario's next poll. A teardown that
     /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
     /// had not come to reap is killed.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
-        let served = self.served.take();
+        let (killed, served) = (std::mem::take(&mut self.killed), self.served.take());
+        let listed = |engine| Listed::new(engine, self.begun().reaper());
+        let killed: Vec<_> = killed.into_iter().map(&listed).collect();
+        let served = served.map(listed);
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
-            "the teardown, of {} executors and {}",
+            "the teardown, of {} executors, {} killed engines and {}",
             executors.len(),
+            killed.len(),
             if served.is_some() {
                 "the engine"
             } else {
@@ -441,16 +463,53 @@ impl Executors {
                 let log = dir.join(format!("executor-{n}.log"));
                 audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
+            drop(killed);
             if let Some(served) = served {
-                // The stop reaps it, and each of its waits has an end: a stop that fails kills it.
-                ended(Started::Process(served.pid()));
-                served.stop(&data_dir, &audit);
+                // The stop reaps it. Each of its waits has an end, but for the copy of the data
+                // directory (README), and a stop that fails kills the engine.
+                served.taken().stop(&data_dir, &audit);
             }
         };
         if within(TEARDOWN, teardown).await.is_none() {
             self.begun().kill();
             let scenario = self.begun().name();
             panic!("{scenario}: {what} did not end in {TEARDOWN:?}");
+        }
+    }
+}
+
+/// An engine that the teardown owns, on the watchdog's list until it is dropped or `taken`. The
+/// drop takes it off the list, and only then drops the engine, which kills and reaps it. So no
+/// engine is reaped while it is on the list: not in a panic, and not when the teardown's thread
+/// does not start and its closure is dropped.
+struct Listed {
+    engine: Option<Served>,
+    ended: Box<dyn Fn(Started) + Send>,
+}
+
+impl Listed {
+    fn new(engine: Served, ended: impl Fn(Started) + Send + 'static) -> Self {
+        Self {
+            engine: Some(engine),
+            ended: Box::new(ended),
+        }
+    }
+
+    /// The engine, off the watchdog's list, for a stop that reaps it.
+    fn taken(mut self) -> Served {
+        let engine = self.engine.take().expect("an engine");
+        (self.ended)(Started::Process(engine.pid()));
+        engine
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            (self.ended)(Started::Process(engine.pid()));
+            // Dropping it sends SIGKILL, and reaps it. It is not reaped yet, so the ID is still its
+            // own.
+            drop(engine);
         }
     }
 }
@@ -536,19 +595,39 @@ async fn until_seen<T>(
     }
 }
 
-/// Serves the scenario's data directory, in place of the engine it had, if any. The engine starts
-/// on the thread every scenario runs on, and is waited for between the polls of the others: each
-/// probe of it, which may wait for an answer, is on a thread of its own.
+/// Serves the scenario's data directory, in place of the engine it had, if any, which it kills
+/// first. Each engine starts on the thread every scenario runs on (#53), and is waited for between
+/// the polls of the others: each probe of it, which may wait for an answer, is on a thread of its
+/// own. The killed engine's end is seen with no reap, which would hold the others until the system
+/// had ended the engine. The teardown reaps it on its own thread.
 async fn serve(w: &mut Executors, listen: String) {
-    if let Some(killed) = w.served.take() {
-        w.begun().ended(Started::Process(killed.pid()));
-        // Dropping it sends SIGKILL, and reaps it.
-        drop(killed);
+    if let Some(engine) = w.served.take() {
+        let pid = engine.pid();
+        // Not reaped, so the ID is still the engine's, and the watchdog's to kill until the
+        // teardown comes to reap it.
+        let _ = kill_process(pid, Signal::KILL);
+        w.killed.push(engine);
+        let engine = w.killed.last().expect("the engine just killed");
+        // An engine that has ended no longer holds the port or the data directory.
+        let ended = || end(pid);
+        let status = until_seen("the killed engine ended", || w.report(engine), ended).await;
+        // One that ended before the signal, as by a crash, was not killed there.
+        assert_eq!(
+            status.terminating_signal(),
+            Some(Signal::KILL.as_raw()),
+            "the engine ended before its SIGKILL{}",
+            w.report(engine)
+        );
     }
     let served = Served::start(&w.data_dir(), &listen);
-    w.begun().started(Started::Process(served.pid()));
-    let served = w.served.insert(served);
-    let url = until("the engine listening", || served.listens()).await;
+    let pid = served.pid();
+    w.begun().started(Started::Process(pid));
+    w.served = Some(served);
+    let listening = || {
+        alive(w, pid, "listen");
+        w.served.as_ref().expect("a served engine").listens()
+    };
+    let url = until("the engine listening", listening).await;
     w.client = Some(client(&url));
     let started = Instant::now();
     loop {
@@ -556,9 +635,20 @@ async fn serve(w: &mut Executors, listen: String) {
         if within(LATE, move || ready_at(&probed)).await == Some(true) {
             return;
         }
+        alive(w, pid, "be ready");
         assert!(started.elapsed() < LATE, "the engine not ready in time");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Fails the step at once if the engine `pid` has ended while the step waited for it to `what`, as
+/// one that finds its port taken does, with how it ended.
+fn alive(w: &Executors, pid: Pid, what: &str) {
+    assert!(
+        end(pid).is_none(),
+        "the engine ended while the step waited for it to {what}{}",
+        w.engine_report()
+    );
 }
 
 #[given("the engine is served on a fresh data directory")]

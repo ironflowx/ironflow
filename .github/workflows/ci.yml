@@ -48,8 +48,8 @@ jobs:
       # The fault-point targets and cfg code, which --all-targets skips without the feature.
       - run: cargo clippy --workspace --all-targets --locked --features ironflowx-bin/__fault-points -- -D warnings
 
-  # ci/conformance.sh runs these same steps against a foundation checkout; keep the two alike.
-  # The job takes about 13 minutes; the bound is for a hang (#53).
+  # ci/conformance.sh runs these same steps, and the clippy job's, against a foundation checkout;
+  # keep them alike. The job takes about 13 minutes; the bound is for a hang (#53).
   test:
     strategy:
       matrix:
