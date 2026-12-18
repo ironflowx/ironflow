@@ -222,7 +222,13 @@ turn = None
 def on_term(signum, frame):
     global stopping
     stopping = True
-    raise Stopping
+    # Only serve() is stopped. Before it begins, its first claim stops by `stopping`; once it is
+    # done, as main() gives the run back or returns, nothing is left to stop. The stack says where
+    # the handler runs, where a flag set as serve() begins or ends can be set too late.
+    while frame is not None and frame.f_code is not serve.__code__:
+        frame = frame.f_back
+    if frame is not None:
+        raise Stopping
 
 
 def claims():
@@ -249,8 +255,24 @@ def claims():
             yield claim["claim"]
 
 
-def main():
+def serve():
+    """Claims runs and performs them, until the engine stops."""
     global turn
+    for claim in claims():
+        turn = Turn(claim)
+        # flaw: never renews its lease.
+        if not BROKEN:
+            threading.Thread(target=turn.heartbeat, daemon=True).start()
+        try:
+            turn.perform(json.loads(claim["input"]))
+        except Over:
+            pass
+        finally:
+            turn.done.set()
+        turn = None
+
+
+def main():
     signal.signal(signal.SIGTERM, on_term)
     # Python runs on_term between two bytecodes: a SIGTERM that lands just before a wait's system
     # call begins interrupts nothing, and on_term would run once a claim is answered, 20 seconds
@@ -258,18 +280,7 @@ def main():
     signal.signal(signal.SIGALRM, lambda signum, frame: None)
     signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
     try:
-        for claim in claims():
-            turn = Turn(claim)
-            # flaw: never renews its lease.
-            if not BROKEN:
-                threading.Thread(target=turn.heartbeat, daemon=True).start()
-            try:
-                turn.perform(json.loads(claim["input"]))
-            except Over:
-                pass
-            finally:
-                turn.done.set()
-            turn = None
+        serve()
     except Stopping:
         if BROKEN:
             # flaw: exits with an error when it is stopped.
@@ -287,6 +298,8 @@ if __name__ == "__main__":
     try:
         main()
     finally:
-        # A tick once Python, exiting, has put SIGALRM's default action back would end it by the
-        # signal, not with its exit status.
+        # Python, exiting, puts back the default action of each signal it handles, which ends the
+        # subject by the signal, not with its exit status: SIGTERM is ignored from here, and so
+        # stays, and the timer stops.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.setitimer(signal.ITIMER_REAL, 0)
