@@ -92,8 +92,9 @@ pub fn binary() -> &'static Path {
 
 /// Copies the file at `built` to `copy`. A build may have deleted that file and not yet made it
 /// again: a copy that finds no file calls `missed` and asks again, for `within` at most. Cargo
-/// makes the file whole in one call, by `fclonefileat` on macOS and a hard link elsewhere, so a
-/// copy that opens it copies all of it.
+/// makes the file whole in one call, by `fclonefileat` on APFS and a hard link on Linux, so there
+/// a copy that opens it copies all of it. Where that call fails, cargo and std write the file in
+/// parts, and a copy can open it before the last.
 pub fn copied(built: &Path, copy: &Path, within: Duration, mut missed: impl FnMut()) {
     let end = Instant::now() + within;
     loop {

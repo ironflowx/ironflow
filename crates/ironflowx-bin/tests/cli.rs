@@ -1639,6 +1639,31 @@ fn the_binary_is_a_copy_of_this_test_binarys_own() {
     assert_eq!(children::binary(), own, "not cargo's file");
 }
 
+/// Only `children::binary` names cargo's file: a test that started the binary from there could
+/// find no file while a build made it again. The name is in two parts here, so that this file does
+/// not hold it.
+#[test]
+fn only_the_copy_names_cargos_file() {
+    let name = concat!("CARGO_BIN_EXE_", "ironflowx");
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (mut naming, mut dirs) = (Vec::new(), vec![tests.clone()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(name)) {
+                naming.push(path.strip_prefix(&tests).unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        naming,
+        [Path::new("children/mod.rs")],
+        "files that name {name}"
+    );
+}
+
 /// A copy that finds no file asks again, until the file is there: as when a build has deleted it
 /// and not yet made it again. The file comes only after a miss, whole, by a rename.
 #[test]
