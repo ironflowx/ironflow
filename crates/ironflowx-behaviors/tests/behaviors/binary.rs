@@ -123,8 +123,9 @@ pub fn build() -> TempDir {
 
 /// Copies the file at `built` to `copy`. Another run's build may have deleted that file and not yet
 /// copied it again: a copy that finds no file calls `missed` and asks again, for `LATE` at most.
-/// Cargo makes the file whole in one call, by `fclonefileat` on macOS and a hard link elsewhere, so
-/// a copy that opens it copies all of it.
+/// Cargo makes the file whole in one call, by `fclonefileat` on APFS and a hard link on Linux, so
+/// there a copy that opens it copies all of it. Where that call fails, cargo and std write the file
+/// in parts, and a copy can open it before the last.
 fn copied(built: &Path, copy: &Path, mut missed: impl FnMut()) {
     let done = poll(LATE, || match std::fs::copy(built, copy) {
         Ok(_) => Some(()),
