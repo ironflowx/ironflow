@@ -356,9 +356,9 @@ async fn journals(
     journals
 }
 
-/// A claim of a run of the pair `code` that is due, which does not wait. A claim reads the store
-/// as it is, and a start can answer before its run is folded, so the claim comes after a read that
-/// waits for every acknowledged fold (#100).
+/// Waits until the read store holds every write acknowledged so far, then claims a due run of the
+/// pair `code`, if there is one, with no wait of its own. A claim reads the store as it is, and a
+/// start can answer before its run is folded (#100).
 async fn claim(client: &Client, auth: &Call, code: &str) -> Option<Lease> {
     let request = ClaimRunRequest {
         functions: vec![format!("{FUNCTION}@{code}")],
