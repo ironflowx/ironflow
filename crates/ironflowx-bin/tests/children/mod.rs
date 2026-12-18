@@ -12,12 +12,19 @@
 //!
 //! A socket that `accept` returns is not covered: the thread would hold the lock while it waits. A
 //! test that needs such a connection closed shuts it down, which ends it whoever has a copy.
+//!
+//! A test starts the binary from [`binary`], not from `CARGO_BIN_EXE_ironflowx`.
 
 use std::borrow::BorrowMut;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use rustix::io::Errno;
+use rustix::process::{Pid, getpid, test_kill_process};
 
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -56,4 +63,78 @@ pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
 #[expect(clippy::disallowed_methods, reason = "under the lock")]
 pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
     alone(UnixStream::pair)
+}
+
+/// The binary, copied once for this test binary into a directory of its own under the target
+/// directory's `tmp`: each test starts it from there. Cargo's file, at `CARGO_BIN_EXE_ironflowx`,
+/// is not for that: on macOS each `cargo build`, a no-op too, deletes it and copies it again
+/// (cargo#10196). A start from it while a build in the same target directory, such as a
+/// behaviors run's, had deleted it found no file. The directory holds only the copy, named as
+/// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name.
+pub fn binary() -> &'static Path {
+    static COPY: OnceLock<PathBuf> = OnceLock::new();
+    COPY.get_or_init(|| {
+        let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
+        swept(&copies);
+        std::fs::create_dir_all(&copies).unwrap();
+        let dir = copies.join(std::process::id().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let (built, copy) = (
+            Path::new(env!("CARGO_BIN_EXE_ironflowx")),
+            dir.join("ironflowx"),
+        );
+        // Under the lock: on Linux a child that started while the copy was open for writing holds
+        // it so until its own exec, and a start from the copy in that time fails (ETXTBSY).
+        alone(|| copied(built, &copy, Duration::from_secs(30), || {}));
+        copy
+    })
+}
+
+/// Copies the file at `built` to `copy`. A build may have deleted that file and not yet made it
+/// again: a copy that finds no file calls `missed` and asks again, for `within` at most. Cargo
+/// makes the file whole in one call, by `fclonefileat` on macOS and a hard link elsewhere, so a
+/// copy that opens it copies all of it.
+pub fn copied(built: &Path, copy: &Path, within: Duration, mut missed: impl FnMut()) {
+    let end = Instant::now() + within;
+    loop {
+        match std::fs::copy(built, copy) {
+            Ok(_) => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < end => {
+                missed();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("the copy of {}: {e}", built.display()),
+        }
+    }
+}
+
+/// Removes, from `copies`, the copies of test binaries that have ended. Each directory there is
+/// named by its process's ID: one whose process does not exist (ESRCH) has ended, and so has the
+/// process that left one with this process's ID.
+pub fn swept(copies: &Path) {
+    let entries = match std::fs::read_dir(copies) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => panic!("{}: {e}", copies.display()),
+    };
+    let this = getpid();
+    for entry in entries {
+        let path = entry.unwrap().path();
+        let id = path
+            .file_name()
+            .and_then(|name| name.to_str()?.parse().ok());
+        let pid = id.and_then(|id: u32| Pid::from_raw(i32::try_from(id).ok()?));
+        if pid.is_some_and(|pid| pid == this || test_kill_process(pid) == Err(Errno::SRCH)) {
+            removed(&path);
+        }
+    }
+}
+
+/// Removes `dir`, unless another test binary's sweep has removed it already.
+pub fn removed(dir: &Path) {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => panic!("{}: {e}", dir.display()),
+    }
 }

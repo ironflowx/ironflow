@@ -32,7 +32,7 @@ use serde_json::Value;
 const ID: &str = "0190b5f0-0000-7000-8000-000000000001";
 
 fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut command = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"IRONFLOWX_") {
             command.env_remove(name);
@@ -575,7 +575,8 @@ fn wait_for(path: &Path) {
 fn under_umask(umask: &str, data_dir: &Path) -> Child {
     let shell = "umask $2; exec \"$0\" serve --listen 127.0.0.1:0 --data-dir \"$1\"";
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
+    cmd.args(["-c", shell])
+        .arg(children::binary())
         .arg(data_dir)
         .arg(umask)
         .stderr(Stdio::null());
