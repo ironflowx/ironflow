@@ -13,16 +13,21 @@ fn main() {
         println!("cargo::error={e}");
     }
     println!("cargo::rerun-if-changed=build.rs");
-    // The variables that name another repository.
-    for name in ["GIT_DIR", "GIT_COMMON_DIR"] {
+    for name in commit::VARIABLES {
         println!("cargo::rerun-if-env-changed={name}");
     }
     let git = |args: &[&str]| {
         let out = Command::new("git").args(args).output().ok()?;
         out.status.success().then_some(out.stdout)
     };
-    for path in commit::watched(&git) {
-        println!("cargo::rerun-if-changed={path}");
+    match commit::watched(&git) {
+        Some(paths) => {
+            for path in paths {
+                println!("cargo::rerun-if-changed={path}");
+            }
+        }
+        // A path that this script never writes, so that Cargo runs it at each build.
+        None => println!("cargo::rerun-if-changed={}", out.join("never").display()),
     }
     let commit = commit::commit(&git).unwrap_or_else(|| "unknown".to_owned());
     println!("cargo::rustc-env=IRONFLOWX_COMMIT={commit}");
