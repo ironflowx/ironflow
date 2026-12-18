@@ -13,12 +13,17 @@ fn main() {
         println!("cargo::error={e}");
     }
     println!("cargo::rerun-if-changed=build.rs");
-    for name in commit::VARIABLES {
-        println!("cargo::rerun-if-env-changed={name}");
-    }
+    // With no `GIT_` variable, git reads the checkout that holds this crate, whatever the
+    // variables name, so a change of them changes no commit.
     let git = |args: &[&str]| {
-        let out = Command::new("git").args(args).output().ok()?;
-        out.status.success().then_some(out.stdout)
+        let mut git = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                git.env_remove(name);
+            }
+        }
+        let out = git.args(args).output().ok()?;
+        Some((out.status.code()?, out.stdout))
     };
     match commit::watched(&git) {
         Some(paths) => {

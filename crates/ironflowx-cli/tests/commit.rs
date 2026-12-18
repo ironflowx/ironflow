@@ -1,11 +1,10 @@
 //! `build/commit.rs` in repositories that git makes: the commit that `version` names, and the paths
-//! that the build script watches. Each test moves HEAD's commit as a user can, and checks that a
-//! path on the list from before the move changed, so Cargo runs the script again. Between the
-//! moves, it checks that each path on the list is there, and that the script's own git commands
-//! change none of them, so a build with no change runs no script. Where the file gives no list,
-//! the script runs at each build.
+//! that the build script watches. A test moves HEAD's commit as a user can, and checks by Cargo's
+//! rule that Cargo runs the script again: a path on the list from before the move is not there, or
+//! is dated after the script's run. Between the moves, it checks that each path on the list is
+//! there, and that the script's own git commands change none of them, so a build with no change
+//! runs no script. Where the file gives no list, the script runs at each build.
 
-#[expect(dead_code, reason = "build.rs reads VARIABLES, and no test does")]
 #[path = "../build/commit.rs"]
 mod commit;
 
@@ -18,8 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The bound on one git command. One ends in less than a second on a machine with no load.
+/// The bound on one git command, and on the wait for the file clock. One git command ends in less
+/// than a second on a machine with no load.
 const BOUND: Duration = Duration::from_secs(60);
+
+/// What a git command gives the script: its exit code and standard output.
+type Gave = Option<(i32, Vec<u8>)>;
+
+/// A failure of git for the commands with an argument: what git gives for them.
+type Failure<'a> = (&'a Path, &'a str, Option<(i32, &'a [u8])>);
 
 #[test]
 fn a_packed_branch_in_a_linked_worktree() {
@@ -36,32 +42,32 @@ fn a_packed_branch_in_a_linked_worktree() {
     let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
     assert!(!git.join("refs/heads/t3").exists());
     // A commit makes the branch's file.
-    let paths = at_rest(&wt);
-    moved(&wt, &paths, |wt| commit(wt, "two"));
+    let rest = at_rest(&wt);
+    moved(&wt, &rest, |wt| commit(wt, "two"));
     let two = named(&wt).unwrap();
-    watching(&paths, &[&head, &heads, &packed]);
+    watching(&rest, &[&head, &heads, &packed]);
     watching(&at_rest(&wt), &[&head, &path(&git, "refs/heads/t3/side")]);
     // A move from the other worktree, after a pack.
     must(&repo, &["pack-refs", "--all"]);
-    let paths = at_rest(&wt);
-    moved(&wt, &paths, |_| {
+    let rest = at_rest(&wt);
+    moved(&wt, &rest, |_| {
         must(&repo, &["update-ref", "refs/heads/t3/side", "main"])
     });
-    watching(&paths, &[&head, &heads, &packed]);
+    watching(&rest, &[&head, &heads, &packed]);
     // A move and a pack, both between two builds.
     must(&repo, &["pack-refs", "--all"]);
-    let paths = at_rest(&wt);
-    moved(&wt, &paths, |_| {
+    let rest = at_rest(&wt);
+    moved(&wt, &rest, |_| {
         must(&repo, &["update-ref", "refs/heads/t3/side", &two]);
         must(&repo, &["pack-refs", "--all"])
     });
-    watching(&paths, &[&head, &heads, &packed]);
+    watching(&rest, &[&head, &heads, &packed]);
     // A deletion: HEAD then names no commit.
-    let paths = at_rest(&wt);
-    moved(&wt, &paths, |_| {
+    let rest = at_rest(&wt);
+    moved(&wt, &rest, |_| {
         must(&repo, &["update-ref", "-d", "refs/heads/t3/side"])
     });
-    watching(&paths, &[&head, &heads, &packed]);
+    watching(&rest, &[&head, &heads, &packed]);
     watching(&at_rest(&wt), &[&head, &heads, &packed]);
 }
 
@@ -85,9 +91,34 @@ fn a_branch_with_no_commit() {
     commit(&repo, "one");
     must(&repo, &["pack-refs", "--all"]);
     must(&repo, &["checkout", "-q", "--orphan", "new"]);
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "two"));
-    watching(&paths, &[&head, &heads, &packed]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| commit(repo, "two"));
+    watching(&rest, &[&head, &heads, &packed]);
+}
+
+#[test]
+fn a_branch_with_no_commit_beside_a_tag_named_head() {
+    // Review round 3's case: where HEAD names no commit, `git rev-parse HEAD` names the tag's.
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    let one = commit(&repo, "one");
+    let two = commit(&repo, "two");
+    must(&repo, &["pack-refs", "--all"]);
+    must(&repo, &["checkout", "-q", "--orphan", "blank"]);
+    must(&repo, &["update-ref", "refs/tags/HEAD", "main"]);
+    assert_eq!(must(&repo, &["rev-parse", "HEAD"]), two);
+    let git = repo.join(".git");
+    let rest = at_rest(&repo);
+    assert_eq!(commit::commit(&runner(&repo)), None);
+    must(&repo, &["update-ref", "refs/tags/HEAD", &one]);
+    assert_eq!(commit::commit(&runner(&repo)), None);
+    // git cannot commit here: it takes the tag for HEAD.
+    moved(&repo, &rest, |repo| {
+        must(repo, &["update-ref", "refs/heads/blank", &one])
+    });
+    let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
+    watching(&rest, &[&path(&git, "HEAD"), &heads, &packed]);
 }
 
 #[test]
@@ -104,20 +135,20 @@ fn a_symbolic_ref_made_on_a_packed_branch() {
     let head = path(&git, "HEAD");
     let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
     // `main` names a branch with no commit, and HEAD then names none.
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| {
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| {
         must(
             repo,
             &["symbolic-ref", "refs/heads/main", "refs/heads/missing"],
         )
     });
-    watching(&paths, &[&head, &heads, &packed]);
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| {
+    watching(&rest, &[&head, &heads, &packed]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| {
         must(repo, &["update-ref", "refs/heads/missing", "probe"])
     });
     let main = path(&git, "refs/heads/main");
-    watching(&paths, &[&head, &main, &heads, &packed]);
+    watching(&rest, &[&head, &main, &heads, &packed]);
 }
 
 #[test]
@@ -137,14 +168,14 @@ fn a_chain_of_symbolic_refs() {
     let git = repo.join(".git");
     let (head, alias) = (path(&git, "HEAD"), path(&git, "refs/heads/alias"));
     // HEAD and the branches stay as they are: only the ref between them moves.
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| {
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| {
         must(
             repo,
             &["symbolic-ref", "refs/heads/alias", "refs/heads/probe"],
         )
     });
-    watching(&paths, &[&head, &alias, &path(&git, "refs/heads/main")]);
+    watching(&rest, &[&head, &alias, &path(&git, "refs/heads/main")]);
     watching(
         &at_rest(&repo),
         &[&head, &alias, &path(&git, "refs/heads/probe")],
@@ -154,57 +185,62 @@ fn a_chain_of_symbolic_refs() {
 #[test]
 fn a_cycle_of_symbolic_refs_runs_the_script_at_each_build() {
     let (_dir, root) = root();
-    let repo = root.join("r");
-    must(&root, &["init", "-q", "r"]);
-    commit(&repo, "one");
-    must(&repo, &["symbolic-ref", "refs/heads/a", "refs/heads/b"]);
-    must(&repo, &["symbolic-ref", "refs/heads/b", "refs/heads/a"]);
-    must(&repo, &["symbolic-ref", "HEAD", "refs/heads/a"]);
-    each_build(&runner(&repo));
-    assert_eq!(commit::commit(&runner(&repo)), None);
+    for format in ["files", "reftable"] {
+        let repo = root.join(format);
+        must(
+            &root,
+            &["init", "-q", &format!("--ref-format={format}"), format],
+        );
+        commit(&repo, "one");
+        must(&repo, &["symbolic-ref", "refs/heads/a", "refs/heads/b"]);
+        must(&repo, &["symbolic-ref", "refs/heads/b", "refs/heads/a"]);
+        must(&repo, &["symbolic-ref", "HEAD", "refs/heads/a"]);
+        each_build(&runner(&repo));
+        assert_eq!(commit::commit(&runner(&repo)), None);
+    }
 }
 
 #[test]
-fn a_git_without_no_recurse_runs_the_script_at_each_build() {
-    // As a git before 2.39 does, which does not know the option.
-    let (_dir, root) = root();
-    let repo = root.join("r");
-    must(&root, &["init", "-q", "r"]);
-    commit(&repo, "one");
-    let real = runner(&repo);
-    each_build(&|args: &[&str]| {
-        if args.contains(&"--no-recurse") {
-            None
-        } else {
-            real(args)
-        }
-    });
-}
-
-#[test]
-fn a_git_without_show_ref_format() {
-    // As a git before 2.45 does, which reads only the files format.
+fn an_old_git() {
+    // Review round 3's case: a git before 2.39 fails for `--no-recurse` with exit code 129, and a
+    // git before 2.45 prints `--show-ref-format` back and exits 0, as git 2.34 and 2.39 do.
     let (_dir, root) = root();
     let (repo, table) = (root.join("r"), root.join("t"));
     must(&root, &["init", "-q", "r"]);
     must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
     commit(&repo, "one");
+    must(&repo, &["branch", "probe"]);
+    commit(&repo, "two");
     commit(&table, "one");
+    must(
+        &repo,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    must(&repo, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
     let old = |cwd| {
         let real = runner(cwd);
         move |args: &[&str]| {
-            if args.contains(&"--show-ref-format") {
-                None
+            if args.contains(&"--no-recurse") {
+                Some((129, Vec::new()))
+            } else if args.contains(&"--show-ref-format") {
+                Some((0, b"--show-ref-format\n".to_vec()))
             } else {
                 real(args)
             }
         }
     };
     let git = repo.join(".git");
-    let watched = vec![path(&git, "HEAD"), path(&git, "refs/heads/main")];
-    assert_eq!(commit::watched(&old(&repo)), Some(watched));
-    // In a reftable repository, `.git/HEAD` is a file that never changes, and `refs/heads` is
-    // a file too.
+    let (head, alias) = (path(&git, "HEAD"), path(&git, "refs/heads/alias"));
+    let rest = at_rest_by(&repo, &old(&repo));
+    moved(&repo, &rest, |repo| {
+        must(
+            repo,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/probe"],
+        )
+    });
+    watching(&rest, &[&head, &alias, &path(&git, "refs/heads/main")]);
+    // Such a git cannot read a reftable repository. Read as files, it runs the script at each
+    // build: `.git/HEAD` is a file that never changes, and `refs/heads` is a file too.
     must(&table, &["checkout", "-q", "--detach"]);
     each_build(&old(&table));
 }
@@ -221,14 +257,14 @@ fn a_branch_whose_name_ends_in_a_space_that_is_not_ascii() {
     let git = repo.join(".git");
     let head = path(&git, "HEAD");
     let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "two"));
-    watching(&paths, &[&head, &heads, &packed]);
-    // The file is there now, and its directory stands in for it.
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| commit(repo, "two"));
+    watching(&rest, &[&head, &heads, &packed]);
+    // The file is there now, and `refs/heads` stands in for it.
     assert!(git.join("refs/heads/main\u{a0}").exists());
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "three"));
-    watching(&paths, &[&head, &heads, &packed]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| commit(repo, "three"));
+    watching(&rest, &[&head, &heads, &packed]);
 }
 
 #[test]
@@ -299,10 +335,26 @@ fn a_head_that_is_a_symbolic_link_runs_the_script_at_each_build() {
 }
 
 #[test]
-fn a_ref_of_another_worktree_runs_the_script_at_each_build() {
+fn a_symbolic_ref_written_by_hand_runs_the_script_at_each_build() {
+    // git reads a symbolic ref with no space after `ref:`, or with no line end, as `symbolic` does
+    // not.
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    let one = commit(&repo, "one");
+    for head in ["ref:refs/heads/main\n", "ref: refs/heads/main"] {
+        std::fs::write(repo.join(".git/HEAD"), head).unwrap();
+        assert_eq!(must(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+        each_build(&runner(&repo));
+        assert_eq!(commit::commit(&runner(&repo)), Some(one.clone()));
+    }
+}
+
+#[test]
+fn a_symbolic_ref_out_of_refs_heads_runs_the_script_at_each_build() {
     // Review round 2's case: HEAD names a ref in another worktree's own stack.
     let (_dir, root) = root();
-    let (repo, extra) = (root.join("r"), root.join("extra"));
+    let (repo, extra, files) = (root.join("r"), root.join("extra"), root.join("f"));
     must(&root, &["init", "-q", "--ref-format=reftable", "r"]);
     commit(&repo, "one");
     must(&repo, &["worktree", "add", "-q", "-b", "extra", "../extra"]);
@@ -311,6 +363,16 @@ fn a_ref_of_another_worktree_runs_the_script_at_each_build() {
     must(&repo, &["symbolic-ref", "refs/heads/alias", foo]);
     must(&repo, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
     each_build(&runner(&repo));
+    // A tag, in the files format.
+    must(&root, &["init", "-q", "f"]);
+    commit(&files, "one");
+    must(&files, &["tag", "v1"]);
+    must(
+        &files,
+        &["symbolic-ref", "refs/heads/alias", "refs/tags/v1"],
+    );
+    must(&files, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+    each_build(&runner(&files));
 }
 
 #[test]
@@ -322,14 +384,12 @@ fn a_detached_head() {
     must(&repo, &["checkout", "-q", "--detach"]);
     let git = repo.join(".git");
     let head = path(&git, "HEAD");
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "two"));
-    watching(&paths, &[&head]);
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| {
-        must(repo, &["checkout", "-q", "main"])
-    });
-    watching(&paths, &[&head]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| commit(repo, "two"));
+    watching(&rest, &[&head]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| must(repo, &["checkout", "-q", "main"]));
+    watching(&rest, &[&head]);
     watching(&at_rest(&repo), &[&head, &path(&git, "refs/heads/main")]);
 }
 
@@ -342,9 +402,9 @@ fn reftable_in_a_linked_worktree() {
     let git = repo.join(".git");
     let shared = path(&git, "reftable/tables.list");
     // In the main worktree, its own stack is the shared one.
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "two"));
-    watching(&paths, &[&shared]);
+    let rest = at_rest(&repo);
+    moved(&repo, &rest, |repo| commit(repo, "two"));
+    watching(&rest, &[&shared]);
     must(&repo, &["worktree", "add", "-q", "-b", "side", "../wt"]);
     let own = path(&git, "worktrees/wt/reftable/tables.list");
     // First a move from the main worktree, which writes the shared stack only.
@@ -356,27 +416,42 @@ fn reftable_in_a_linked_worktree() {
         &|wt| must(wt, &["checkout", "-q", "side"]),
     ];
     for step in moves {
-        let paths = at_rest(&wt);
-        moved(&wt, &paths, step);
-        watching(&paths, &[&own, &shared]);
+        let rest = at_rest(&wt);
+        moved(&wt, &rest, step);
+        watching(&rest, &[&own, &shared]);
     }
 }
 
 #[test]
 fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
-    // A failure of any command after the first drops no path.
+    // Review round 3's case: no failure of git drops a path. Exit code 128 is git's for an error,
+    // and `None` is a git that did not run.
     let (_dir, root) = root();
-    let repo = root.join("r");
+    let (repo, table) = (root.join("r"), root.join("t"));
     must(&root, &["init", "-q", "r"]);
+    must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
     commit(&repo, "one");
-    let real = runner(&repo);
-    each_build(&|args: &[&str]| {
-        if args.contains(&"--git-common-dir") {
-            None
-        } else {
-            real(args)
-        }
-    });
+    commit(&table, "one");
+    let error: Option<(i32, &[u8])> = Some((128, b""));
+    let failures: [Failure; 7] = [
+        (&repo, "--absolute-git-dir", error),
+        (&repo, "--git-common-dir", error),
+        (&repo, "--git-common-dir", None),
+        (&repo, "symbolic-ref", error),
+        (&repo, "--show-ref-format", error),
+        (&repo, "--show-ref-format", Some((0, b"other\n"))),
+        (&table, "--no-recurse", error),
+    ];
+    for (cwd, arg, gives) in failures {
+        let real = runner(cwd);
+        each_build(&|args: &[&str]| -> Gave {
+            if args.contains(&arg) {
+                gives.map(|(code, out)| (code, out.to_vec()))
+            } else {
+                real(args)
+            }
+        });
+    }
 }
 
 #[test]
@@ -386,8 +461,8 @@ fn outside_a_checkout() {
     assert_eq!(commit::commit(&runner(&root)), None);
 }
 
-/// For each path, in order, what Cargo dates of it: for a file, its bytes and time of change; for
-/// a directory, the same of each path in it, itself included. `None` for a path that is not there.
+/// For each path, in order, what it holds now: for a file, its bytes and time of change; for a
+/// directory, the same of each path in it, itself included. `None` for a path that is not there.
 type Dated = Vec<(String, Option<Vec<Entry>>)>;
 
 /// A path, its bytes if it is a file, and its time of change.
@@ -421,23 +496,39 @@ fn entries(path: &Path) -> Option<Vec<Entry>> {
     Some(all)
 }
 
-/// The paths that the script watches in `cwd`, as Cargo dates them now. Checks that Cargo reads
-/// each path back from its line, and that a build with no change runs no script: each path is
-/// there, and the script's git commands, as a build runs them, change none of them.
-fn at_rest(cwd: &Path) -> Dated {
-    let git = runner(cwd);
-    let watched = commit::watched(&git).expect("a list");
+/// The paths that the script watches, as `at_rest` found them, and the time of the script's run.
+struct Rest {
+    dated: Dated,
+    ran: SystemTime,
+}
+
+fn at_rest(cwd: &Path) -> Rest {
+    at_rest_by(cwd, &runner(cwd))
+}
+
+/// The paths that the script watches in `cwd`, with `git`, and the time of its run, which Cargo
+/// takes from a file that it writes before the run. Checks that Cargo reads each path back from
+/// its line, and that a build with no change runs no script: each path is there, the script's git
+/// commands, as a build runs them, change none of them, and Cargo dates none after the run.
+fn at_rest_by(cwd: &Path, git: commit::Git) -> Rest {
+    let ran = stamp();
+    let watched = commit::watched(git).expect("a list");
     for path in &watched {
         assert_eq!(cargo_reads(path), *path, "Cargo reads another path");
     }
     let before = dated(&watched);
     let missing: Vec<_> = before.iter().filter(|(_, path)| path.is_none()).collect();
     assert!(missing.is_empty(), "not there: {missing:?}");
-    assert_eq!(commit::watched(&git).as_ref(), Some(&watched));
-    assert_eq!(commit::commit(&git), named(cwd));
+    assert_eq!(commit::watched(git).as_ref(), Some(&watched));
+    assert_eq!(commit::commit(git), named(cwd));
     let changed = dated(&watched) != before;
     assert!(!changed, "the script's git commands changed {watched:?}");
-    before
+    let newer: Vec<_> = watched
+        .iter()
+        .filter(|path| cargo_dates(Path::new(path)).is_none_or(|time| time > ran))
+        .collect();
+    assert!(newer.is_empty(), "Cargo dates {newer:?} after the run");
+    Rest { dated: before, ran }
 }
 
 /// Checks that the script runs at each build in the checkout that `git` reads.
@@ -445,35 +536,79 @@ fn each_build(git: commit::Git) {
     assert_eq!(commit::watched(git), None);
 }
 
-/// Checks that `paths` are `expected`, in order.
-fn watching(paths: &Dated, expected: &[&str]) {
-    let paths: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+/// Checks that the paths of `rest` are `expected`, in order.
+fn watching(rest: &Rest, expected: &[&str]) {
+    let paths: Vec<&str> = rest.dated.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths, expected);
 }
 
 /// Moves HEAD's commit with `step`, and checks that `commit` names the commit that git names, and
-/// that Cargo runs the script again after `before`: a path on the list is not there now, or has
-/// other contents or times.
-fn moved(cwd: &Path, before: &Dated, step: impl Fn(&Path) -> String) {
+/// that Cargo runs the script again after `rest`: a path on the list is not there now, or Cargo
+/// dates it after the script's run.
+fn moved(cwd: &Path, rest: &Rest, step: impl Fn(&Path) -> String) {
+    after(rest.ran);
     let was = named(cwd);
     step(cwd);
     let now = named(cwd);
     assert_ne!(now, was, "the step did not move HEAD");
     assert_eq!(commit::commit(&runner(cwd)), now);
-    let paths: Vec<String> = before.iter().map(|(path, _)| path.clone()).collect();
-    let after = dated(&paths);
-    let changed = before
+    let paths: Vec<&str> = rest.dated.iter().map(|(path, _)| path.as_str()).collect();
+    let newer = paths
         .iter()
-        .zip(&after)
-        .any(|((_, old), (_, new))| match (old, new) {
-            (Some(old), Some(new)) => old != new,
-            _ => true,
-        });
-    assert!(changed, "no path of {paths:?} changed");
+        .any(|path| cargo_dates(Path::new(path)).is_none_or(|time| time > rest.ran));
+    assert!(newer, "Cargo dates no path of {paths:?} after the run");
+}
+
+/// The time of change of a new file: the time that Cargo gives a build script's run, from the file
+/// that it writes before the run (`invoked.timestamp`).
+fn stamp() -> SystemTime {
+    let file = tempfile::tempfile().unwrap();
+    file.metadata().unwrap().modified().unwrap()
+}
+
+/// Waits until a new file is dated after `ran`, so that Cargo dates each change after it. A file
+/// system can date by a clock that is coarser than a step, as Linux's is.
+fn after(ran: SystemTime) {
+    let started = Instant::now();
+    while stamp() <= ran {
+        assert!(
+            started.elapsed() < BOUND,
+            "no new file is dated after {ran:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// When Cargo dates `path` (cargo-util 1.100, `mtime_recursive`): a file by its time of change,
+/// through a link; a directory by the latest time of change in it, itself included, and a link in
+/// it by the later of the link and its target. `None` if it is not there.
+fn cargo_dates(path: &Path) -> Option<SystemTime> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_dir() {
+        Some(latest(path))
+    } else {
+        meta.modified().ok()
+    }
+}
+
+fn latest(dir: &Path) -> SystemTime {
+    let mut latest = std::fs::metadata(dir).unwrap().modified().unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let link = std::fs::symlink_metadata(&path).unwrap();
+        latest = latest.max(link.modified().unwrap());
+        if let Ok(target) = std::fs::metadata(&path) {
+            latest = latest.max(target.modified().unwrap());
+            if target.is_dir() {
+                latest = latest.max(self::latest(&path));
+            }
+        }
+    }
+    latest
 }
 
 /// The path that Cargo 1.100 reads from a `rerun-if-changed` line for `path`: it splits the
-/// script's output at each line end, and takes the white space off both ends of each line and off
+/// script's output at each line feed, and takes the white space off both ends of each line and off
 /// the end of the value (`custom_build.rs`, `parse`).
 fn cargo_reads(path: &str) -> String {
     let out = format!("cargo::rerun-if-changed={path}\n");
@@ -482,14 +617,14 @@ fn cargo_reads(path: &str) -> String {
     value.trim_end().to_owned()
 }
 
-/// The commit that git names for HEAD in `cwd`, if any, in full.
+/// The commit that HEAD names in `cwd`, if any, in full. `git show-ref --verify` reads HEAD alone.
 fn named(cwd: &Path) -> Option<String> {
     let ran = run(
         cwd,
         &[
-            OsStr::new("rev-parse"),
+            OsStr::new("show-ref"),
             OsStr::new("--verify"),
-            OsStr::new("-q"),
+            OsStr::new("--hash"),
             OsStr::new("HEAD"),
         ],
     );
@@ -511,11 +646,11 @@ fn path(git: &Path, name: &str) -> String {
 }
 
 /// The build script's runner, in `cwd`.
-fn runner(cwd: &Path) -> impl Fn(&[&str]) -> Option<Vec<u8>> + '_ {
+fn runner(cwd: &Path) -> impl Fn(&[&str]) -> Gave + '_ {
     move |args| {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         let ran = run(cwd, &args);
-        ran.status.success().then_some(ran.out)
+        Some((ran.status.code()?, ran.out))
     }
 }
 
