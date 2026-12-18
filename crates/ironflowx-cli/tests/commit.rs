@@ -23,42 +23,43 @@ const BOUND: Duration = Duration::from_secs(60);
 
 #[test]
 fn a_packed_branch_in_a_linked_worktree() {
-    // The app's case (#111): a worktree on a branch that `git pack-refs` packed.
+    // The app's case (#111): a worktree on a branch that `git pack-refs` packed, which also
+    // removes the branch's emptied directory.
     let (_dir, root) = root();
     let (repo, wt) = (root.join("r"), root.join("wt"));
     must(&root, &["init", "-q", "r"]);
     commit(&repo, "one");
-    must(&repo, &["worktree", "add", "-q", "-b", "side", "../wt"]);
+    must(&repo, &["worktree", "add", "-q", "-b", "t3/side", "../wt"]);
     must(&repo, &["pack-refs", "--all"]);
     let git = repo.join(".git");
     let head = path(&git, "worktrees/wt/HEAD");
     let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
-    assert!(!git.join("refs/heads/side").exists());
+    assert!(!git.join("refs/heads/t3").exists());
     // A commit makes the branch's file.
     let paths = at_rest(&wt);
     moved(&wt, &paths, |wt| commit(wt, "two"));
     let two = named(&wt).unwrap();
     watching(&paths, &[&head, &heads, &packed]);
-    watching(&at_rest(&wt), &[&head, &path(&git, "refs/heads/side")]);
+    watching(&at_rest(&wt), &[&head, &path(&git, "refs/heads/t3/side")]);
     // A move from the other worktree, after a pack.
     must(&repo, &["pack-refs", "--all"]);
     let paths = at_rest(&wt);
     moved(&wt, &paths, |_| {
-        must(&repo, &["update-ref", "refs/heads/side", "main"])
+        must(&repo, &["update-ref", "refs/heads/t3/side", "main"])
     });
     watching(&paths, &[&head, &heads, &packed]);
     // A move and a pack, both between two builds.
     must(&repo, &["pack-refs", "--all"]);
     let paths = at_rest(&wt);
     moved(&wt, &paths, |_| {
-        must(&repo, &["update-ref", "refs/heads/side", &two]);
+        must(&repo, &["update-ref", "refs/heads/t3/side", &two]);
         must(&repo, &["pack-refs", "--all"])
     });
     watching(&paths, &[&head, &heads, &packed]);
     // A deletion: HEAD then names no commit.
     let paths = at_rest(&wt);
     moved(&wt, &paths, |_| {
-        must(&repo, &["update-ref", "-d", "refs/heads/side"])
+        must(&repo, &["update-ref", "-d", "refs/heads/t3/side"])
     });
     watching(&paths, &[&head, &heads, &packed]);
     watching(&at_rest(&wt), &[&head, &heads, &packed]);
@@ -202,7 +203,9 @@ fn a_git_without_show_ref_format() {
     let git = repo.join(".git");
     let watched = vec![path(&git, "HEAD"), path(&git, "refs/heads/main")];
     assert_eq!(commit::watched(&old(&repo)), Some(watched));
-    // In a reftable repository, `refs/heads` is a file.
+    // In a reftable repository, `.git/HEAD` is a file that never changes, and `refs/heads` is
+    // a file too.
+    must(&table, &["checkout", "-q", "--detach"]);
     each_build(&old(&table));
 }
 
@@ -225,6 +228,25 @@ fn a_branch_whose_name_ends_in_a_space_that_is_not_ascii() {
     assert!(git.join("refs/heads/main\u{a0}").exists());
     let paths = at_rest(&repo);
     moved(&repo, &paths, |repo| commit(repo, "three"));
+    watching(&paths, &[&head, &heads, &packed]);
+}
+
+#[test]
+fn a_directory_whose_name_ends_in_a_space_that_is_not_ascii() {
+    // A packed branch in a directory that another branch's file keeps there.
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    commit(&repo, "one");
+    must(&repo, &["checkout", "-q", "-b", "d\u{a0}/y"]);
+    must(&repo, &["pack-refs", "--all"]);
+    must(&repo, &["branch", "d\u{a0}/z"]);
+    let git = repo.join(".git");
+    assert!(git.join("refs/heads/d\u{a0}").is_dir());
+    let head = path(&git, "HEAD");
+    let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
+    let paths = at_rest(&repo);
+    moved(&repo, &paths, |repo| commit(repo, "two"));
     watching(&paths, &[&head, &heads, &packed]);
 }
 
