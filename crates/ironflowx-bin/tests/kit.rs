@@ -9,7 +9,7 @@ use std::io::Read as _;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -266,15 +266,13 @@ fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
     );
 }
 
-/// SIGTERM can land just before the claim's wait begins, and interrupt nothing. A Python executor
-/// that only raises from its handler then exits when the claim is answered, up to 20 seconds late.
-/// `lost_wake.py` makes that certain, and the engine here never answers.
-fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
-    let lost_wake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/lost_wake.py");
+/// The status of `python3 <arguments>`, a Python executor and what runs it, after a SIGTERM once
+/// it has sent its claim. The engine here never answers. It must exit within 5 s of the signal.
+fn stopped_in_a_claim(arguments: &[&str]) -> ExitStatus {
     let engine = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut command = Command::new("python3");
     command
-        .args([lost_wake, executor])
+        .args(arguments)
         .env(
             "IRONFLOWX_URL",
             format!("http://{}", engine.local_addr().unwrap()),
@@ -285,27 +283,48 @@ fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
     let mut child = children::spawn(command).unwrap();
     let (mut claim, _) = engine.accept().unwrap();
     assert_ne!(claim.read(&mut [0; 1024]).unwrap(), 0);
-    // It has sent its claim: by now it waits for the answer.
+    // It has sent its claim, so its SIGTERM handler is set. 300 ms usually lets it begin to wait
+    // for the answer, which the lost-wake tests need, but no event shows that it has begun.
     std::thread::sleep(Duration::from_millis(300));
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
     let late = Instant::now() + Duration::from_secs(5);
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait().unwrap() {
-            break status;
+            return status;
         }
         if Instant::now() > late {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("{executor} did not exit within 5 s of SIGTERM");
+            panic!("{arguments:?} did not exit within 5 s of SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(0), "{executor}");
+    }
+}
+
+/// SIGTERM can land just before the claim's wait begins, and interrupt nothing. A Python executor
+/// that only raises from its handler then exits when the claim is answered, up to 20 seconds late.
+/// `lost_wake.py` makes that certain.
+fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
+    let lost_wake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/lost_wake.py");
+    let status = stopped_in_a_claim(&[lost_wake, executor]);
+    assert_eq!(status.code(), Some(0), "{executor}: {status}");
 }
 
 #[test]
 fn a_sigterm_that_interrupts_nothing_still_ends_the_subjects_claim() {
     a_sigterm_that_interrupts_nothing_still_ends_the_claim(SUBJECT);
+}
+
+/// The subject's timer ticks every 0.5 s. A tick in the last part of Python's exit, where SIGALRM
+/// has its default action again, ends the subject by the signal, and its exit status is lost.
+/// `slow_exit.py` makes that part take 1 s, so a timer still armed there is certain to tick.
+#[test]
+fn the_subjects_timer_does_not_end_it_as_python_exits() {
+    let slow_exit = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/slow_exit.py");
+    let status = stopped_in_a_claim(&[slow_exit, SUBJECT]);
+    assert_eq!(status.code(), Some(0), "{status}");
+    let status = stopped_in_a_claim(&[slow_exit, SUBJECT, "--broken"]);
+    assert_eq!(status.code(), Some(1), "--broken: {status}");
 }
 
 #[test]
