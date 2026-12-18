@@ -519,7 +519,7 @@ fn copy_after_a_miss() {
     let (missed, misses) = std::sync::mpsc::channel();
     let (written, file) = (dir.path().join("written"), built.clone());
     let writer = std::thread::spawn(move || {
-        misses.recv().unwrap();
+        misses.recv().expect("a miss before the copy ended");
         std::fs::write(&written, "the binary").unwrap();
         std::fs::rename(written, file).unwrap();
     });
@@ -527,6 +527,8 @@ fn copy_after_a_miss() {
     copied(&built, &copy, || {
         let _ = missed.send(());
     });
+    // A copy that ended with no miss leaves the writer no miss to wait for.
+    drop(missed);
     writer.join().unwrap();
     assert_eq!(
         std::fs::read_to_string(copy).unwrap(),
