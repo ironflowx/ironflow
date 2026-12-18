@@ -1248,8 +1248,8 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     const ROOT: &str = "IRONFLOWX_TEST_SHORT_PROBE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
-        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail. Its copy
-        // first, which the limit would cut short.
+        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail. The
+        // parent's copy first: with none named, it makes one, which the limit would cut short.
         children::binary();
         let max = getrlimit(Resource::Fsize).maximum;
         setrlimit(
@@ -1268,14 +1268,8 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     let dir = private();
     // Ignore SIGXFSZ so the write reports EFBIG and the host can clean up.
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_short_probe_write_refuses_before_open_and_removes_the_source",
-        ])
-        .env(ROOT, dir.path());
+    let mut cmd = children::again("a_short_probe_write_refuses_before_open_and_removes_the_source");
+    cmd.env(ROOT, dir.path());
     let out = children::output(cmd).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");

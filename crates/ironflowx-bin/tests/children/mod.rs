@@ -71,9 +71,14 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 /// behaviors run's, had deleted it found no file. The directory holds only the copy, named as
 /// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name. This
 /// process holds a lock on the directory until it ends ([`made`]), and a sweep by a test binary
-/// after it removes the directory ([`swept`]). A test that lowers this process's file size limit
-/// calls this first: the copy's writes count.
+/// after it removes the directory ([`swept`]). A test binary that a test runs again as its child
+/// ([`again`]) makes no copy: this gives the parent's. A test that lowers this process's file size
+/// limit calls this first: a copy's writes count.
 pub fn binary() -> &'static Path {
+    static PARENTS: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if let Some(copy) = PARENTS.get_or_init(|| std::env::var_os(PARENTS_COPY).map(PathBuf::from)) {
+        return copy;
+    }
     // With the directory, open: its lock holds while the file is open.
     static COPY: OnceLock<(PathBuf, File)> = OnceLock::new();
     &COPY
@@ -91,6 +96,26 @@ pub fn binary() -> &'static Path {
             (copy, held)
         })
         .0
+}
+
+/// The variable that gives [`binary`] the copy of the test binary that runs this one ([`again`]).
+const PARENTS_COPY: &str = "IRONFLOWX_TEST_PARENTS_COPY";
+
+/// A command that runs the test `name` of this test binary again, as a child, under `/bin/sh` with
+/// SIGXFSZ ignored: a write past a file size limit that the child lowers fails with EFBIG and does
+/// not end it. The child starts the binary from this process's copy ([`binary`]), which this
+/// process holds while it waits for the child. A copy of the child's own would be held only until
+/// the child starts the binary in its place by `exec`, since the lock's file is close-on-exec. A
+/// sweep could then remove it, and macOS ends a binary whose file is removed as it starts
+/// (SIGKILL).
+pub fn again(name: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' XFSZ && exec \"$@\"", name])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(PARENTS_COPY, binary());
+    command
 }
 
 /// A step of [`made`] before its lock: the window a sweep can take.
