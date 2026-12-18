@@ -3,12 +3,13 @@
 //! rule that Cargo runs the script again: a path on the list from before the move is not there, or
 //! is dated after the script's run. Between the moves, it checks that each path on the list is
 //! there, and that the script's own git commands change none of them, so a build with no change
-//! runs no script. Where the file gives no list, the script runs at each build.
+//! runs no script. Where the file gives no list, the script runs at each build. The tests need
+//! git 2.45 or later, which makes reftable repositories.
 
 #[path = "../build/commit.rs"]
 mod commit;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -80,13 +81,13 @@ fn a_branch_with_no_commit() {
     let head = path(&git, "HEAD");
     let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
     // A repository with no `packed-refs`: the list names it, so the script runs at each build.
-    let watched = commit::watched(&runner(&repo));
+    let watched = read(&repo).watched;
     assert_eq!(
         watched,
         Some(vec![head.clone(), heads.clone(), packed.clone()])
     );
     assert!(!Path::new(&packed).exists());
-    assert_eq!(commit::commit(&runner(&repo)), None);
+    assert_eq!(read(&repo).commit, None);
     // A repository with one: a branch made with `--orphan`.
     commit(&repo, "one");
     must(&repo, &["pack-refs", "--all"]);
@@ -110,9 +111,9 @@ fn a_branch_with_no_commit_beside_a_tag_named_head() {
     assert_eq!(must(&repo, &["rev-parse", "HEAD"]), two);
     let git = repo.join(".git");
     let rest = at_rest(&repo);
-    assert_eq!(commit::commit(&runner(&repo)), None);
+    assert_eq!(read(&repo).commit, None);
     must(&repo, &["update-ref", "refs/tags/HEAD", &one]);
-    assert_eq!(commit::commit(&runner(&repo)), None);
+    assert_eq!(read(&repo).commit, None);
     // git cannot commit here: it takes the tag for HEAD.
     moved(&repo, &rest, |repo| {
         must(repo, &["update-ref", "refs/heads/blank", &one])
@@ -195,8 +196,8 @@ fn a_cycle_of_symbolic_refs_runs_the_script_at_each_build() {
         must(&repo, &["symbolic-ref", "refs/heads/a", "refs/heads/b"]);
         must(&repo, &["symbolic-ref", "refs/heads/b", "refs/heads/a"]);
         must(&repo, &["symbolic-ref", "HEAD", "refs/heads/a"]);
-        each_build(&runner(&repo));
-        assert_eq!(commit::commit(&runner(&repo)), None);
+        each_build(&repo, &runner(&repo));
+        assert_eq!(read(&repo).commit, None);
     }
 }
 
@@ -239,10 +240,11 @@ fn an_old_git() {
         )
     });
     watching(&rest, &[&head, &alias, &path(&git, "refs/heads/main")]);
-    // Such a git cannot read a reftable repository. Read as files, it runs the script at each
-    // build: `.git/HEAD` is a file that never changes, and `refs/heads` is a file too.
-    must(&table, &["checkout", "-q", "--detach"]);
-    each_build(&old(&table));
+    // Such a git cannot read a reftable repository: it fails for each command with exit code 128,
+    // as git 2.39 does (review round 4). The `.git` there is a checkout's, so the script runs at
+    // each build.
+    let refused = |_: &[&str]| -> Gave { Some((128, Vec::new())) };
+    assert_eq!(each_build(&table, &refused), None);
 }
 
 #[test]
@@ -287,8 +289,8 @@ fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
     std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\xff\n").unwrap();
     let head = run(&repo, &[OsStr::new("symbolic-ref"), OsStr::new("HEAD")]);
     assert_eq!(head.out, b"refs/heads/main\xff\n");
-    each_build(&runner(&repo));
-    assert_eq!(commit::commit(&runner(&repo)), Some(commit.clone()));
+    each_build(&repo, &runner(&repo));
+    assert_eq!(read(&repo).commit, Some(commit.clone()));
     // In a reftable repository, git can write the name as it is.
     let table = root.join("t");
     must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
@@ -304,8 +306,8 @@ fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
         &[OsStr::new("symbolic-ref"), OsStr::new("HEAD"), name],
     );
     assert!(head.status.success());
-    each_build(&runner(&table));
-    assert_eq!(commit::commit(&runner(&table)), Some(commit));
+    each_build(&table, &runner(&table));
+    assert_eq!(read(&table).commit, Some(commit));
 }
 
 #[test]
@@ -324,7 +326,7 @@ fn a_checkout_whose_path_has_a_line_end_runs_the_script_at_each_build() {
             ],
         );
         commit(&repo, "one");
-        each_build(&runner(&repo));
+        each_build(&repo, &runner(&repo));
     }
 }
 
@@ -348,7 +350,7 @@ fn a_head_that_is_a_symbolic_link_runs_the_script_at_each_build() {
     );
     let meta = std::fs::symlink_metadata(repo.join(".git/HEAD")).unwrap();
     assert!(meta.is_symlink());
-    each_build(&runner(&repo));
+    each_build(&repo, &runner(&repo));
     // A link to a symbolic ref, which a read through the link takes for HEAD's own contents.
     must(
         &repo,
@@ -366,7 +368,7 @@ fn a_head_that_is_a_symbolic_link_runs_the_script_at_each_build() {
     );
     let meta = std::fs::symlink_metadata(repo.join(".git/HEAD")).unwrap();
     assert!(meta.is_symlink());
-    each_build(&runner(&repo));
+    each_build(&repo, &runner(&repo));
 }
 
 #[test]
@@ -378,7 +380,7 @@ fn a_head_that_names_a_branch_under_a_branch_runs_the_script_at_each_build() {
     must(&root, &["init", "-q", "r"]);
     commit(&repo, "one");
     must(&repo, &["symbolic-ref", "HEAD", "refs/heads/main/x"]);
-    each_build(&runner(&repo));
+    each_build(&repo, &runner(&repo));
 }
 
 #[test]
@@ -392,8 +394,8 @@ fn a_symbolic_ref_written_by_hand_runs_the_script_at_each_build() {
     for head in ["ref:refs/heads/main\n", "ref: refs/heads/main"] {
         std::fs::write(repo.join(".git/HEAD"), head).unwrap();
         assert_eq!(must(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
-        each_build(&runner(&repo));
-        assert_eq!(commit::commit(&runner(&repo)), Some(one.clone()));
+        each_build(&repo, &runner(&repo));
+        assert_eq!(read(&repo).commit, Some(one.clone()));
     }
 }
 
@@ -409,7 +411,7 @@ fn a_symbolic_ref_out_of_refs_heads_runs_the_script_at_each_build() {
     let foo = "worktrees/extra/refs/worktree/foo";
     must(&repo, &["symbolic-ref", "refs/heads/alias", foo]);
     must(&repo, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
-    each_build(&runner(&repo));
+    each_build(&repo, &runner(&repo));
     // A tag, in the files format.
     must(&root, &["init", "-q", "f"]);
     commit(&files, "one");
@@ -419,7 +421,7 @@ fn a_symbolic_ref_out_of_refs_heads_runs_the_script_at_each_build() {
         &["symbolic-ref", "refs/heads/alias", "refs/tags/v1"],
     );
     must(&files, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
-    each_build(&runner(&files));
+    each_build(&files, &runner(&files));
 }
 
 #[test]
@@ -472,26 +474,36 @@ fn reftable_in_a_linked_worktree() {
 #[test]
 fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
     // Review round 3's case: no failure of git drops a path. Exit code 128 is git's for an error,
-    // and `None` is a git that did not run.
+    // and `None` is a git that did not run. Review round 4's: a failure of `show-ref`, and of
+    // `--absolute-git-dir` in a checkout, in which a `.git` is there, here or above.
     let (_dir, root) = root();
-    let (repo, table) = (root.join("r"), root.join("t"));
+    let (repo, table, detached) = (root.join("r"), root.join("t"), root.join("d"));
     must(&root, &["init", "-q", "r"]);
     must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
+    must(&root, &["init", "-q", "d"]);
     commit(&repo, "one");
     commit(&table, "one");
+    commit(&detached, "one");
+    must(&detached, &["checkout", "-q", "--detach"]);
+    let below = repo.join("crates");
+    std::fs::create_dir(&below).unwrap();
     let error: Option<(i32, &[u8])> = Some((128, b""));
-    let failures: [Failure; 7] = [
+    let failures: [Failure; 11] = [
         (&repo, "--absolute-git-dir", error),
+        (&below, "--absolute-git-dir", error),
         (&repo, "--git-common-dir", error),
         (&repo, "--git-common-dir", None),
         (&repo, "symbolic-ref", error),
+        (&detached, "symbolic-ref", error),
         (&repo, "--show-ref-format", error),
         (&repo, "--show-ref-format", Some((0, b"other\n"))),
         (&table, "--no-recurse", error),
+        (&repo, "--hash", error),
+        (&repo, "show-ref", error),
     ];
     for (cwd, arg, gives) in failures {
         let real = runner(cwd);
-        each_build(&|args: &[&str]| -> Gave {
+        each_build(cwd, &|args: &[&str]| -> Gave {
             if args.contains(&arg) {
                 gives.map(|(code, out)| (code, out.to_vec()))
             } else {
@@ -504,8 +516,51 @@ fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
 #[test]
 fn outside_a_checkout() {
     let (_dir, root) = root();
-    assert_eq!(commit::watched(&runner(&root)), Some(Vec::new()));
-    assert_eq!(commit::commit(&runner(&root)), None);
+    let outside = commit::Read {
+        commit: None,
+        watched: Some(Vec::new()),
+    };
+    assert_eq!(read(&root), outside);
+}
+
+#[test]
+fn a_ref_that_git_holds_locked_runs_the_script_at_each_build() {
+    // Review round 4's case. git writes a ref to `<ref>.lock`, and then renames that to the ref,
+    // which keeps the time of the lock. `git update-ref --stdin` holds the lock from `prepare` to
+    // `commit`: a run between the two reads the old commit, and the ref is then dated before the
+    // run.
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    let one = commit(&repo, "one");
+    let two = commit(&repo, "two");
+    let git = repo.join(".git");
+    for name in ["HEAD", "refs/heads/main"] {
+        let lock = git.join(format!("{name}.lock"));
+        std::fs::write(&lock, format!("{one}\n")).unwrap();
+        assert_eq!(each_build(&repo, &runner(&repo)), Some(two.clone()));
+        std::fs::remove_file(&lock).unwrap();
+    }
+    let (head, main) = (path(&git, "HEAD"), path(&git, "refs/heads/main"));
+    watching(&at_rest(&repo), &[&head, &main]);
+}
+
+#[test]
+fn a_git_variable_of_the_build_changes_no_commit() {
+    // Review round 4's case: the build script runs git with no `GIT_` variable of the build, so
+    // git reads the checkout that holds the crate.
+    let (_dir, root) = root();
+    let (repo, other) = (root.join("r"), root.join("o"));
+    must(&root, &["init", "-q", "r"]);
+    must(&root, &["init", "-q", "o"]);
+    let one = commit(&repo, "one");
+    commit(&other, "other");
+    let dir = other.join(".git");
+    let read = commit::read(&runner_with(&repo, &[("GIT_DIR", &dir)]), &repo);
+    assert_eq!(read.commit, Some(one));
+    let git = repo.join(".git");
+    let paths = vec![path(&git, "HEAD"), path(&git, "refs/heads/main")];
+    assert_eq!(read.watched, Some(paths));
 }
 
 /// For each path, in order, what it holds now: for a file, its bytes and time of change; for a
@@ -559,15 +614,16 @@ fn at_rest(cwd: &Path) -> Rest {
 /// commands, as a build runs them, change none of them, and Cargo dates none after the run.
 fn at_rest_by(cwd: &Path, git: commit::Git) -> Rest {
     let ran = stamp();
-    let watched = commit::watched(git).expect("a list");
+    let read = commit::read(git, cwd);
+    let watched = read.watched.clone().expect("a list");
     for path in &watched {
         assert_eq!(cargo_reads(path), *path, "Cargo reads another path");
     }
     let before = dated(&watched);
     let missing: Vec<_> = before.iter().filter(|(_, path)| path.is_none()).collect();
     assert!(missing.is_empty(), "not there: {missing:?}");
-    assert_eq!(commit::watched(git).as_ref(), Some(&watched));
-    assert_eq!(commit::commit(git), named(cwd));
+    assert_eq!(commit::read(git, cwd), read);
+    assert_eq!(read.commit, named(cwd));
     let changed = dated(&watched) != before;
     assert!(!changed, "the script's git commands changed {watched:?}");
     let newer: Vec<_> = watched
@@ -578,9 +634,17 @@ fn at_rest_by(cwd: &Path, git: commit::Git) -> Rest {
     Rest { dated: before, ran }
 }
 
-/// Checks that the script runs at each build in the checkout that `git` reads.
-fn each_build(git: commit::Git) {
-    assert_eq!(commit::watched(git), None);
+/// What the script names and watches in `cwd`.
+fn read(cwd: &Path) -> commit::Read {
+    commit::read(&runner(cwd), cwd)
+}
+
+/// Checks that the script runs at each build in `cwd`, with `git`, and gives the commit that it
+/// names.
+fn each_build(cwd: &Path, git: commit::Git) -> Option<String> {
+    let read = commit::read(git, cwd);
+    assert_eq!(read.watched, None);
+    read.commit
 }
 
 /// Checks that the paths of `rest` are `expected`, in order.
@@ -598,7 +662,7 @@ fn moved(cwd: &Path, rest: &Rest, step: impl Fn(&Path) -> String) {
     step(cwd);
     let now = named(cwd);
     assert_ne!(now, was, "the step did not move HEAD");
-    assert_eq!(commit::commit(&runner(cwd)), now);
+    assert_eq!(read(cwd).commit, now);
     let paths: Vec<&str> = rest.dated.iter().map(|(path, _)| path.as_str()).collect();
     let newer = paths
         .iter()
@@ -694,9 +758,14 @@ fn path(git: &Path, name: &str) -> String {
 
 /// The build script's runner, in `cwd`.
 fn runner(cwd: &Path) -> impl Fn(&[&str]) -> Gave + '_ {
+    runner_with(cwd, &[])
+}
+
+/// The build script's runner, in `cwd`, in a build whose environment also has `vars`.
+fn runner_with<'a>(cwd: &'a Path, vars: &'a [(&str, &Path)]) -> impl Fn(&[&str]) -> Gave + 'a {
     move |args| {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-        let ran = run(cwd, &args);
+        let ran = run_with(cwd, &args, vars);
         Some((ran.status.code()?, ran.out))
     }
 }
@@ -730,17 +799,21 @@ struct Ran {
     err: Vec<u8>,
 }
 
-/// Runs git in `cwd` with no configuration but this test's, and with no `GIT_` variable of the
-/// test's environment, such as the `GIT_DIR` that a hook sets. Git does not look for a repository
-/// above the system's temporary directory. Its output goes to files: a pipe that another test
-/// starts a child while this test opens stays open in that child (#72), and the read of it waits.
 fn run(cwd: &Path, args: &[&OsStr]) -> Ran {
+    run_with(cwd, args, &[])
+}
+
+/// Runs git in `cwd` with no configuration but this test's, and, as the build script does, with no
+/// `GIT_` variable of the test's environment, such as the `GIT_DIR` that a hook sets, or of
+/// `vars`, the build's own. Git does not look for a repository above the system's temporary
+/// directory. Its output goes to files: a pipe that another test starts a child while this test
+/// opens stays open in that child (#72), and the read of it waits.
+fn run_with(cwd: &Path, args: &[&OsStr], vars: &[(&str, &Path)]) -> Ran {
     let mut command = Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name.as_bytes().starts_with(b"GIT_") {
-            command.env_remove(name);
-        }
-    }
+    command.envs(vars.iter().copied());
+    let names = std::env::vars_os().map(|(name, _)| name);
+    let own = vars.iter().map(|(name, _)| OsString::from(name));
+    commit::strip(&mut command, names.chain(own));
     let ceiling = std::env::temp_dir().canonicalize().unwrap();
     let config = [
         "gc.auto=0",
@@ -765,7 +838,8 @@ fn run(cwd: &Path, args: &[&OsStr]) -> Ran {
         .stderr(err.try_clone().unwrap());
     let mut group = Group::new();
     let child = group.start(&mut command);
-    let status = ended(child, BOUND);
+    // At the bound, the group kills git, and reaps it with a bound of its own.
+    let status = quietly_ended(child, BOUND);
     drop(group);
     let status = status.unwrap_or_else(|| panic!("git {args:?} did not end in {BOUND:?}"));
     Ran {
@@ -847,21 +921,5 @@ fn quietly_ended(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
                 return None;
             }
         }
-    }
-}
-
-/// `child`'s status, once it ends within `bound`; at `bound`, it is killed and reaped.
-fn ended(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
-        }
-        if started.elapsed() >= bound {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
