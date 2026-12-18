@@ -244,7 +244,9 @@ fn reftable_in_a_linked_worktree() {
     watching(&files, &[&shared]);
     must(&repo, &["worktree", "add", "-q", "-b", "side", "../wt"]);
     let own = path(&git, "worktrees/wt/reftable/tables.list");
-    let moves: [&dyn Fn(&Path) -> String; 4] = [
+    // First a move from the main worktree, which writes the shared stack only.
+    let moves: [&dyn Fn(&Path) -> String; 5] = [
+        &|_| must(&repo, &["update-ref", "refs/heads/side", "main~1"]),
         &|wt| commit(wt, "three"),
         &|wt| must(wt, &["checkout", "-q", "--detach", "HEAD~1"]),
         &|wt| commit(wt, "four"),
