@@ -135,6 +135,10 @@ in_turn = False
 # ended, its cleanup included, only the deadline's own timer interrupts it.
 working = False
 timed_out = False
+# The code's SIGALRM handler, in a tuple, while a step's deadline holds SIGALRM and ITIMER_REAL. A
+# handler that raises as work() ends can cut one of its give_back() calls short: the other one
+# runs before the code's own `finally` does.
+held = None
 # Waiting for a claim's answer, which SIGTERM gives up.
 claiming = False
 # Set as Stopping is raised at a SIGTERM, by on_term or overdue(). Python drops an exception that a
@@ -220,26 +224,45 @@ def until(timestamp):
     return seconds + float(f"0.{fraction or 0}") - time.time()
 
 
+def give_back():
+    """Ends the work of a step: stops the step timer and gives the code its SIGALRM handler back,
+    if a deadline holds them. Called again, it does what a raise cut short."""
+    global working, held
+    working = False
+    if held is not None:
+        # The timer first: SIGALRM's default action ends the process.
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL if held[0] is None else held[0])
+        held = None
+
+
 def work(fn, deadline):
     """What fn returns, as JSON. Raises TimedOut in fn once `deadline` has passed, if there is one,
     and sets `timed_out`, which holds whatever fn then returns or raises. The clock is this
     machine's: the engine decides when the step has timed out, so a fast clock only ends the work
     early."""
-    global working
+    global working, held
     if deadline is None:
         return json.dumps(fn())
-    # For this step alone: the code may have a handler of its own.
-    theirs = signal.signal(signal.SIGALRM, on_deadline)
+    # Each `finally` gives the step back once: a raise before one call or in it leaves the other
+    # to do it. on_term and on_lost raise once in a step, and the step timer ticks again only 10 s
+    # later, so only a second signal in that moment can cut both short.
     try:
-        working = True
-        # At least a moment: 0 would set no timer. Then every 10 seconds, which is how long the
-        # work has to end: cleanup that waits for good must not hold the executor.
-        signal.setitimer(signal.ITIMER_REAL, max(until(deadline), 0.001), 10)
-        return json.dumps(fn())
+        try:
+            # For this step alone: the code may have a handler of its own. One held already is
+            # the code's: raises cut both calls of the last step's give_back() short.
+            if held is None:
+                held = (signal.getsignal(signal.SIGALRM),)
+            signal.signal(signal.SIGALRM, on_deadline)
+            working = True
+            # At least a moment: 0 would set no timer. Then every 10 seconds, which is how long
+            # the work has to end: cleanup that waits for good must not hold the executor.
+            signal.setitimer(signal.ITIMER_REAL, max(until(deadline), 0.001), 10)
+            return json.dumps(fn())
+        finally:
+            give_back()
     finally:
-        working = False
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, theirs or signal.SIG_DFL)
+        give_back()
 
 
 def well_formed(method, answer):
@@ -656,6 +679,10 @@ def main():
     finally:
         # No run is held: a later SIGTERM has nothing to stop.
         dropped = False
+        # What raises cut short in both of a step's give_back() calls: no code runs after this. A
+        # tick of a step timer once Python, exiting, has put SIGALRM's default action back would
+        # end the executor by the signal.
+        give_back()
     log("stopped")
 
 
