@@ -9,7 +9,7 @@
 //! it runs at each build: a build too many, never an old commit. Two moves stay out of reach. A
 //! checkout with `core.preferSymlinkRefs`, which git means to drop, can put a link to an older file
 //! in the place of HEAD, and Cargo dates a link that it watches by its target. An edit of a `.git`
-//! file can point the checkout at another repository.
+//! file, or a move of a `.git` link, can point the checkout at another repository.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -42,7 +42,7 @@ pub struct Read {
 
 /// The commit and the paths to watch, with git that runs in `here`.
 pub fn read(git: Git, here: &Path) -> Read {
-    let watched = match dir(git, "--absolute-git-dir") {
+    let listed = match dir(git, "--absolute-git-dir") {
         Ok(Some(own)) => list(git, &own),
         // Outside a checkout, no directory from `here` up holds a `.git`. Where one does, git
         // failed in a checkout, or cannot read it: a reftable repository with a git before 2.45, a
@@ -55,14 +55,13 @@ pub fn read(git: Git, here: &Path) -> Read {
         }
         _ => Err(EachBuild),
     };
-    // The commit comes after the paths, for `unlocked`.
-    match (watched, head(git)) {
-        (Ok(paths), Ok(commit)) => Read {
+    match listed {
+        Ok((paths, commit)) => Read {
             commit,
             watched: Some(paths),
         },
-        (_, commit) => Read {
-            commit: commit.ok().flatten(),
+        Err(EachBuild) => Read {
+            commit: head(git).ok().flatten(),
             watched: None,
         },
     }
@@ -94,16 +93,17 @@ fn under_git(here: &Path) -> bool {
     })
 }
 
-fn list(git: Git, own: &str) -> Result<Vec<String>, EachBuild> {
+/// The paths to watch, and then the commit.
+fn list(git: Git, own: &str) -> Result<(Vec<String>, Option<String>), EachBuild> {
     let common = dir(git, "--git-common-dir")?.ok_or(EachBuild)?;
     let format = match git(&["rev-parse", "--show-ref-format"]) {
         Some((0, out)) => text(&out)?,
         _ => return Err(EachBuild),
     };
-    let paths = match format.as_str() {
+    let (paths, loose) = match format.as_str() {
         // A git before 2.44 prints the option back, and reads only the files format.
         "files" | "--show-ref-format" => files(git, own, &common)?,
-        "reftable" => reftable(git, own, &common)?,
+        "reftable" => (reftable(git, own, &common)?, false),
         _ => return Err(EachBuild),
     };
     if !paths.iter().all(|path| cargo_names(path)) {
@@ -115,13 +115,19 @@ fn list(git: Git, own: &str) -> Result<Vec<String>, EachBuild> {
             unique.push(path);
         }
     }
-    Ok(unique)
+    // The commit comes after the paths, for `unlocked`. A loose ref at the end of the refs from
+    // HEAD names a commit: if git names none, it failed to read the ref.
+    let commit = head(git)?;
+    if loose && commit.is_none() {
+        return Err(EachBuild);
+    }
+    Ok((unique, commit))
 }
 
 /// The files format: HEAD and each branch is a file, until `git pack-refs` packs the branch, and
 /// `packed-refs` holds no symbolic ref. So the refs from HEAD end at the first ref that is not
-/// symbolic, or that has no file.
-fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
+/// symbolic, or that has no file. Also whether they end at a file: a loose ref.
+fn files(git: Git, own: &str, common: &str) -> Result<(Vec<String>, bool), EachBuild> {
     let heads = format!("{common}/refs/heads");
     // A checkout writes HEAD, and a commit the file of the branch, if it has one. A branch with no
     // file is packed or has no commit yet: its first update makes the file under `refs/heads`,
@@ -132,11 +138,15 @@ fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     let packed = format!("{common}/packed-refs");
     let mut names = vec!["HEAD".to_owned()];
     let mut paths = Vec::new();
+    let mut loose = false;
     loop {
         let name = &names[names.len() - 1];
         let path = match name.as_str() {
             "HEAD" => format!("{own}/HEAD"),
-            _ => format!("{common}/{name}"),
+            _ => {
+                no_link(common, name)?;
+                format!("{common}/{name}")
+            }
         };
         unlocked(&path)?;
         let next = match std::fs::symlink_metadata(&path) {
@@ -144,6 +154,7 @@ fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
             // watches by its target alone, and a move can point the link at an older target.
             Ok(meta) if meta.is_file() => {
                 let next = symbolic(&std::fs::read(&path).map_err(|_| EachBuild)?)?;
+                loose = next.is_none();
                 if cargo_names(&path) {
                     paths.push(path);
                 } else {
@@ -176,7 +187,26 @@ fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     if names[1..].last() != end.as_ref() {
         return Err(EachBuild);
     }
-    Ok(paths)
+    Ok((paths, loose))
+}
+
+/// Checks that each directory from `common` down to the file of the ref `name` is a directory,
+/// and not a symbolic link: Cargo dates a path by what it names now, so a link that moves to an
+/// older directory changes no time that Cargo reads. A directory that is not there holds nothing.
+fn no_link(common: &str, name: &str) -> Result<(), EachBuild> {
+    let Some((dirs, _)) = name.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut dir = common.to_owned();
+    for part in dirs.split('/') {
+        dir = format!("{dir}/{part}");
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            _ => return Err(EachBuild),
+        }
+    }
+    Ok(())
 }
 
 /// git writes a ref file as `<file>.lock` first, and then renames that to the file, which keeps
