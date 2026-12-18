@@ -14,9 +14,9 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
@@ -1684,7 +1684,7 @@ fn a_copy_after_a_miss_is_of_the_file_that_came() {
     let (missed, misses) = std::sync::mpsc::channel();
     let (written, file) = (dir.path().join("written"), built.clone());
     let writer = std::thread::spawn(move || {
-        misses.recv().unwrap();
+        misses.recv().expect("a miss before the copy ended");
         std::fs::write(&written, "the binary").unwrap();
         std::fs::rename(written, file).unwrap();
     });
@@ -1692,6 +1692,8 @@ fn a_copy_after_a_miss_is_of_the_file_that_came() {
     children::copied(&built, &copy, Duration::from_secs(30), || {
         let _ = missed.send(());
     });
+    // A copy that ended with no miss leaves the writer no miss to wait for.
+    drop(missed);
     writer.join().unwrap();
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "the binary");
 }
@@ -1715,11 +1717,13 @@ fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
     children::swept(&copies.path().join("none"), |_| unreachable!());
     children::removed(&copies.path().join("none"));
     let own = std::process::id();
+    // Other than this process's own ID, whose copy a sweep removes whatever `ended` says.
     // 2147483648 is past the largest process ID.
+    let (ended, running) = (own + 1, own + 2);
     let dirs = [
-        "7-a".into(),
+        format!("{ended}-a"),
         format!("{own}-b"),
-        "8-c".into(),
+        format!("{running}-c"),
         "x-7".into(),
         "2147483648-d".into(),
     ]
@@ -1728,7 +1732,8 @@ fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
     }
-    children::swept(copies.path(), |pid| pid.as_raw_nonzero().get() == 7);
+    let ended_pid = i32::try_from(ended).unwrap();
+    children::swept(copies.path(), |pid| pid.as_raw_nonzero().get() == ended_pid);
     let left = dirs.each_ref().map(|dir| dir.exists());
     assert_eq!(
         left,
@@ -1742,28 +1747,55 @@ fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
 #[test]
 fn a_copy_made_under_an_ended_ones_id_is_kept() {
     let copies = tempfile::tempdir().unwrap();
-    let old = children::made(copies.path(), 4242);
+    // Other than this process's own ID, whose copy a sweep removes whatever `ended` says.
+    let id = std::process::id() + 1;
+    let old = children::made(copies.path(), id);
     let mut new = None;
     children::swept(copies.path(), |pid| {
-        assert_eq!(pid.as_raw_nonzero().get(), 4242);
+        assert_eq!(u32::try_from(pid.as_raw_nonzero().get()), Ok(id));
         // The first ask is of the ended one: the new one starts as it is answered, and runs when
         // the sweep reads its copy, if it does.
         let first = new.is_none();
-        new.get_or_insert_with(|| children::made(copies.path(), 4242));
+        new.get_or_insert_with(|| children::made(copies.path(), id));
         first
     });
     let new = new.expect("a check of the ended one");
     assert_eq!([old.exists(), new.exists()], [false, true], "ended, new");
 }
 
+/// A child that is killed and reaped when it is dropped, however its test ends.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    /// It does not panic, and its wait has an end: a panic here while a panic unwinds would stop
+    /// the whole test binary. A child already reaped answers the kill with `Ok`.
+    fn drop(&mut self) {
+        if let Err(e) = self.0.kill() {
+            eprintln!("the kill of {}: {e}", self.0.id());
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if Instant::now() >= end {
+                eprintln!("{} still runs 10 s after its kill", self.0.id());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// A process has ended when no process has its ID, and not when another user's process has it.
 #[test]
 fn a_process_has_ended_when_no_process_has_its_id() {
-    // A shell that prints its own ID, reaped once it has ended. macOS and Linux give out IDs in
-    // turn: a freed one comes again only after the others.
-    let shell = children::output(Command::new("sh").args(["-c", "echo $$"])).unwrap();
-    let id = String::from_utf8(shell.stdout).unwrap();
-    let reaped = rustix::process::Pid::from_raw(id.trim().parse().unwrap()).expect("an ID");
+    // `true`, reaped once it has ended. macOS and Linux give out IDs in turn: a freed one comes
+    // again only after the others.
+    let mut child = Reaped(children::spawn(Command::new("true")).unwrap());
+    let end = Instant::now() + Duration::from_secs(10);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "true still runs 10 s after its start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reaped = rustix::process::Pid::from_child(&child.0);
     let parent = rustix::process::getppid().expect("a parent");
     let init = rustix::process::Pid::from_raw(1).unwrap();
     let ended = [reaped, rustix::process::getpid(), parent, init].map(children::ended);
