@@ -6,10 +6,12 @@
 //! script's last run; for a directory, when the directory or anything in it is. This file watches
 //! exactly only what it knows git to write for a move: HEAD, and the branches under `refs/heads/`.
 //! For anything else it gives no list, and the script watches a path that is never there, so that
-//! it runs at each build: a build too many, never an old commit. Two moves stay out of reach. A
+//! it runs at each build: a build too many, never an old commit. Some moves stay out of reach. A
 //! checkout with `core.preferSymlinkRefs`, which git means to drop, can put a link to an older file
 //! in the place of HEAD, and Cargo dates a link that it watches by its target. An edit of a `.git`
-//! file, or a move of a `.git` link, can point the checkout at another repository.
+//! file, or a move of a `.git` link, can point the checkout at another repository. A change by hand
+//! under `.git`, as a link in the place of a directory that the script watches, can show Cargo
+//! older files.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
