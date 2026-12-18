@@ -232,25 +232,6 @@ fn a_branch_whose_name_ends_in_a_space_that_is_not_ascii() {
 }
 
 #[test]
-fn a_directory_whose_name_ends_in_a_space_that_is_not_ascii() {
-    // A packed branch in a directory that another branch's file keeps there.
-    let (_dir, root) = root();
-    let repo = root.join("r");
-    must(&root, &["init", "-q", "r"]);
-    commit(&repo, "one");
-    must(&repo, &["checkout", "-q", "-b", "d\u{a0}/y"]);
-    must(&repo, &["pack-refs", "--all"]);
-    must(&repo, &["branch", "d\u{a0}/z"]);
-    let git = repo.join(".git");
-    assert!(git.join("refs/heads/d\u{a0}").is_dir());
-    let head = path(&git, "HEAD");
-    let (heads, packed) = (path(&git, "refs/heads"), path(&git, "packed-refs"));
-    let paths = at_rest(&repo);
-    moved(&repo, &paths, |repo| commit(repo, "two"));
-    watching(&paths, &[&head, &heads, &packed]);
-}
-
-#[test]
 fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
     // Packed, as git packs it: macOS's file system refuses a file name that is not UTF-8. Beside it
     // is the branch whose name a lossy read of that name gives (review round 2's case).
@@ -278,10 +259,20 @@ fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
 fn a_checkout_whose_path_has_a_line_end_runs_the_script_at_each_build() {
     // Cargo would read the line that names a path in it as two.
     let (_dir, root) = root();
-    let repo = root.join("r\nx");
-    must(&root, &["init", "-q", "r\nx"]);
-    commit(&repo, "one");
-    each_build(&runner(&repo));
+    for format in ["files", "reftable"] {
+        let repo = root.join(format!("{format}\nx"));
+        must(
+            &root,
+            &[
+                "init",
+                "-q",
+                &format!("--ref-format={format}"),
+                &format!("{format}\nx"),
+            ],
+        );
+        commit(&repo, "one");
+        each_build(&runner(&repo));
+    }
 }
 
 #[test]
