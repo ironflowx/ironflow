@@ -1248,7 +1248,9 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     const ROOT: &str = "IRONFLOWX_TEST_SHORT_PROBE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
-        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail.
+        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail. Its copy
+        // first, which the limit would cut short.
+        children::binary();
         let max = getrlimit(Resource::Fsize).maximum;
         setrlimit(
             Resource::Fsize,
