@@ -11,48 +11,99 @@
 //! in the place of HEAD, and Cargo dates a link that it watches by its target. An edit of a `.git`
 //! file can point the checkout at another repository.
 
+use std::ffi::OsString;
 use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Command;
 
 /// Runs git with these arguments in the checkout, with no `GIT_` variable: its exit code and its
 /// standard output. `None` if git did not run, or a signal stopped it.
 pub type Git<'a> = &'a dyn Fn(&[&str]) -> Option<(i32, Vec<u8>)>;
 
-/// The commit HEAD names. `None` outside a checkout, and where HEAD names no commit. Where HEAD
-/// names no commit, `git rev-parse HEAD` also tries other refs, `refs/tags/HEAD` among them;
-/// `git show-ref --verify` reads HEAD alone.
-pub fn commit(git: Git) -> Option<String> {
-    match git(&["show-ref", "--verify", "--hash", "HEAD"])? {
-        (0, out) => text(&out).ok(),
-        _ => None,
+/// Removes each `GIT_` variable of `names` from the environment of `git`. With none, git reads
+/// the checkout that holds the directory in which it runs, whatever the build's variables name.
+pub fn strip(git: &mut Command, names: impl IntoIterator<Item = OsString>) {
+    for name in names {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
     }
 }
 
-/// The paths to watch, in order: none outside a checkout, and `None` where no list follows each
-/// move of the commit, so that the script must run at each build.
-pub fn watched(git: Git) -> Option<Vec<String>> {
-    list(git).ok()
+/// What the script names, and what it watches.
+#[derive(Debug, PartialEq)]
+pub struct Read {
+    /// The commit HEAD names: `None` outside a checkout, and where HEAD names no commit.
+    pub commit: Option<String>,
+    /// The paths to watch, in order: none outside a checkout, and `None` where no list follows
+    /// each move of the commit, so that the script must run at each build.
+    pub watched: Option<Vec<String>>,
+}
+
+/// The commit and the paths to watch, with git that runs in `here`.
+pub fn read(git: Git, here: &Path) -> Read {
+    let watched = match dir(git, "--absolute-git-dir") {
+        Ok(Some(own)) => list(git, &own),
+        // Outside a checkout, no directory from `here` up holds a `.git`. Where one does, git
+        // failed in a checkout, or cannot read it: a reftable repository with a git before 2.45, a
+        // checkout of another user (`safe.directory`), or a `.git` on another file system.
+        Ok(None) if !under_git(here) => {
+            return Read {
+                commit: None,
+                watched: Some(Vec::new()),
+            };
+        }
+        _ => Err(EachBuild),
+    };
+    // The commit comes after the paths, for `unlocked`.
+    match (watched, head(git)) {
+        (Ok(paths), Ok(commit)) => Read {
+            commit,
+            watched: Some(paths),
+        },
+        (_, commit) => Read {
+            commit: commit.ok().flatten(),
+            watched: None,
+        },
+    }
 }
 
 /// A checkout that this file does not watch exactly.
 struct EachBuild;
 
-fn list(git: Git) -> Result<Vec<String>, EachBuild> {
-    let Some(own) = dir(git, "--absolute-git-dir")? else {
-        // Outside a checkout, git gives no commit either. If it gives one, git failed here.
-        return match commit(git) {
-            None => Ok(Vec::new()),
-            Some(_) => Err(EachBuild),
-        };
-    };
+/// The commit HEAD names; `None` where HEAD names no commit. Where HEAD names no commit,
+/// `git rev-parse HEAD` also tries other refs, `refs/tags/HEAD` among them; `git show-ref --verify`
+/// reads HEAD alone. With `-q`, it exits 1 where HEAD names no commit. Any other failure of git
+/// gives no answer, so that the script runs again.
+fn head(git: Git) -> Result<Option<String>, EachBuild> {
+    match git(&["show-ref", "--verify", "--hash", "HEAD"]) {
+        Some((0, out)) => text(&out).map(Some),
+        _ => match git(&["show-ref", "--verify", "-q", "HEAD"]) {
+            Some((1, _)) => Ok(None),
+            _ => Err(EachBuild),
+        },
+    }
+}
+
+/// Whether `here`, or a directory above it, holds a `.git`, as a checkout does. An error other
+/// than "not there" counts as one.
+fn under_git(here: &Path) -> bool {
+    here.ancestors().any(|dir| {
+        !matches!(std::fs::symlink_metadata(dir.join(".git")),
+            Err(e) if e.kind() == ErrorKind::NotFound)
+    })
+}
+
+fn list(git: Git, own: &str) -> Result<Vec<String>, EachBuild> {
     let common = dir(git, "--git-common-dir")?.ok_or(EachBuild)?;
     let format = match git(&["rev-parse", "--show-ref-format"]) {
         Some((0, out)) => text(&out)?,
         _ => return Err(EachBuild),
     };
     let paths = match format.as_str() {
-        // A git before 2.45 prints the option back, and reads only the files format.
-        "files" | "--show-ref-format" => files(git, &own, &common)?,
-        "reftable" => reftable(git, &own, &common)?,
+        // A git before 2.44 prints the option back, and reads only the files format.
+        "files" | "--show-ref-format" => files(git, own, &common)?,
+        "reftable" => reftable(git, own, &common)?,
         _ => return Err(EachBuild),
     };
     if !paths.iter().all(|path| cargo_names(path)) {
@@ -72,9 +123,6 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
 /// symbolic, or that has no file.
 fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     let heads = format!("{common}/refs/heads");
-    if !std::fs::symlink_metadata(&heads).is_ok_and(|meta| meta.is_dir()) {
-        return Err(EachBuild);
-    }
     // A checkout writes HEAD, and a commit the file of the branch, if it has one. A branch with no
     // file is packed or has no commit yet: its first update makes the file under `refs/heads`,
     // which this then changes, and a pack or a deletion changes `packed-refs`. `refs/heads` also
@@ -90,6 +138,7 @@ fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
             "HEAD" => format!("{own}/HEAD"),
             _ => format!("{common}/{name}"),
         };
+        unlocked(&path)?;
         let next = match std::fs::symlink_metadata(&path) {
             // Not a symbolic link, as `core.preferSymlinkRefs` makes: Cargo dates a link that it
             // watches by its target alone, and a move can point the link at an older target.
@@ -130,9 +179,24 @@ fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     Ok(paths)
 }
 
+/// git writes a ref file as `<file>.lock` first, and then renames that to the file, which keeps
+/// the time of the lock. `git update-ref --stdin` holds the lock from `prepare` to `commit`. A run
+/// between the two reads the old commit, and the file is then dated before the run. So where the
+/// lock is there, the script runs at each build. The read of the commit comes after this check: a
+/// lock that is not there then, but that git renames after the read, was made after the run
+/// started. `packed-refs` needs no check: git changes it with a lock of the branch under
+/// `refs/heads`, and the end of that lock changes `refs/heads`.
+fn unlocked(path: &str) -> Result<(), EachBuild> {
+    match std::fs::symlink_metadata(format!("{path}.lock")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err(EachBuild),
+    }
+}
+
 /// The reftable format, which needs git 2.45 or later. Each update of a ref writes the table list
 /// of its stack: the worktree's own for HEAD, the shared one for a branch. An update of any other
-/// ref, a fetch too, writes one of them, and so runs the script again.
+/// ref, a fetch too, writes one of them, and so runs the script again. git writes the list at
+/// `commit`, not at `prepare`, so it is dated after a run between the two.
 fn reftable(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     let mut names = vec!["HEAD".to_owned()];
     loop {
