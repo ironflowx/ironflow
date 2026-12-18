@@ -275,6 +275,16 @@ fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
 }
 
 #[test]
+fn a_checkout_whose_path_has_a_line_end_runs_the_script_at_each_build() {
+    // Cargo would read the line that names a path in it as two.
+    let (_dir, root) = root();
+    let repo = root.join("r\nx");
+    must(&root, &["init", "-q", "r\nx"]);
+    commit(&repo, "one");
+    each_build(&runner(&repo));
+}
+
+#[test]
 fn a_head_that_is_a_symbolic_link_runs_the_script_at_each_build() {
     // Review round 2's case: `core.preferSymlinkRefs`, which git means to drop.
     let (_dir, root) = root();
