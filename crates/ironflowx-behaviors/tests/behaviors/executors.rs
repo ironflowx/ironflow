@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::fs::File;
+use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,7 @@ use ironflowx_proto::{
     JournalKind, ListRunsRequest, OpError, Operations as _, PutFunctionRequest, RelabelRunRequest,
     Run, RunStatus, StartRunRequest,
 };
+use rustix::io::Errno;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, kill_process_group,
     test_kill_process, waitid,
@@ -45,7 +47,7 @@ const TEARDOWN: Duration = Duration::from_secs(90);
 /// teardown reaps it, its ID is its own, and an executor's is its group's too, so no scenario step
 /// reaps one. On macOS `waitid` gives a stopped child too, which these options do not ask for
 /// (`end`).
-const SEEN: WaitIdOptions = WaitIdOptions::EXITED
+pub const SEEN: WaitIdOptions = WaitIdOptions::EXITED
     .union(WaitIdOptions::NOHANG)
     .union(WaitIdOptions::NOWAIT);
 
@@ -145,15 +147,15 @@ impl Executor {
 pub struct Executors {
     executor: Executor,
     // Before `dir`, which holds the data directory.
-    served: Option<Served>,
+    served: Option<Listed>,
     /// The engines that `serve` sent SIGKILL (XTR-003), for the teardown to search and reap.
-    killed: Vec<Served>,
+    killed: Vec<Listed>,
     /// The client of the served engine, one for all its calls, which so share a connection. With
     /// one each, XTR-002 opened about 600 while it waited for its run, and macOS keeps the port of
     /// a closed one for 30 seconds (#89). No call here is sent again, but for what hyper does by
     /// itself: it sends a request again if the connection had closed before the request was sent.
     client: Option<Client>,
-    executors: Vec<Child>,
+    executors: Vec<Group>,
     dir: TempDir,
     admin: String,
     execute: String,
@@ -232,8 +234,8 @@ impl Executors {
     /// that ran out has to show for it (#75).
     fn executor_report(&self) -> String {
         let mut text = String::new();
-        for (n, child) in self.executors.iter().enumerate() {
-            let state = state(Pid::from_child(child));
+        for (n, group) in self.executors.iter().enumerate() {
+            let state = state(group.pid());
             let log = self.log(n);
             self.audit.check(log.as_bytes(), "executor output");
             text.push_str(&format!("\nexecutor {n}, {state}:\n{log}"));
@@ -306,7 +308,8 @@ impl Executors {
     }
 
     /// Starts one more executor, logging to `executor-<n>.log`, on the starter thread (`start`).
-    /// That thread puts it on the watchdog's list as soon as the start returns.
+    /// That thread puts it on the watchdog's list, with the watchdog's gate held from before the
+    /// start (`Lister::start`), and gives it to its guard, `Group`.
     async fn spawn(&mut self) {
         let (executor, function) = self.executor.files(self.file);
         let n = self.executors.len();
@@ -333,16 +336,15 @@ impl Executors {
             .env("TMPDIR", self.dir.path())
             .process_group(0)
             .stdin(Stdio::null());
-        let listed = self.begun().lister();
-        let child = start::started(move || {
+        let (lister, ended) = (self.begun().lister(), self.begun().reaper());
+        let group = start::started(move || {
             let log = File::create(log).unwrap();
             cmd.stdout(log.try_clone().unwrap()).stderr(log);
-            let child = start::spawn(&mut cmd).unwrap();
-            listed(Started::Group(Pid::from_child(&child)));
-            child
+            let start = || Group::new(start::spawn(&mut cmd).unwrap(), ended);
+            lister.start(start, |group| Started::Group(group.pid()))
         })
         .await;
-        self.executors.push(child);
+        self.executors.push(group);
     }
 
     async fn put(&self, max_attempts: Option<u32>) {
@@ -435,9 +437,6 @@ impl Executors {
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let (killed, served) = (std::mem::take(&mut self.killed), self.served.take());
-        let listed = |engine| Listed::new(engine, self.begun().reaper());
-        let killed: Vec<_> = killed.into_iter().map(&listed).collect();
-        let served = served.map(listed);
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
@@ -451,15 +450,14 @@ impl Executors {
             }
         );
         // None is reaped yet, so each ID is still its group's.
-        for child in &executors {
-            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        for group in &executors {
+            let _ = kill_process_group(group.pid(), Signal::KILL);
         }
         // Each is the watchdog's, and this scenario's, to kill until the teardown comes to reap it.
-        let ended = self.begun().reaper();
         let teardown = move || {
-            for (n, mut child) in executors.into_iter().enumerate() {
-                ended(Started::Group(Pid::from_child(&child)));
-                let _ = child.wait();
+            for (n, mut group) in executors.into_iter().enumerate() {
+                // An executor that is left fails the scenario. The drop of the others ends them.
+                group.end().unwrap_or_else(|e| panic!("{e}"));
                 let log = dir.join(format!("executor-{n}.log"));
                 audit.check(&std::fs::read(log).unwrap(), "executor output");
             }
@@ -482,13 +480,22 @@ impl Executors {
     }
 }
 
-/// An engine that the teardown owns, on the watchdog's list until it is dropped or `taken`. The
-/// drop takes it off the list, and only then drops the engine, which kills and reaps it. So no
-/// engine is reaped while it is on the list: not in a panic, and not when the teardown's thread
-/// does not start and its closure is dropped.
+/// An engine that `serve` started, on the watchdog's list from its start until it is dropped or
+/// `taken`. The drop kills the engine, takes it off the list, and only then drops it, which reaps
+/// it. So no engine is reaped while it is on the list: not in a panic, not when the teardown's
+/// thread does not start and its closure is dropped, and not when the step whose start it was is
+/// dropped before the start ends.
 struct Listed {
     engine: Option<Served>,
     ended: Box<dyn Fn(Started) + Send>,
+}
+
+impl std::ops::Deref for Listed {
+    type Target = Served;
+
+    fn deref(&self) -> &Served {
+        self.engine.as_ref().expect("an engine")
+    }
 }
 
 impl Listed {
@@ -517,17 +524,138 @@ impl Listed {
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        if let Some(engine) = self.engine.take() {
+        if let Some(mut engine) = self.engine.take() {
+            // It is not reaped yet, so the ID is still its own. The kill comes first, so a watchdog
+            // that fires meanwhile finds it on the list.
+            engine.kill();
             (self.ended)(Started::Process(engine.pid()));
-            // Dropping it sends SIGKILL, and reaps it. It is not reaped yet, so the ID is still its
-            // own.
+            // Dropping it reaps it.
             drop(engine);
         }
     }
 }
 
+/// How long the drop of a `Group` waits for its executor to end after SIGKILL.
+const REAP: Duration = Duration::from_secs(10);
+
+/// An executor, in a process group of its own, on the watchdog's list from its start until it is
+/// ended. `end`, or the drop of one not ended, kills the group, takes it off the list and reaps the
+/// executor within `REAP`, however the scenario ends: in its teardown, in a panic, or when the step
+/// whose start it was is dropped before the start ends. The kill comes first, so a watchdog that
+/// fires meanwhile finds it on the list. An executor not reaped in time is killed and waited for
+/// again by the next `end` or the drop. The drop writes what failed to stderr, with no panic: a
+/// panic in a drop while a panic unwinds would abort the runner.
+struct Group {
+    child: Child,
+    ended: Box<dyn Fn(Started) + Send>,
+    /// Whether the executor is reaped, or its reap failed: its ID may then be another process's.
+    done: bool,
+}
+
+impl Group {
+    fn new(child: Child, ended: impl Fn(Started) + Send + 'static) -> Self {
+        Self {
+            child,
+            ended: Box::new(ended),
+            done: false,
+        }
+    }
+
+    /// The executor, which leads its group.
+    fn pid(&self) -> Pid {
+        Pid::from_child(&self.child)
+    }
+
+    /// Kills the group, takes it off the list and reaps the executor: what failed, if anything.
+    fn end(&mut self) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        let pid = self.pid();
+        let raw = pid.as_raw_nonzero();
+        // Not reaped yet, so the ID is still the group's. ESRCH: no process of it is left to kill.
+        // EPERM on macOS: each process left in it has ended and is not reaped, as the executor is
+        // after the teardown's kill. An executor that does not end is found by the reap below.
+        let killed = match kill_process_group(pid, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH | Errno::PERM) => Ok(()),
+            Err(e) => Err(format!("the kill of executor group {raw}: {e}")),
+        };
+        // Before the reap: the watchdog kills no ID that may be another process's.
+        (self.ended)(Started::Group(pid));
+        let reap = poll(REAP, || self.child.try_wait().transpose());
+        // None: not reaped, so the ID is still the group's, for the next kill.
+        self.done = reap.is_some();
+        let reaped = match reap {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(format!("the reap of executor {raw}: {e}")),
+            None => Err(format!(
+                "executor {raw} did not end in {REAP:?} after SIGKILL"
+            )),
+        };
+        killed.and(reaped)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Err(e) = self.end() {
+            let _ = writeln!(std::io::stderr(), "{e}");
+        }
+    }
+}
+
+/// The state of an executor, and an executor whose start no step took, on cases made for each.
+pub async fn fixtures() {
+    states();
+    dropped_start().await;
+}
+
+/// A start of an executor whose future is dropped while the starter runs it: what it started is
+/// killed with its group, and reaped. Cucumber drops no step's future, but the start must not rely
+/// on that.
+async fn dropped_start() {
+    let watchdog = Watchdog::start("a dropped start".into(), Duration::from_secs(60));
+    let begun = watchdog.scenarios().begin("dropped (a.feature:1)".into());
+    let (lister, ended) = (begun.lister(), begun.reaper());
+    let (dropped, gone) = std::sync::mpsc::channel::<()>();
+    let (pid_of, spawned) = std::sync::mpsc::channel::<Pid>();
+    let mut sleep = Command::new("sleep");
+    sleep.arg("600").process_group(0);
+    let mut start = Box::pin(start::started(move || {
+        gone.recv_timeout(Duration::from_secs(30))
+            .expect("the drop");
+        let start = || Group::new(start::spawn(&mut sleep).unwrap(), ended);
+        let group = lister.start(start, |group| Started::Group(group.pid()));
+        pid_of.send(group.pid()).unwrap();
+        group
+    }));
+    // Polled once, which asks for the start, and then dropped.
+    tokio::select! {
+        biased;
+        _ = &mut start => unreachable!("the start waits for the drop"),
+        () = std::future::ready(()) => {}
+    }
+    drop(start);
+    dropped.send(()).unwrap();
+    let pid = spawned.recv_timeout(Duration::from_secs(30));
+    // The starter runs one job at a time, and the job before this one drops what it started. This
+    // waits for that drop even when the start is late, so no panic ends the run before it. The
+    // watchdog bounds the wait: it kills what is listed and exits.
+    start::started(|| ()).await;
+    let pid = pid.expect("the start");
+    let left = waitid(WaitId::Pid(pid), SEEN);
+    if left.is_ok() {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+    assert_eq!(
+        left.err(),
+        Some(Errno::CHILD),
+        "what a start that no step took started is killed and reaped"
+    );
+}
+
 /// The state of an executor, on processes made for it.
-pub fn fixtures() {
+fn states() {
     let spawn = |mut command: Command| start::blocking(move || start::spawn(&mut command).unwrap());
     let mut sleep = Command::new("sleep");
     sleep.arg("600");
@@ -598,11 +726,10 @@ async fn serve(w: &mut Executors, listen: String) {
             w.report(engine)
         );
     }
-    let (data_dir, listed) = (w.data_dir(), w.begun().lister());
+    let (data_dir, lister, ended) = (w.data_dir(), w.begun().lister(), w.begun().reaper());
     let served = start::started(move || {
-        let served = Served::start(&data_dir, &listen);
-        listed(Started::Process(served.pid()));
-        served
+        let start = || Listed::new(Served::start(&data_dir, &listen), ended);
+        lister.start(start, |engine| Started::Process(engine.pid()))
     })
     .await;
     let pid = served.pid();
@@ -733,7 +860,7 @@ async fn started(w: &mut Executors) {
 async fn killed(w: &mut Executors) {
     w.written("pay", 1).await;
     // The executor alone: what it started must stop calling the engine without it.
-    let pid = Pid::from_child(&w.executors[0]);
+    let pid = w.executors[0].pid();
     kill_process(pid, Signal::KILL).unwrap();
     until("killed", || {
         let status = waitid(WaitId::Pid(pid), SEEN).unwrap();
@@ -756,7 +883,7 @@ async fn engine_killed(w: &mut Executors) {
 #[when("the executor is sent SIGTERM and another one starts")]
 async fn terminated(w: &mut Executors) {
     w.written("pay", 1).await;
-    let pid = Pid::from_child(&w.executors[0]);
+    let pid = w.executors[0].pid();
     kill_process(pid, Signal::TERM).unwrap();
     // An end only: on macOS `waitid` gives a stopped child too (`end`).
     let ended = || end(pid);

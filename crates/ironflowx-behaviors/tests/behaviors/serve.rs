@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -82,7 +82,7 @@ impl fmt::Debug for Serve {
 /// process of the runner but the copy of a data directory does (`start`), and the wait for it is
 /// `apart`.
 async fn answered(mut command: Command, what: &'static str) -> Output {
-    let started = start::started(move || answering(&mut command, false)).await;
+    let started = start::started(move || answering(&mut command, Stdio::null())).await;
     let started = started.unwrap();
     apart(move || started.output(what).unwrap()).await
 }

@@ -2,7 +2,7 @@
 //! (README). On macOS std makes a pipe and only then sets close-on-exec on its two ends, so a child
 //! that another thread starts in between holds them, and a reader of the pipe gets no end-of-file
 //! until that child has exited too (#53). The runner makes a pipe only in a start, for the build's
-//! stdout and a command's stdin, so no child starts while one is made. A step that awaits its start
+//! stdout, so no child starts while one is made. A step that awaits its start
 //! holds the thread that runs the scenarios only to ask for it. One that does not await, as each
 //! of `cli.feature` does, holds it for the start too, as it does for the command.
 
