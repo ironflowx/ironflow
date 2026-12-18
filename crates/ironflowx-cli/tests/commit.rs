@@ -475,20 +475,25 @@ fn reftable_in_a_linked_worktree() {
 fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
     // Review round 3's case: no failure of git drops a path. Exit code 128 is git's for an error,
     // and `None` is a git that did not run. Review round 4's: a failure of `show-ref`, and of
-    // `--absolute-git-dir` in a checkout, in which a `.git` is there, here or above.
+    // `--absolute-git-dir` in a checkout, in which a `.git` is there, here or above. A failed
+    // `show-ref` also on a packed branch, where no check of a loose ref's commit stands in for it.
     let (_dir, root) = root();
     let (repo, table, detached) = (root.join("r"), root.join("t"), root.join("d"));
+    let packed = root.join("p");
     must(&root, &["init", "-q", "r"]);
     must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
     must(&root, &["init", "-q", "d"]);
+    must(&root, &["init", "-q", "p"]);
     commit(&repo, "one");
     commit(&table, "one");
     commit(&detached, "one");
+    commit(&packed, "one");
     must(&detached, &["checkout", "-q", "--detach"]);
+    must(&packed, &["pack-refs", "--all"]);
     let below = repo.join("crates");
     std::fs::create_dir(&below).unwrap();
     let error: Option<(i32, &[u8])> = Some((128, b""));
-    let failures: [Failure; 12] = [
+    let failures: [Failure; 14] = [
         (&repo, "--absolute-git-dir", error),
         (&below, "--absolute-git-dir", error),
         (&repo, "--git-common-dir", error),
@@ -500,6 +505,8 @@ fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
         (&table, "--no-recurse", error),
         (&repo, "--hash", error),
         (&repo, "show-ref", error),
+        (&packed, "--hash", error),
+        (&packed, "show-ref", error),
         // git names no commit for the loose ref that the file has just read.
         (&repo, "show-ref", Some((1, b""))),
     ];
