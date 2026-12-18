@@ -619,3 +619,71 @@ fn executor_py_releases_a_claim_read_as_its_stop_was_dropped() {
 fn subject_releases_its_run_on_a_sigterm_a_finalizer_dropped() {
     a_dropped_stop_releases_the_run(SUBJECT[1], "turn");
 }
+
+/// `tests/kit/term_after_main.py`, which sends the subject SIGTERM once its main() is done, and
+/// makes a file as it does.
+const TERM_AFTER_MAIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/term_after_main.py");
+
+/// The subject's exit status, within 5 s, after `refusal` of its claim ends its main() and a
+/// SIGTERM comes where `mode` says.
+fn a_sigterm_once_main_is_done(refusal: OpError, mode: &str) -> ExitStatus {
+    let door = Refusing::serve(refusal);
+    let dir = tempfile::tempdir().unwrap();
+    let sent = dir.path().join("sent");
+    let command = [
+        "python3",
+        TERM_AFTER_MAIN,
+        mode,
+        sent.to_str().unwrap(),
+        SUBJECT[1],
+    ];
+    let mut running = Running::start(&command, &door.url);
+    running.waits_for("claim", || door.claims() >= 1);
+    let status = running.exits_within(Duration::from_secs(5));
+    let status = status.unwrap_or_else(|| panic!("subject.py still runs 5 s after SIGTERM {mode}"));
+    assert!(sent.exists(), "subject.py was sent no SIGTERM {mode}");
+    status
+}
+
+/// A drain ends the subject's claims, and its main() returns. A SIGTERM then, where `mode` says,
+/// has nothing left to stop: the subject exits 0.
+fn subject_exits_0_at_a_sigterm_after_a_drain(mode: &str) {
+    let drain = unavailable("draining", None, Some("engine_stopping"));
+    let status = a_sigterm_once_main_is_done(drain, mode);
+    let what = format!("the drain's refusal, then SIGTERM {mode}");
+    assert_eq!(status.code(), Some(0), "subject.py after {what}: {status}");
+}
+
+/// As main() returns, with main() still on the stack.
+#[test]
+fn subject_exits_0_at_a_sigterm_as_its_main_returns() {
+    subject_exits_0_at_a_sigterm_after_a_drain("--returning");
+}
+
+/// In the module, after main() returned, where Python 3.9 and older can run a handler.
+#[test]
+fn subject_exits_0_at_a_sigterm_after_its_main_returned() {
+    subject_exits_0_at_a_sigterm_after_a_drain("--returned");
+}
+
+/// From a finalizer, once Python, exiting, has put back each signal's default action.
+#[test]
+fn subject_exits_0_at_a_sigterm_as_python_exits() {
+    subject_exits_0_at_a_sigterm_after_a_drain("--exiting");
+}
+
+/// A refusal other than the drain's ends main() by sys.exit(), with exit 1. A SIGTERM as main()
+/// ends that way does not take its place: a Stopping that did would end it with exit 4, by
+/// `term_after_main.py`.
+#[test]
+fn subject_keeps_its_exit_1_at_a_sigterm_as_a_refusal_ends_its_main() {
+    let refusal = OpError {
+        kind: ErrorKind::PermissionDenied,
+        message: "the key lacks the scope".into(),
+        hint: None,
+        reason: None,
+    };
+    let status = a_sigterm_once_main_is_done(refusal, "--returning");
+    let what = "a refusal, then SIGTERM --returning";
+    assert_eq!(status.code(), Some(1), "subject.py after {what}: {status}");
+}
