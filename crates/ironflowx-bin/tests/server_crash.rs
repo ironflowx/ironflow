@@ -2,6 +2,9 @@
 
 #[allow(dead_code)]
 mod children;
+// Foundation's claim after a read that waits for every acknowledged fold.
+#[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/support/claim.rs"]
+mod claim;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
 #[allow(dead_code)]
 #[expect(clippy::disallowed_methods, reason = "`files` is not called here")]
