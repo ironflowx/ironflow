@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
@@ -1642,14 +1642,9 @@ fn the_binary_is_a_copy_of_this_test_binarys_own() {
         "not cargo's file: {}",
         copy.display()
     );
-    assert!(
-        matches!(
-            File::open(dir).unwrap().try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ),
-        "{name}: not held"
-    );
+    assert!(held(dir), "{name}: not held");
     assert_eq!(copy.file_name(), Some(OsStr::new("ironflowx")));
+    assert!(copy.is_file(), "no copy at {}", copy.display());
 }
 
 /// Only `children::binary` names cargo's file: a test that started the binary from there could
@@ -1710,14 +1705,20 @@ fn a_copy_of_a_file_that_does_not_come_fails() {
     children::copied(&built, &copy, Duration::ZERO, || panic!("asked again"));
 }
 
+/// Whether a process holds the lock on `dir`: this open of it cannot take the lock.
+fn held(dir: &Path) -> bool {
+    File::open(dir).is_ok_and(|open| matches!(open.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
 /// A sweep removes each directory that no process holds: the copy of a test binary that has
-/// ended. It keeps a directory a test binary holds, until its lock ends.
+/// ended. It keeps a directory a test binary holds, until its lock ends, and a file that is not a
+/// directory.
 #[test]
 fn a_sweep_removes_only_the_directories_no_process_holds() {
     let copies = tempfile::tempdir().unwrap();
     // Nothing to sweep, nothing to remove: as when this is the first test binary, or another
     // test binary's sweep removed the directory first.
-    children::swept(&copies.path().join("none"), |_| unreachable!());
+    children::swept(&copies.path().join("none"), |_, _| unreachable!());
     children::removed(&copies.path().join("none"));
     let (held, lock) = children::made(copies.path(), |_, _| {});
     // As an ended test binary left it, and as one of the copies named by a process ID before.
@@ -1726,11 +1727,17 @@ fn a_sweep_removes_only_the_directories_no_process_holds() {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
     }
-    children::swept(copies.path(), |_| {});
-    let left = [&held, &ended[0], &ended[1]].map(|dir| dir.exists());
-    assert_eq!(left, [true, false, false], "held, ended, named by an ID");
+    let file = copies.path().join(".DS_Store");
+    std::fs::write(&file, "Finder's").unwrap();
+    children::swept(copies.path(), |_, _| {});
+    let left = [&held, &ended[0], &ended[1], &file].map(|path| path.exists());
+    assert_eq!(
+        left,
+        [true, false, false, true],
+        "held, ended, named by an ID, a file"
+    );
     drop(lock);
-    children::swept(copies.path(), |_| {});
+    children::swept(copies.path(), |_, _| {});
     assert!(
         !held.exists(),
         "a sweep after its lock ended kept {}",
@@ -1745,46 +1752,74 @@ fn a_sweep_holds_the_lock_until_the_removal() {
     let copies = tempfile::tempdir().unwrap();
     let dir = copies.path().join("ended");
     std::fs::create_dir(&dir).unwrap();
-    let mut locks = Vec::new();
-    children::swept(copies.path(), |locked| {
-        locks.push(File::open(locked).unwrap().try_lock());
+    let before = File::open(&dir).unwrap();
+    let mut removed = Vec::new();
+    children::swept(copies.path(), |step, at| {
+        if step == children::Sweep::Removed {
+            removed.push((at.exists(), before.try_lock()));
+        }
     });
     assert!(
-        matches!(locks[..], [Err(std::fs::TryLockError::WouldBlock)]),
-        "{locks:?}"
+        matches!(removed[..], [(false, Err(TryLockError::WouldBlock))]),
+        "the directory there, the lock taken: {removed:?}"
     );
-    assert!(!dir.exists(), "the sweep kept {}", dir.display());
 }
 
-/// `children::made` with `at` run once, at its first `step`: the directories it made first and
-/// last, and the lock of the last.
+/// A sweep that opened a directory keeps the directory made under its name after another sweep
+/// removed it: the lock it then takes is of the directory that is gone.
+#[test]
+fn a_sweep_keeps_a_directory_made_again_under_the_name_it_opened() {
+    let copies = tempfile::tempdir().unwrap();
+    let dir = copies.path().join("reused");
+    std::fs::create_dir(&dir).unwrap();
+    let mut again = None;
+    children::swept(copies.path(), |step, at| {
+        if step == children::Sweep::Opened && again.is_none() {
+            // Another sweep removes it, and a test binary makes a directory under the same name
+            // and holds it.
+            children::removed(at);
+            std::fs::create_dir(at).unwrap();
+            std::fs::write(at.join("ironflowx"), "a copy").unwrap();
+            let lock = File::open(at).unwrap();
+            lock.try_lock().unwrap();
+            again = Some(lock);
+        }
+    });
+    assert!(again.is_some(), "no open of {}", dir.display());
+    assert!(dir.join("ironflowx").exists(), "the sweep removed the copy");
+}
+
+/// `children::made` with `at` run once, at its first `step`: the directories it made, and the
+/// lock of the last, which it gives.
 fn made_with(
     copies: &Path,
     step: children::Step,
     mut at: impl FnMut(&Path),
-) -> (PathBuf, PathBuf, File) {
-    let mut first = None;
+) -> (Vec<PathBuf>, File) {
+    let (mut dirs, mut done) = (Vec::new(), false);
     let (last, lock) = children::made(copies, |now, dir| {
-        if now == step && first.is_none() {
-            first = Some(dir.to_owned());
+        if now == children::Step::Made {
+            dirs.push(dir.to_owned());
+        }
+        if now == step && !done {
+            done = true;
             at(dir);
         }
     });
-    (first.expect("the step"), last, lock)
+    assert_eq!(dirs.last(), Some(&last), "the directory given");
+    (dirs, lock)
 }
 
 /// A directory that a sweep removes before it is open is made again.
 #[test]
 fn a_directory_a_sweep_removes_before_its_open_is_made_again() {
     let copies = tempfile::tempdir().unwrap();
-    let (first, last, _lock) = made_with(copies.path(), children::Step::Made, |_| {
-        children::swept(copies.path(), |_| {});
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Made, |_| {
+        children::swept(copies.path(), |_, _| {});
     });
-    assert_eq!(
-        [first.exists(), last.exists()],
-        [false, true],
-        "first, last"
-    );
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
 }
 
 /// A directory that a sweep locks, removes and lets go between its open and its lock is made
@@ -1792,14 +1827,12 @@ fn a_directory_a_sweep_removes_before_its_open_is_made_again() {
 #[test]
 fn a_directory_a_sweep_removes_before_its_lock_is_made_again() {
     let copies = tempfile::tempdir().unwrap();
-    let (first, last, _lock) = made_with(copies.path(), children::Step::Opened, |_| {
-        children::swept(copies.path(), |_| {});
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Opened, |_| {
+        children::swept(copies.path(), |_, _| {});
     });
-    assert_eq!(
-        [first.exists(), last.exists()],
-        [false, true],
-        "first, last"
-    );
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
 }
 
 /// A directory that a sweep holds at its lock is made again: the sweep removes it.
@@ -1807,16 +1840,17 @@ fn a_directory_a_sweep_removes_before_its_lock_is_made_again() {
 fn a_directory_a_sweep_holds_at_its_lock_is_made_again() {
     let copies = tempfile::tempdir().unwrap();
     let mut sweep = None;
-    let (first, last, _lock) = made_with(copies.path(), children::Step::Opened, |dir| {
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Opened, |dir| {
         let held = File::open(dir).unwrap();
         held.try_lock().unwrap();
         sweep = Some(held);
     });
-    assert_ne!(first, last);
     // The sweep's removal, which ends its lock after.
-    children::removed(&first);
+    children::removed(&dirs[0]);
     drop(sweep);
-    assert!(last.exists(), "{}", last.display());
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
 }
 
 /// D61: `--key-file`, then `IRONFLOWX_KEY`, then none.

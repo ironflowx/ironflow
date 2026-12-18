@@ -79,7 +79,7 @@ pub fn binary() -> &'static Path {
     &COPY
         .get_or_init(|| {
             let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
-            swept(&copies, |_| {});
+            swept(&copies, |_, _| {});
             std::fs::create_dir_all(&copies).unwrap();
             let (dir, held) = made(&copies, |_, _| {});
             let copy = dir.join("ironflowx");
@@ -131,12 +131,13 @@ pub fn made(copies: &Path, mut between: impl FnMut(Step, &Path)) -> (PathBuf, Fi
         }
     }
     panic!(
-        "sweeps removed each of 100 directories made in {}",
+        "no directory made in {} was held after 100 tries: a sweep found each before its lock",
         copies.display()
     );
 }
 
-/// Whether `dir` names the directory `held` has open: not when a sweep has removed it.
+/// Whether `dir` names the directory `held` has open: not when a sweep has removed it, nor when
+/// another directory has its name since.
 fn is_at(held: &File, dir: &Path) -> bool {
     let held = held.metadata().unwrap();
     match std::fs::metadata(dir) {
@@ -165,31 +166,50 @@ pub fn copied(built: &Path, copy: &Path, within: Duration, mut missed: impl FnMu
     }
 }
 
+/// A step of [`swept`] on a directory: a window another process can take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sweep {
+    /// The directory is open, and not locked.
+    Opened,
+    /// The directory is removed, and its lock still held.
+    Removed,
+}
+
 /// Removes, from `copies`, each directory that no process holds ([`made`]): the copies of test
 /// binaries that have ended, whose locks ended with them. It holds a directory's lock until the
 /// directory is removed, so a test binary that opened the directory before locks it only after,
 /// and finds it gone. A process ID plays no part, so a test binary in another PID namespace on
-/// the same file system, as in another container on the same volume, keeps its copy too.
-/// `locked` runs with each directory this has locked, before its removal, for the tests.
-pub fn swept(copies: &Path, mut locked: impl FnMut(&Path)) {
+/// the same file system, as in another container on the same volume, keeps its copy too. An
+/// entry that is not a directory, such as Finder's `.DS_Store`, stays. `at` runs after each
+/// [`Sweep`] step, for the tests.
+pub fn swept(copies: &Path, mut at: impl FnMut(Sweep, &Path)) {
     let entries = match std::fs::read_dir(copies) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => panic!("{}: {e}", copies.display()),
     };
     for entry in entries {
-        let dir = entry.unwrap().path();
+        let entry = entry.unwrap();
+        // Not a directory, or gone since the read: no copy to remove.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
         let held = match File::open(&dir) {
             Ok(held) => held,
             // Another test binary's sweep has removed it.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => panic!("{}: {e}", dir.display()),
         };
+        at(Sweep::Opened, &dir);
         match held.try_lock() {
-            Ok(()) => {
-                locked(&dir);
+            // Only while the path names the directory this has open. Another sweep can have
+            // removed that one after the open, and a test binary made one under the same name.
+            Ok(()) if is_at(&held, &dir) => {
                 removed(&dir);
+                at(Sweep::Removed, &dir);
             }
+            Ok(()) => {}
             // A test binary holds it, or another sweep.
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => panic!("the lock of {}: {e}", dir.display()),
