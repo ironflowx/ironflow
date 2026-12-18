@@ -140,7 +140,7 @@ These runs came before the binary's timer driver ([#81](https://github.com/ironf
 
 ## A call of `executors.feature` that the engine did not answer
 
-For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client of foundation 0.7.0 gave that message for every connection it could not make, or lost before an answer began, and left out the system's error; from 0.7.1 it names the error, as `connection refused` or `address not available` ([foundation#420](https://github.com/ironflowx/foundation/issues/420)). What this section says of the output below was found with 0.7.0's client, and [#97](https://github.com/ironflowx/ironflow/issues/97) brings it up to date. A call that times out says `deadline_exceeded` instead.
+For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-12-10, on one Mac with other work on it, XTR-002 failed at "the run completes" because one `GetRun` failed with `the engine did not answer: unavailable`. The teardown found the engine running both times. The client of foundation 0.7.0 gave that message for every connection it could not make, or lost before an answer began, and left out the system's error. From 0.7.1 the message names that error ([foundation#420](https://github.com/ironflowx/foundation/issues/420)). The two sightings and the proof below were found with 0.7.0's client.
 
 | Sighting | When, in UTC-5 | Cause |
 |---|---|---|
@@ -149,27 +149,34 @@ For [issue #89](https://github.com/ironflowx/ironflow/issues/89): twice on 2026-
 
 **Local ports.** macOS has 16,384 for outgoing connections (49152 to 65535), all programs together, and keeps a closed connection's port for about 30 seconds. The runner made a client, and so a connection, for each call. XTR-002 asks for its run every 100 ms until the killed executor's 60-second lease lapses, which made about 600 of them.
 
-**What holds now.** A failed call still fails its scenario, and its output has what a plain TCP connection to the engine gives right after it: `connected`, the system's error, or `no answer in 5s`. The runner's fixtures check that report at its start, on a port that listens, on one that is closed and, on macOS, on port 0, which fails as a shortage does. Each served engine has one client, which keeps its connection open between calls, and XTR-003's second engine has its own. The runner sends no call again. hyper, under the client, does so by itself if the kept connection had closed before the request was sent.
+**What the message holds.** From foundation 0.7.1 the client's message is `the engine did not answer: ` and then the first error under the failure that the system gave. It names that error by its kind, as Rust's standard library names it, for example `connection refused`, `connection reset` or `address not available`. When the library names no kind for the error's number, the message gives `os error <n>`. It gives only the kind or the number, not the system's text. When the system gave no error under the failure, as when the connection closes after the request with no answer, the message is `the engine did not answer: unavailable`, as before (`a_commit_whose_answer_a_proxy_loses_is_unknown`, in `ironflowx-bin/tests/unknown.rs`). A call that times out says `deadline_exceeded`. Against a closed port, `ironflowx runs get` prints `the engine did not answer: connection refused`. Against port 0, it prints `the engine did not answer: address not available`: on macOS any connection to port 0 fails with errno 49, as a shortage of ports does.
+
+**What holds now.** A failed call still fails its scenario. Its output has the call's error, how long the call took, the longest time its task went without running, and whether the engine runs, with the end of its log. Each served engine has one client, which keeps its connection open between calls, and XTR-003's second engine has its own. The runner sends no call again. hyper, under the client, does so by itself if the kept connection had closed before the request was sent.
+
+**No plain connection after a failed call.** Up to foundation 0.7.0 the client's message left out the system's error. So after a failed call the runner made a plain TCP connection to the engine and printed what it gave: `connected`, the system's error, or `no answer in 5s`. [#97](https://github.com/ironflowx/ironflow/issues/97) removed it, with the fixtures that checked it, for these reasons:
+
+- The failed call's message now names the system's error. It is the error of the connection that failed, at the time it failed. The plain connection was another connection, made after the failure, so a shortage that ended between the two gave `connected`.
+- "Reading the next one" used only one result of the plain connection, errno 49. The call's message now gives that error as `address not available`.
+- `connected` does not show that the engine serves calls: the system completes a connection before the engine accepts it.
 
 **The proof**, by hand on 2026-12-10, on a Mac with Apple silicon and macOS 27. It is not in CI, since it takes every local port of the machine. While XTR-002 waited for its run, a program opened and closed loopback connections until it got errno 49, after about 16,200 of them:
 
 | Code | Result |
 |---|---|
-| The plain connection, and still a client for each call | The next `GetRun` failed with `the engine did not answer: unavailable`, and the output says `Can't assign requested address (os error 49)` |
+| The plain connection, and still a client for each call | The next `GetRun` failed with `the engine did not answer: unavailable`. The plain connection after it gave `Can't assign requested address (os error 49)` |
 | One client for each engine too | XTR-002 passed. The program held the shortage for 10 seconds more, in which 5,359 of its connections failed and 4 opened |
 
-So a shortage gives the failure the sightings had, which does not show that it gave either of them.
+So a shortage gives the failure the sightings had, which does not show that it gave either of them. The proof was not run again with the client of 0.7.1, for the same reason that it is not in CI. That client gives errno 49 in the failed call's own message, as `the engine did not answer: address not available`, which the call against port 0 above shows.
 
 **Reading the next one.** The output now says what both sightings left out, so a failure like them is a new issue, with that output:
 
 | The output shows | Likely cause |
 |---|---|
-| errno 49 on the plain connection | No local port left: look for another program that opens many connections |
+| The failed call's message ends `address not available` | No local port left: look for another program that opens many connections |
+| The failed call's message ends `connection refused` | Nothing listened on the engine's port: read whether the engine runs, and the end of its log |
 | The call's task went over 10 seconds without running | [#11](https://github.com/ironflowx/ironflow/issues/11)'s: the host closed a connection that sent no request in time |
 | The engine has exited | The engine: read the end of its log |
 | None of these | Not known |
-
-The plain connection comes after the failure, so `connected` does not rule out a shortage that has just ended.
 
 **What one client hides.** A fault in how the engine takes connections is not ruled out for the second sighting, and XTR-002 now opens about one connection where it opened 600. The executors still open one for each call, but they send a refused call again, so such a fault would no longer fail the scenario. Nor would #11's stall in most calls: the host sets no limit on a connection that waits for its next request. A suite that passes since this change therefore says little about the second sighting.
 
