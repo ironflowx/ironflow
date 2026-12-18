@@ -1250,6 +1250,7 @@ dependencies = [
  "ironflowx-operations",
  "ironflowx-proto",
  "jsonschema",
+ "libc",
  "prost-reflect",
  "rusqlite",
  "rustix",

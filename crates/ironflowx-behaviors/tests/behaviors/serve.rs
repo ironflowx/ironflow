@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Output};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ use super::binary::{
     CALL, Served, answering, client, command, get, post_json, serve_command, until,
 };
 use super::output::{Audit, Delivery};
-use super::start;
+use super::start::{self, Command, Io};
 use super::wait::{apart, joined, within};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
@@ -82,7 +82,7 @@ impl fmt::Debug for Serve {
 /// process of the runner but the copy of a data directory does (`start`), and the wait for it is
 /// `apart`.
 async fn answered(mut command: Command, what: &'static str) -> Output {
-    let started = start::started(move || answering(&mut command, Stdio::null())).await;
+    let started = start::started(move || answering(&mut command, Io::Null)).await;
     let started = started.unwrap();
     apart(move || started.output(what).unwrap()).await
 }
@@ -1049,12 +1049,9 @@ fn secret_is_absent(w: &mut Serve, secret: String) {
     }
 }
 
-/// The listener is made on the starter thread (`start`). On macOS std sets close-on-exec on a
-/// socket only after it makes it, so an engine that another scenario started meanwhile would hold
-/// the address until it exits.
 #[given("another process listens on the address the engine is given")]
 async fn address_taken(w: &mut Serve) {
-    let listener = start::started(|| TcpListener::bind("127.0.0.1:0").unwrap()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     w.taken = Some(listener);
 }
 

@@ -7,9 +7,8 @@ use std::fs::File;
 use std::io::{self, Read as _, Seek as _, Write as _};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::os::unix::fs::FileExt as _;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +17,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
 use super::output::Audit;
-use super::start;
+use super::start::{self, Command, Io, Process};
 use super::wait::poll;
 use super::watchdog::{Begun, Sleep, Started, Watchdog};
 
@@ -40,7 +39,7 @@ static BINARY: OnceLock<PathBuf> = OnceLock::new();
 /// Builds the binary, as an operator would: Cargo gives a test a binary's path only within its own
 /// package.
 pub fn build() {
-    let mut cargo = Command::new(env!("CARGO"));
+    let mut cargo = std::process::Command::new(env!("CARGO"));
     // Run by cargo, this has the toolchain rustup chose in RUSTUP_TOOLCHAIN. Run alone, as
     // ci/stable.sh runs it, it has not, and rustup would choose again for each rustc by its
     // directory, which for a dependency is outside this repository: the default toolchain.
@@ -55,7 +54,9 @@ pub fn build() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let cargo = start::blocking(move || start::spawn(&mut cargo).unwrap());
+    // std's start, the one whose child can hold a file of the runner's (`start`): it comes before
+    // any engine runs, so no connection to one is open.
+    let cargo = start::blocking(move || cargo.spawn().unwrap());
     let out = cargo.wait_with_output().unwrap();
     assert!(out.status.success(), "ironflowx-bin builds");
     let binary = String::from_utf8(out.stdout)
@@ -111,7 +112,7 @@ pub fn admin_key(data_dir: &Path) -> String {
 
 /// A started `ironflowx serve`, killed when dropped, and what it has logged.
 pub struct Served {
-    child: Child,
+    child: Process,
     stdout: File,
     log: Mutex<Log>,
 }
@@ -158,13 +159,6 @@ impl Log {
     }
 }
 
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 impl Served {
     /// Scans the live engine, then stops it with SIGTERM and checks the entire output and disk.
     pub fn stop(mut self, data_dir: &Path, audit: &Audit) -> String {
@@ -177,7 +171,7 @@ impl Served {
             self.listens().and_then(|url| ready_at(&url).then_some(()))
         });
         audit.directory(data_dir);
-        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+        kill_process(self.child.pid(), Signal::TERM).unwrap();
         let status = until("stopped", || self.exited());
         assert_eq!(status.code(), Some(0));
         self.finished(data_dir, audit)
@@ -242,7 +236,7 @@ impl Served {
         let stdout = tempfile::tempfile().unwrap();
         let stderr = tempfile::tempfile().unwrap();
         command
-            .stdin(Stdio::null())
+            .stdin(Io::Null)
             .stdout(stdout.try_clone().unwrap())
             .stderr(stderr.try_clone().unwrap());
         let child = start::spawn(command).unwrap();
@@ -276,7 +270,7 @@ impl Served {
 
     /// The engine's process, for a signal or a watchdog. It is this `Served`'s to reap.
     pub fn pid(&self) -> Pid {
-        Pid::from_child(&self.child)
+        self.child.pid()
     }
 
     /// Sends the engine SIGKILL and returns: the drop waits for its end.
@@ -336,33 +330,26 @@ pub fn output(mut command: Command, stdin: Option<&[u8]>, what: &str) -> std::io
             let mut file = tempfile::tempfile()?;
             file.write_all(bytes)?;
             file.rewind()?;
-            Stdio::from(file)
+            Io::from(file)
         }
-        None => Stdio::null(),
+        None => Io::Null,
     };
     let started = start::blocking(move || answering(&mut command, stdin))?;
     started.output(what)
 }
 
-/// A command that `answering` started, which `Answering::output` waits for.
+/// A command that `answering` started, which `Answering::output` waits for. One that no `output`
+/// waited for, as when the thread for its wait did not start, is killed and reaped by its
+/// `Process`.
 pub struct Answering {
-    child: Child,
+    child: Process,
     stdout: File,
     stderr: File,
 }
 
-/// Kills and reaps a command no `output` waited for, as when the thread for its wait did not
-/// start. One already reaped gets no signal: std keeps its status, and its ID may be another's.
-impl Drop for Answering {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// What `output` does before its wait: starts `command` with `stdin`, a file or none. It runs on
 /// the starter thread (`start`). For a caller that waits elsewhere.
-pub fn answering(command: &mut Command, stdin: Stdio) -> std::io::Result<Answering> {
+pub fn answering(command: &mut Command, stdin: Io) -> std::io::Result<Answering> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
     command
@@ -436,7 +423,7 @@ fn stdin_file() {
 /// killed the group and taken it off the list: a stop or a drop may reap the engine meanwhile.
 fn anchored(fixture: &Begun, data_dir: &Path) -> (Served, Sleep) {
     let mut cmd = serve_command(data_dir, "127.0.0.1:0");
-    cmd.process_group(0);
+    cmd.own_group();
     let (lister, ended) = (fixture.lister(), fixture.reaper());
     start::blocking(move || {
         let start = || {

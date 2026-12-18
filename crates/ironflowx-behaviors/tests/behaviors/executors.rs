@@ -5,9 +5,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Write as _;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cucumber::gherkin::Scenario;
@@ -29,7 +27,7 @@ use tempfile::TempDir;
 
 use super::binary::{Served, admin_key, client, command, ready_at};
 use super::output::Audit;
-use super::start;
+use super::start::{self, Command, Io, Process};
 use super::wait::{poll, timed, within};
 use super::watchdog::{Begun, Started, Watchdog};
 
@@ -334,8 +332,8 @@ impl Executors {
             .env("XTR_PAY", self.pay)
             // Teardown's SIGKILL leaves the bash executor's scratch directory here.
             .env("TMPDIR", self.dir.path())
-            .process_group(0)
-            .stdin(Stdio::null());
+            .own_group()
+            .stdin(Io::Null);
         let (lister, ended) = (self.begun().lister(), self.begun().reaper());
         let group = start::started(move || {
             let log = File::create(log).unwrap();
@@ -546,14 +544,14 @@ const REAP: Duration = Duration::from_secs(10);
 /// again by the next `end` or the drop. The drop writes what failed to stderr, with no panic: a
 /// panic in a drop while a panic unwinds would abort the runner.
 struct Group {
-    child: Child,
+    child: Process,
     ended: Box<dyn Fn(Started) + Send>,
     /// Whether the executor is reaped, or its reap failed: its ID may then be another process's.
     done: bool,
 }
 
 impl Group {
-    fn new(child: Child, ended: impl Fn(Started) + Send + 'static) -> Self {
+    fn new(child: Process, ended: impl Fn(Started) + Send + 'static) -> Self {
         Self {
             child,
             ended: Box::new(ended),
@@ -563,7 +561,7 @@ impl Group {
 
     /// The executor, which leads its group.
     fn pid(&self) -> Pid {
-        Pid::from_child(&self.child)
+        self.child.pid()
     }
 
     /// Kills the group, takes it off the list and reaps the executor: what failed, if anything.
@@ -620,7 +618,7 @@ async fn dropped_start() {
     let (dropped, gone) = std::sync::mpsc::channel::<()>();
     let (pid_of, spawned) = std::sync::mpsc::channel::<Pid>();
     let mut sleep = Command::new("sleep");
-    sleep.arg("600").process_group(0);
+    sleep.arg("600").own_group();
     let mut start = Box::pin(start::started(move || {
         gone.recv_timeout(Duration::from_secs(30))
             .expect("the drop");
@@ -660,7 +658,7 @@ fn states() {
     let mut sleep = Command::new("sleep");
     sleep.arg("600");
     let mut child = spawn(sleep);
-    let pid = Pid::from_child(&child);
+    let pid = child.pid();
     let late = Duration::from_secs(10);
     assert_eq!(state(pid), "running");
     kill_process(pid, Signal::STOP).unwrap();
@@ -675,7 +673,7 @@ fn states() {
     let mut sh = Command::new("sh");
     sh.args(["-c", "exit 3"]);
     let mut child = spawn(sh);
-    let pid = Pid::from_child(&child);
+    let pid = child.pid();
     let exited = poll(late, || (state(pid) == "exited with 3").then_some(()));
     assert!(exited.is_some(), "{}", state(pid));
     child.wait().unwrap();

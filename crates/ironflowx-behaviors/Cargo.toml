@@ -19,6 +19,8 @@ serde_json.workspace = true
 jsonschema = { version = "0.63.1", default-features = false }
 prost-reflect = "0.16.5"
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+# posix_spawn, for a start whose child holds no file of the runner's but its stdio (`start.rs`).
+libc = "0.2.191"
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 connectrpc = { version = "0.9.1", default-features = false, features = ["client", "json"] }
 cucumber = "0.23.0"
