@@ -16,15 +16,14 @@
 //! A test starts the binary from [`binary`], not from `CARGO_BIN_EXE_ironflowx`.
 
 use std::borrow::BorrowMut;
+use std::fs::{File, TryLockError};
 use std::io::{self, PipeReader, PipeWriter};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-
-use rustix::io::Errno;
-use rustix::process::{Pid, getpid, test_kill_process};
 
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -70,31 +69,81 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 /// is not for that: on macOS each `cargo build`, a no-op too, deletes it and copies it again
 /// (cargo#10196). A start from it while a build in the same target directory, such as a
 /// behaviors run's, had deleted it found no file. The directory holds only the copy, named as
-/// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name. A test
-/// that lowers this process's file size limit calls this first: the copy's writes count.
+/// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name. This
+/// process holds a lock on the directory until it ends ([`made`]), and a sweep by a test binary
+/// after it removes the directory ([`swept`]). A test that lowers this process's file size limit
+/// calls this first: the copy's writes count.
 pub fn binary() -> &'static Path {
-    static COPY: OnceLock<PathBuf> = OnceLock::new();
-    COPY.get_or_init(|| {
-        let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
-        swept(&copies, ended);
-        std::fs::create_dir_all(&copies).unwrap();
-        let copy = made(&copies, std::process::id()).join("ironflowx");
-        let built = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
-        // Under the lock: on Linux a child that started while the copy was open for writing holds
-        // it so until its own exec, and a start from the copy in that time fails (ETXTBSY).
-        alone(|| copied(built, &copy, Duration::from_secs(30), || {}));
-        copy
-    })
+    // With the directory, open: its lock holds while the file is open.
+    static COPY: OnceLock<(PathBuf, File)> = OnceLock::new();
+    &COPY
+        .get_or_init(|| {
+            let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
+            swept(&copies, |_| {});
+            std::fs::create_dir_all(&copies).unwrap();
+            let (dir, held) = made(&copies, |_, _| {});
+            let copy = dir.join("ironflowx");
+            let built = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
+            // Under `alone`: on Linux a child that started while the copy was open for writing
+            // holds it so until its own exec, and a start from the copy in that time fails
+            // (ETXTBSY).
+            alone(|| copied(built, &copy, Duration::from_secs(30), || {}));
+            (copy, held)
+        })
+        .0
 }
 
-/// A new directory in `copies` for the copy of the test binary whose process ID is `id`, named
-/// `<id>-<random>`. A sweep that found an ended process under `id` before this one started read
-/// that one's name, and removes no other.
-pub fn made(copies: &Path, id: u32) -> PathBuf {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("{id}-"))
-        .tempdir_in(copies);
-    dir.unwrap().keep()
+/// A step of [`made`] before its lock: the window a sweep can take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// The directory is made, and not open.
+    Made,
+    /// The directory is open, and not locked.
+    Opened,
+}
+
+/// Makes a new directory in `copies` and locks it. It gives the directory, and the open file that
+/// holds the lock until it is closed, or until this process ends. The lock is `flock`'s, on the
+/// directory itself. A sweep removes only a directory it can lock ([`swept`]), but can find this
+/// one before the lock: then this makes another, at most 100 times. `between` runs after each
+/// [`Step`], for the tests.
+pub fn made(copies: &Path, mut between: impl FnMut(Step, &Path)) -> (PathBuf, File) {
+    for _ in 0..100 {
+        let dir = tempfile::tempdir_in(copies).unwrap().keep();
+        between(Step::Made, &dir);
+        // std opens it close-on-exec in the same call: no child holds the lock after this process.
+        let held = match File::open(&dir) {
+            Ok(held) => held,
+            // A sweep has removed it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("{}: {e}", dir.display()),
+        };
+        between(Step::Opened, &dir);
+        match held.try_lock() {
+            Ok(()) => {}
+            // A sweep holds it, and removes it before it lets it go.
+            Err(TryLockError::WouldBlock) => continue,
+            Err(TryLockError::Error(e)) => panic!("the lock of {}: {e}", dir.display()),
+        }
+        // A sweep that held it before this lock has removed it. No sweep removes it now.
+        if is_at(&held, &dir) {
+            return (dir, held);
+        }
+    }
+    panic!(
+        "sweeps removed each of 100 directories made in {}",
+        copies.display()
+    );
+}
+
+/// Whether `dir` names the directory `held` has open: not when a sweep has removed it.
+fn is_at(held: &File, dir: &Path) -> bool {
+    let held = held.metadata().unwrap();
+    match std::fs::metadata(dir) {
+        Ok(at) => (at.dev(), at.ino()) == (held.dev(), held.ino()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => panic!("{}: {e}", dir.display()),
+    }
 }
 
 /// Copies the file at `built` to `copy`. A build may have deleted that file and not yet made it
@@ -116,32 +165,38 @@ pub fn copied(built: &Path, copy: &Path, within: Duration, mut missed: impl FnMu
     }
 }
 
-/// Removes, from `copies`, the copies of test binaries that have ended, as `ended` says of a
-/// process ID. A directory there is named by its process's ID first ([`made`]): one is removed
-/// when its process has ended, or when it has this process's ID, which an ended process left.
-/// Each name is checked after it is read, so its process had made it and was running before.
-pub fn swept(copies: &Path, mut ended: impl FnMut(Pid) -> bool) {
+/// Removes, from `copies`, each directory that no process holds ([`made`]): the copies of test
+/// binaries that have ended, whose locks ended with them. It holds a directory's lock until the
+/// directory is removed, so a test binary that opened the directory before locks it only after,
+/// and finds it gone. A process ID plays no part, so a test binary in another PID namespace on
+/// the same file system, as in another container on the same volume, keeps its copy too.
+/// `locked` runs with each directory this has locked, before its removal, for the tests.
+pub fn swept(copies: &Path, mut locked: impl FnMut(&Path)) {
     let entries = match std::fs::read_dir(copies) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => panic!("{}: {e}", copies.display()),
     };
-    let this = getpid();
     for entry in entries {
-        let path = entry.unwrap().path();
-        let id = path
-            .file_name()
-            .and_then(|name| name.to_str()?.split('-').next()?.parse().ok());
-        let pid = id.and_then(|id: u32| Pid::from_raw(i32::try_from(id).ok()?));
-        if pid.is_some_and(|pid| pid == this || ended(pid)) {
-            removed(&path);
+        let dir = entry.unwrap().path();
+        let held = match File::open(&dir) {
+            Ok(held) => held,
+            // Another test binary's sweep has removed it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("{}: {e}", dir.display()),
+        };
+        match held.try_lock() {
+            Ok(()) => {
+                locked(&dir);
+                removed(&dir);
+            }
+            // A test binary holds it, or another sweep.
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => panic!("the lock of {}: {e}", dir.display()),
         }
+        // The lock ends here, after the removal.
+        drop(held);
     }
-}
-
-/// Whether no process has the ID `pid`: ESRCH. Another user's process answers EPERM: it runs.
-pub fn ended(pid: Pid) -> bool {
-    test_kill_process(pid) == Err(Errno::SRCH)
 }
 
 /// Removes `dir`, unless another test binary's sweep has removed it already.

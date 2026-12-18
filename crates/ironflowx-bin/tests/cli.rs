@@ -13,10 +13,10 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
@@ -1643,8 +1643,11 @@ fn the_binary_is_a_copy_of_this_test_binarys_own() {
         copy.display()
     );
     assert!(
-        name.starts_with(&format!("{}-", std::process::id())),
-        "{name}"
+        matches!(
+            File::open(dir).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ),
+        "{name}: not held"
     );
     assert_eq!(copy.file_name(), Some(OsStr::new("ironflowx")));
 }
@@ -1707,103 +1710,113 @@ fn a_copy_of_a_file_that_does_not_come_fails() {
     children::copied(&built, &copy, Duration::ZERO, || panic!("asked again"));
 }
 
-/// A sweep removes the copy of a test binary that has ended, and of one that left this test
-/// binary's process ID, but not the copy of one that runs, nor what no process ID names.
+/// A sweep removes each directory that no process holds: the copy of a test binary that has
+/// ended. It keeps a directory a test binary holds, until its lock ends.
 #[test]
-fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
+fn a_sweep_removes_only_the_directories_no_process_holds() {
     let copies = tempfile::tempdir().unwrap();
     // Nothing to sweep, nothing to remove: as when this is the first test binary, or another
     // test binary's sweep removed the directory first.
     children::swept(&copies.path().join("none"), |_| unreachable!());
     children::removed(&copies.path().join("none"));
-    let own = std::process::id();
-    // Other than this process's own ID, whose copy a sweep removes whatever `ended` says.
-    // 2147483648 is past the largest process ID.
-    let (ended, running) = (own + 1, own + 2);
-    let dirs = [
-        format!("{ended}-a"),
-        format!("{own}-b"),
-        format!("{running}-c"),
-        "x-7".into(),
-        "2147483648-d".into(),
-    ]
-    .map(|name| copies.path().join(name));
-    for dir in &dirs {
-        std::fs::create_dir(dir).unwrap();
+    let (held, lock) = children::made(copies.path(), |_, _| {});
+    // As an ended test binary left it, and as one of the copies named by a process ID before.
+    let ended = [copies.path().join("ended"), copies.path().join("4242-a")];
+    for dir in ended.iter().chain([&held]) {
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
     }
-    let ended_pid = i32::try_from(ended).unwrap();
-    children::swept(copies.path(), |pid| pid.as_raw_nonzero().get() == ended_pid);
-    let left = dirs.each_ref().map(|dir| dir.exists());
-    assert_eq!(
-        left,
-        [false, false, true, true, true],
-        "ended, own, running, other, past the largest"
+    children::swept(copies.path(), |_| {});
+    let left = [&held, &ended[0], &ended[1]].map(|dir| dir.exists());
+    assert_eq!(left, [true, false, false], "held, ended, named by an ID");
+    drop(lock);
+    children::swept(copies.path(), |_| {});
+    assert!(
+        !held.exists(),
+        "a sweep after its lock ended kept {}",
+        held.display()
     );
 }
 
-/// A test binary that starts with an ended one's process ID, after a sweep found that one ended
-/// and before the sweep removes its copy, keeps its own copy: its directory has another name.
+/// A sweep holds a directory's lock until it has removed the directory: a test binary that opened
+/// the directory before cannot lock it in that time.
 #[test]
-fn a_copy_made_under_an_ended_ones_id_is_kept() {
+fn a_sweep_holds_the_lock_until_the_removal() {
     let copies = tempfile::tempdir().unwrap();
-    // Other than this process's own ID, whose copy a sweep removes whatever `ended` says.
-    let id = std::process::id() + 1;
-    let old = children::made(copies.path(), id);
-    let mut new = None;
-    children::swept(copies.path(), |pid| {
-        assert_eq!(u32::try_from(pid.as_raw_nonzero().get()), Ok(id));
-        // The first ask is of the ended one: the new one starts as it is answered, and runs when
-        // the sweep reads its copy, if it does.
-        let first = new.is_none();
-        new.get_or_insert_with(|| children::made(copies.path(), id));
-        first
+    let dir = copies.path().join("ended");
+    std::fs::create_dir(&dir).unwrap();
+    let mut locks = Vec::new();
+    children::swept(copies.path(), |locked| {
+        locks.push(File::open(locked).unwrap().try_lock());
     });
-    let new = new.expect("a check of the ended one");
-    assert_eq!([old.exists(), new.exists()], [false, true], "ended, new");
-}
-
-/// A child that is killed and reaped when it is dropped, however its test ends.
-struct Reaped(Child);
-
-impl Drop for Reaped {
-    /// It does not panic, and its wait has an end: a panic here while a panic unwinds would stop
-    /// the whole test binary. A child already reaped answers the kill with `Ok`.
-    fn drop(&mut self) {
-        if let Err(e) = self.0.kill() {
-            eprintln!("the kill of {}: {e}", self.0.id());
-        }
-        let end = Instant::now() + Duration::from_secs(10);
-        while matches!(self.0.try_wait(), Ok(None)) {
-            if Instant::now() >= end {
-                eprintln!("{} still runs 10 s after its kill", self.0.id());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// A process has ended when no process has its ID, and not when another user's process has it.
-#[test]
-fn a_process_has_ended_when_no_process_has_its_id() {
-    // `true`, reaped once it has ended. macOS and Linux give out IDs in turn: a freed one comes
-    // again only after the others.
-    let mut child = Reaped(children::spawn(Command::new("true")).unwrap());
-    let end = Instant::now() + Duration::from_secs(10);
-    while child.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < end, "true still runs 10 s after its start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let reaped = rustix::process::Pid::from_child(&child.0);
-    let parent = rustix::process::getppid().expect("a parent");
-    let init = rustix::process::Pid::from_raw(1).unwrap();
-    let ended = [reaped, rustix::process::getpid(), parent, init].map(children::ended);
-    assert_eq!(
-        ended,
-        [true, false, false, false],
-        "reaped, this, parent, init"
+    assert!(
+        matches!(locks[..], [Err(std::fs::TryLockError::WouldBlock)]),
+        "{locks:?}"
     );
+    assert!(!dir.exists(), "the sweep kept {}", dir.display());
+}
+
+/// `children::made` with `at` run once, at its first `step`: the directories it made first and
+/// last, and the lock of the last.
+fn made_with(
+    copies: &Path,
+    step: children::Step,
+    mut at: impl FnMut(&Path),
+) -> (PathBuf, PathBuf, File) {
+    let mut first = None;
+    let (last, lock) = children::made(copies, |now, dir| {
+        if now == step && first.is_none() {
+            first = Some(dir.to_owned());
+            at(dir);
+        }
+    });
+    (first.expect("the step"), last, lock)
+}
+
+/// A directory that a sweep removes before it is open is made again.
+#[test]
+fn a_directory_a_sweep_removes_before_its_open_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let (first, last, _lock) = made_with(copies.path(), children::Step::Made, |_| {
+        children::swept(copies.path(), |_| {});
+    });
+    assert_eq!(
+        [first.exists(), last.exists()],
+        [false, true],
+        "first, last"
+    );
+}
+
+/// A directory that a sweep locks, removes and lets go between its open and its lock is made
+/// again: the lock comes, on a directory that is gone.
+#[test]
+fn a_directory_a_sweep_removes_before_its_lock_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let (first, last, _lock) = made_with(copies.path(), children::Step::Opened, |_| {
+        children::swept(copies.path(), |_| {});
+    });
+    assert_eq!(
+        [first.exists(), last.exists()],
+        [false, true],
+        "first, last"
+    );
+}
+
+/// A directory that a sweep holds at its lock is made again: the sweep removes it.
+#[test]
+fn a_directory_a_sweep_holds_at_its_lock_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let mut sweep = None;
+    let (first, last, _lock) = made_with(copies.path(), children::Step::Opened, |dir| {
+        let held = File::open(dir).unwrap();
+        held.try_lock().unwrap();
+        sweep = Some(held);
+    });
+    assert_ne!(first, last);
+    // The sweep's removal, which ends its lock after.
+    children::removed(&first);
+    drop(sweep);
+    assert!(last.exists(), "{}", last.display());
 }
 
 /// D61: `--key-file`, then `IRONFLOWX_KEY`, then none.
