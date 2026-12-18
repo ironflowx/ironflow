@@ -288,7 +288,24 @@ fn a_branch_whose_name_is_not_utf8_runs_the_script_at_each_build() {
     let head = run(&repo, &[OsStr::new("symbolic-ref"), OsStr::new("HEAD")]);
     assert_eq!(head.out, b"refs/heads/main\xff\n");
     each_build(&runner(&repo));
-    assert_eq!(commit::commit(&runner(&repo)), Some(commit));
+    assert_eq!(commit::commit(&runner(&repo)), Some(commit.clone()));
+    // In a reftable repository, git can write the name as it is.
+    let table = root.join("t");
+    must(&root, &["init", "-q", "--ref-format=reftable", "t"]);
+    let commit = self::commit(&table, "one");
+    let name = OsStr::from_bytes(b"refs/heads/main\xff");
+    let made = run(
+        &table,
+        &[OsStr::new("update-ref"), name, OsStr::new("HEAD")],
+    );
+    assert!(made.status.success());
+    let head = run(
+        &table,
+        &[OsStr::new("symbolic-ref"), OsStr::new("HEAD"), name],
+    );
+    assert!(head.status.success());
+    each_build(&runner(&table));
+    assert_eq!(commit::commit(&runner(&table)), Some(commit));
 }
 
 #[test]
@@ -331,6 +348,36 @@ fn a_head_that_is_a_symbolic_link_runs_the_script_at_each_build() {
     );
     let meta = std::fs::symlink_metadata(repo.join(".git/HEAD")).unwrap();
     assert!(meta.is_symlink());
+    each_build(&runner(&repo));
+    // A link to a symbolic ref, which a read through the link takes for HEAD's own contents.
+    must(
+        &repo,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    must(
+        &repo,
+        &[
+            "-c",
+            "core.preferSymlinkRefs=true",
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/alias",
+        ],
+    );
+    let meta = std::fs::symlink_metadata(repo.join(".git/HEAD")).unwrap();
+    assert!(meta.is_symlink());
+    each_build(&runner(&repo));
+}
+
+#[test]
+fn a_head_that_names_a_branch_under_a_branch_runs_the_script_at_each_build() {
+    // `refs/heads/main` is a file, so the file system gives an error for the path of `main/x`,
+    // not "not there".
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    commit(&repo, "one");
+    must(&repo, &["symbolic-ref", "HEAD", "refs/heads/main/x"]);
     each_build(&runner(&repo));
 }
 

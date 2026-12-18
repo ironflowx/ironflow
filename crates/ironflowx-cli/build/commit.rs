@@ -45,21 +45,14 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
         };
     };
     let common = dir(git, "--git-common-dir")?.ok_or(EachBuild)?;
-    // The ref at the end of HEAD's symbolic refs, as git follows them. Exit code 1: HEAD is not
-    // symbolic.
-    let end = match git(&["symbolic-ref", "-q", "HEAD"]) {
-        Some((0, out)) => Some(text(&out)?),
-        Some((1, _)) => None,
-        _ => return Err(EachBuild),
-    };
     let format = match git(&["rev-parse", "--show-ref-format"]) {
         Some((0, out)) => text(&out)?,
         _ => return Err(EachBuild),
     };
     let paths = match format.as_str() {
         // A git before 2.45 prints the option back, and reads only the files format.
-        "files" | "--show-ref-format" => files(&own, &common, end)?,
-        "reftable" => reftable(git, &own, &common, end)?,
+        "files" | "--show-ref-format" => files(git, &own, &common)?,
+        "reftable" => reftable(git, &own, &common)?,
         _ => return Err(EachBuild),
     };
     if !paths.iter().all(|path| cargo_names(path)) {
@@ -77,7 +70,7 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
 /// The files format: HEAD and each branch is a file, until `git pack-refs` packs the branch, and
 /// `packed-refs` holds no symbolic ref. So the refs from HEAD end at the first ref that is not
 /// symbolic, or that has no file.
-fn files(own: &str, common: &str, end: Option<String>) -> Result<Vec<String>, EachBuild> {
+fn files(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     let heads = format!("{common}/refs/heads");
     if !std::fs::symlink_metadata(&heads).is_ok_and(|meta| meta.is_dir()) {
         return Err(EachBuild);
@@ -102,7 +95,7 @@ fn files(own: &str, common: &str, end: Option<String>) -> Result<Vec<String>, Ea
             // watches by its target alone, and a move can point the link at an older target.
             Ok(meta) if meta.is_file() => {
                 let next = symbolic(&std::fs::read(&path).map_err(|_| EachBuild)?)?;
-                if name == "HEAD" || cargo_names(&path) {
+                if cargo_names(&path) {
                     paths.push(path);
                 } else {
                     paths.extend([heads.clone(), packed.clone()]);
@@ -123,19 +116,24 @@ fn files(own: &str, common: &str, end: Option<String>) -> Result<Vec<String>, Ea
             None => break,
         }
     }
-    agree(&names, end)?;
+    // git follows the same refs to the ref at their end, or reads HEAD as not symbolic (exit code
+    // 1). The two must agree; they do not for a ref file that git reads in another way than
+    // `symbolic` does.
+    let end = match git(&["symbolic-ref", "-q", "HEAD"]) {
+        Some((0, out)) => Some(text(&out)?),
+        Some((1, _)) => None,
+        _ => return Err(EachBuild),
+    };
+    if names[1..].last() != end.as_ref() {
+        return Err(EachBuild);
+    }
     Ok(paths)
 }
 
 /// The reftable format, which needs git 2.45 or later. Each update of a ref writes the table list
 /// of its stack: the worktree's own for HEAD, the shared one for a branch. An update of any other
 /// ref, a fetch too, writes one of them, and so runs the script again.
-fn reftable(
-    git: Git,
-    own: &str,
-    common: &str,
-    end: Option<String>,
-) -> Result<Vec<String>, EachBuild> {
+fn reftable(git: Git, own: &str, common: &str) -> Result<Vec<String>, EachBuild> {
     let mut names = vec!["HEAD".to_owned()];
     loop {
         let last = &names[names.len() - 1];
@@ -150,25 +148,14 @@ fn reftable(
         }
         names.push(next);
     }
-    agree(&names, end)?;
     Ok(vec![
         format!("{own}/reftable/tables.list"),
         format!("{common}/reftable/tables.list"),
     ])
 }
 
-/// The refs from HEAD must end at the ref that git follows them to, and at HEAD alone if HEAD is
-/// not symbolic. They do not for a ref file that git reads in another way than `symbolic` does.
-fn agree(names: &[String], end: Option<String>) -> Result<(), EachBuild> {
-    if names[1..].last() == end.as_ref() {
-        Ok(())
-    } else {
-        Err(EachBuild)
-    }
-}
-
 /// The ref that a ref file names, if it is symbolic, as git writes it: `ref: <name>` and a line
-/// end. git reads more forms; for those, `agree` fails.
+/// end. git reads more forms; for those, the refs and git's do not agree.
 fn symbolic(bytes: &[u8]) -> Result<Option<String>, EachBuild> {
     let Some(rest) = bytes.strip_prefix(b"ref: ") else {
         return Ok(None);
