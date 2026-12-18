@@ -1647,6 +1647,29 @@ fn the_binary_is_a_copy_of_this_test_binarys_own() {
     assert!(copy.is_file(), "no copy at {}", copy.display());
 }
 
+/// A test binary that a test runs again as its child starts the binary from its parent's copy,
+/// and makes none: the parent holds its copy while the child runs, and a copy of the child's own
+/// would be given up when the child starts the binary in its place. The child writes the path it
+/// would start to the file its parent names.
+#[test]
+fn a_child_test_binary_starts_its_parents_copy() {
+    const CHILD: &str = "IRONFLOWX_TEST_PARENTS_COPY_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        std::fs::write(path, children::binary().as_os_str().as_bytes()).unwrap();
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut child = children::again("a_child_test_binary_starts_its_parents_copy");
+    let out = children::output(child.env(CHILD, file.path())).unwrap();
+    assert!(out.status.success(), "the child: {out:?}");
+    let started = std::fs::read(file.path()).unwrap();
+    assert_eq!(
+        Path::new(OsStr::from_bytes(&started)),
+        children::binary(),
+        "the copy the child starts"
+    );
+}
+
 /// Only `children::binary` names cargo's file: a test that started the binary from there could
 /// find no file while a build made it again. It reads each file under `tests/` for the name as
 /// written, which is in two parts here, so that this file does not hold it; a name made some
@@ -2034,7 +2057,7 @@ fn a_short_write_leaves_only_the_response_prefix() {
     if let Some(path) = std::env::var_os(CHILD) {
         let mut stdout = File::options().write(true).open(path).unwrap();
         stdout.seek(SeekFrom::Start(START)).unwrap();
-        // Its copy first, which the limit would cut short.
+        // The parent's copy. With none named, it makes one, which the limit would cut short.
         children::binary();
         setrlimit(
             Resource::Fsize,
@@ -2077,11 +2100,8 @@ fn a_short_write_leaves_only_the_response_prefix() {
         ("recover", SEED_PREFIX),
     ] {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let mut child = Command::new("/bin/sh");
+        let mut child = children::again("a_short_write_leaves_only_the_response_prefix");
         child
-            .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-write"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "a_short_write_leaves_only_the_response_prefix"])
             .env(CHILD, file.path())
             .env_remove(URL)
             .env_remove(RECOVER);
