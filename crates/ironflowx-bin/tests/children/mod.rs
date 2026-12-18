@@ -70,24 +70,31 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 /// is not for that: on macOS each `cargo build`, a no-op too, deletes it and copies it again
 /// (cargo#10196). A start from it while a build in the same target directory, such as a
 /// behaviors run's, had deleted it found no file. The directory holds only the copy, named as
-/// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name.
+/// cargo names it: a subject with the directory on its `PATH` calls the CLI by that name. A test
+/// that lowers this process's file size limit calls this first: the copy's writes count.
 pub fn binary() -> &'static Path {
     static COPY: OnceLock<PathBuf> = OnceLock::new();
     COPY.get_or_init(|| {
         let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
-        swept(&copies);
+        swept(&copies, ended);
         std::fs::create_dir_all(&copies).unwrap();
-        let dir = copies.join(std::process::id().to_string());
-        std::fs::create_dir(&dir).unwrap();
-        let (built, copy) = (
-            Path::new(env!("CARGO_BIN_EXE_ironflowx")),
-            dir.join("ironflowx"),
-        );
+        let copy = made(&copies, std::process::id()).join("ironflowx");
+        let built = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
         // Under the lock: on Linux a child that started while the copy was open for writing holds
         // it so until its own exec, and a start from the copy in that time fails (ETXTBSY).
         alone(|| copied(built, &copy, Duration::from_secs(30), || {}));
         copy
     })
+}
+
+/// A new directory in `copies` for the copy of the test binary whose process ID is `id`, named
+/// `<id>-<random>`. A sweep that found an ended process under `id` before this one started read
+/// that one's name, and removes no other.
+pub fn made(copies: &Path, id: u32) -> PathBuf {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{id}-"))
+        .tempdir_in(copies);
+    dir.unwrap().keep()
 }
 
 /// Copies the file at `built` to `copy`. A build may have deleted that file and not yet made it
@@ -109,10 +116,11 @@ pub fn copied(built: &Path, copy: &Path, within: Duration, mut missed: impl FnMu
     }
 }
 
-/// Removes, from `copies`, the copies of test binaries that have ended. Each directory there is
-/// named by its process's ID: one whose process does not exist (ESRCH) has ended, and so has the
-/// process that left one with this process's ID.
-pub fn swept(copies: &Path) {
+/// Removes, from `copies`, the copies of test binaries that have ended, as `ended` says of a
+/// process ID. A directory there is named by its process's ID first ([`made`]): one is removed
+/// when its process has ended, or when it has this process's ID, which an ended process left.
+/// Each name is checked after it is read, so its process had made it and was running before.
+pub fn swept(copies: &Path, mut ended: impl FnMut(Pid) -> bool) {
     let entries = match std::fs::read_dir(copies) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
@@ -123,12 +131,17 @@ pub fn swept(copies: &Path) {
         let path = entry.unwrap().path();
         let id = path
             .file_name()
-            .and_then(|name| name.to_str()?.parse().ok());
+            .and_then(|name| name.to_str()?.split('-').next()?.parse().ok());
         let pid = id.and_then(|id: u32| Pid::from_raw(i32::try_from(id).ok()?));
-        if pid.is_some_and(|pid| pid == this || test_kill_process(pid) == Err(Errno::SRCH)) {
+        if pid.is_some_and(|pid| pid == this || ended(pid)) {
             removed(&path);
         }
     }
+}
+
+/// Whether no process has the ID `pid`: ESRCH. Another user's process answers EPERM: it runs.
+pub fn ended(pid: Pid) -> bool {
+    test_kill_process(pid) == Err(Errno::SRCH)
 }
 
 /// Removes `dir`, unless another test binary's sweep has removed it already.

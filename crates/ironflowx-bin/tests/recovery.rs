@@ -178,6 +178,8 @@ fn a_short_probe_write_keeps_its_diagnostic_path_safe() {
 
     const ROOT: &str = "IRONFLOWX_TEST_RECOVERY_SHORT_PROBE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
+        // Its copy first, which the limit would cut short.
+        children::binary();
         setrlimit(
             Resource::Fsize,
             Rlimit {

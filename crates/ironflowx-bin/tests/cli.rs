@@ -1632,16 +1632,27 @@ fn help_is_text() {
 /// Each test starts the binary from this test binary's own copy, which no build deletes.
 #[test]
 fn the_binary_is_a_copy_of_this_test_binarys_own() {
+    let copy = children::binary();
+    let dir = copy.parent().unwrap();
     let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
-    let own = copies
-        .join(std::process::id().to_string())
-        .join("ironflowx");
-    assert_eq!(children::binary(), own, "not cargo's file");
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        dir.parent(),
+        Some(&*copies),
+        "not cargo's file: {}",
+        copy.display()
+    );
+    assert!(
+        name.starts_with(&format!("{}-", std::process::id())),
+        "{name}"
+    );
+    assert_eq!(copy.file_name(), Some(OsStr::new("ironflowx")));
 }
 
 /// Only `children::binary` names cargo's file: a test that started the binary from there could
-/// find no file while a build made it again. The name is in two parts here, so that this file does
-/// not hold it.
+/// find no file while a build made it again. It reads each file under `tests/` for the name as
+/// written, which is in two parts here, so that this file does not hold it; a name made some
+/// other way, or a second use in `children/mod.rs`, it does not see.
 #[test]
 fn only_the_copy_names_cargos_file() {
     let name = concat!("CARGO_BIN_EXE_", "ironflowx");
@@ -1701,28 +1712,65 @@ fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
     let copies = tempfile::tempdir().unwrap();
     // Nothing to sweep, nothing to remove: as when this is the first test binary, or another
     // test binary's sweep removed the directory first.
-    children::swept(&copies.path().join("none"));
+    children::swept(&copies.path().join("none"), |_| unreachable!());
     children::removed(&copies.path().join("none"));
-    let mut child = children::spawn(Command::new("true")).unwrap();
-    child.wait().unwrap();
-    let parent = rustix::process::getppid().expect("a parent");
-    let [ended, own, running, other] = [
-        child.id().to_string(),
-        std::process::id().to_string(),
-        parent.as_raw_nonzero().to_string(),
-        "other".to_owned(),
+    let own = std::process::id();
+    // 2147483648 is past the largest process ID.
+    let dirs = [
+        "7-a".into(),
+        format!("{own}-b"),
+        "8-c".into(),
+        "x-7".into(),
+        "2147483648-d".into(),
     ]
     .map(|name| copies.path().join(name));
-    for dir in [&ended, &own, &running, &other] {
+    for dir in &dirs {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
     }
-    children::swept(copies.path());
-    let left = [&ended, &own, &running, &other].map(|dir| dir.exists());
+    children::swept(copies.path(), |pid| pid.as_raw_nonzero().get() == 7);
+    let left = dirs.each_ref().map(|dir| dir.exists());
     assert_eq!(
         left,
-        [false, false, true, true],
-        "ended, own, running, other"
+        [false, false, true, true, true],
+        "ended, own, running, other, past the largest"
+    );
+}
+
+/// A test binary that starts with an ended one's process ID, after a sweep found that one ended
+/// and before the sweep removes its copy, keeps its own copy: its directory has another name.
+#[test]
+fn a_copy_made_under_an_ended_ones_id_is_kept() {
+    let copies = tempfile::tempdir().unwrap();
+    let old = children::made(copies.path(), 4242);
+    let mut new = None;
+    children::swept(copies.path(), |pid| {
+        assert_eq!(pid.as_raw_nonzero().get(), 4242);
+        // The first ask is of the ended one: the new one starts as it is answered, and runs when
+        // the sweep reads its copy, if it does.
+        let first = new.is_none();
+        new.get_or_insert_with(|| children::made(copies.path(), 4242));
+        first
+    });
+    let new = new.expect("a check of the ended one");
+    assert_eq!([old.exists(), new.exists()], [false, true], "ended, new");
+}
+
+/// A process has ended when no process has its ID, and not when another user's process has it.
+#[test]
+fn a_process_has_ended_when_no_process_has_its_id() {
+    // A shell that prints its own ID, reaped once it has ended. macOS and Linux give out IDs in
+    // turn: a freed one comes again only after the others.
+    let shell = children::output(Command::new("sh").args(["-c", "echo $$"])).unwrap();
+    let id = String::from_utf8(shell.stdout).unwrap();
+    let reaped = rustix::process::Pid::from_raw(id.trim().parse().unwrap()).expect("an ID");
+    let parent = rustix::process::getppid().expect("a parent");
+    let init = rustix::process::Pid::from_raw(1).unwrap();
+    let ended = [reaped, rustix::process::getpid(), parent, init].map(children::ended);
+    assert_eq!(
+        ended,
+        [true, false, false, false],
+        "reaped, this, parent, init"
     );
 }
 
@@ -1907,6 +1955,8 @@ fn a_short_write_leaves_only_the_response_prefix() {
     if let Some(path) = std::env::var_os(CHILD) {
         let mut stdout = File::options().write(true).open(path).unwrap();
         stdout.seek(SeekFrom::Start(START)).unwrap();
+        // Its copy first, which the limit would cut short.
+        children::binary();
         setrlimit(
             Resource::Fsize,
             Rlimit {
