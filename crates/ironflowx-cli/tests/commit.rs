@@ -204,7 +204,7 @@ fn a_cycle_of_symbolic_refs_runs_the_script_at_each_build() {
 #[test]
 fn an_old_git() {
     // Review round 3's case: a git before 2.39 fails for `--no-recurse` with exit code 129, and a
-    // git before 2.45 prints `--show-ref-format` back and exits 0, as git 2.34 and 2.39 do.
+    // git before 2.44 prints `--show-ref-format` back and exits 0, as git 2.34 and 2.39 do.
     let (_dir, root) = root();
     let (repo, table) = (root.join("r"), root.join("t"));
     must(&root, &["init", "-q", "r"]);
@@ -488,7 +488,7 @@ fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
     let below = repo.join("crates");
     std::fs::create_dir(&below).unwrap();
     let error: Option<(i32, &[u8])> = Some((128, b""));
-    let failures: [Failure; 11] = [
+    let failures: [Failure; 12] = [
         (&repo, "--absolute-git-dir", error),
         (&below, "--absolute-git-dir", error),
         (&repo, "--git-common-dir", error),
@@ -500,6 +500,8 @@ fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
         (&table, "--no-recurse", error),
         (&repo, "--hash", error),
         (&repo, "show-ref", error),
+        // git names no commit for the loose ref that the file has just read.
+        (&repo, "show-ref", Some((1, b""))),
     ];
     for (cwd, arg, gives) in failures {
         let real = runner(cwd);
@@ -515,7 +517,10 @@ fn a_git_that_fails_in_a_checkout_runs_the_script_at_each_build() {
 
 #[test]
 fn outside_a_checkout() {
-    let (_dir, root) = root();
+    // Not in the system's temporary directory, which can be in a checkout (review of round 4's
+    // change): no directory from here up may hold a `.git`.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
     let outside = commit::Read {
         commit: None,
         watched: Some(Vec::new()),
@@ -543,6 +548,28 @@ fn a_ref_that_git_holds_locked_runs_the_script_at_each_build() {
     }
     let (head, main) = (path(&git, "HEAD"), path(&git, "refs/heads/main"));
     watching(&at_rest(&repo), &[&head, &main]);
+}
+
+#[test]
+fn a_link_on_the_way_to_a_branch_runs_the_script_at_each_build() {
+    // Review of round 4's change: Cargo dates a path through a link by what the link names now, so
+    // a link that moves to an older directory changes no time that Cargo reads.
+    let (_dir, root) = root();
+    let repo = root.join("r");
+    must(&root, &["init", "-q", "r"]);
+    let one = commit(&repo, "one");
+    must(&repo, &["checkout", "-q", "-b", "t3/side"]);
+    let git = repo.join(".git");
+    for dir in ["refs/heads/t3", "refs/heads", "refs"] {
+        let (real, moved) = (git.join(dir), git.join(format!("{dir}-moved")));
+        std::fs::rename(&real, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &real).unwrap();
+        assert_eq!(each_build(&repo, &runner(&repo)), Some(one.clone()));
+        std::fs::remove_file(&real).unwrap();
+        std::fs::rename(&moved, &real).unwrap();
+    }
+    let (head, side) = (path(&git, "HEAD"), path(&git, "refs/heads/t3/side"));
+    watching(&at_rest(&repo), &[&head, &side]);
 }
 
 #[test]
