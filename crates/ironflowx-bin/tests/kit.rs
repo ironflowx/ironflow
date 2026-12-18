@@ -120,7 +120,7 @@ fn ironflowx(arguments: &[&str]) -> Kit {
 /// The binary's directory comes first on `PATH`, which a subject inherits: `executor.sh` calls
 /// the CLI by name. `programs`, if any, comes next.
 fn ironflowx_with(programs: Option<&Path>, arguments: &[&str]) -> Kit {
-    let binary = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let binary = children::binary();
     let mut paths = vec![binary.parent().expect("a directory").to_owned()];
     paths.extend(programs.map(Path::to_owned));
     paths.extend(std::env::split_paths(
@@ -432,7 +432,7 @@ fn a_signal_to_the_kit_ends_its_subject_too() {
     let subject = r#"echo $$ >"$0.tmp" && mv "$0.tmp" "$0" && exec sleep 600"#;
     // Its output goes to files: a subject that outlived the kit would hold a pipe open.
     let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut command = Command::new(children::binary());
     command
         .args(["kit", "--", "sh", "-c", subject])
         .arg(&pid_file)

@@ -16,6 +16,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
@@ -32,7 +33,7 @@ use serde_json::{Value, json};
 
 /// The CLI, with no variable of ours set.
 fn command(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut command = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("IRONFLOWX_") {
             command.env_remove(name);
@@ -1626,6 +1627,78 @@ fn help_is_text() {
         assert!(!stdout(&out).contains(KEY));
         assert_eq!((out.status.code(), out.stderr), (Some(0), vec![]));
     }
+}
+
+/// Each test starts the binary from this test binary's own copy, which no build deletes.
+#[test]
+fn the_binary_is_a_copy_of_this_test_binarys_own() {
+    let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
+    let own = copies
+        .join(std::process::id().to_string())
+        .join("ironflowx");
+    assert_eq!(children::binary(), own, "not cargo's file");
+}
+
+/// A copy that finds no file asks again, until the file is there: as when a build has deleted it
+/// and not yet made it again. The file comes only after a miss, whole, by a rename.
+#[test]
+fn a_copy_after_a_miss_is_of_the_file_that_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let (built, copy) = (dir.path().join("built"), dir.path().join("copy"));
+    let (missed, misses) = std::sync::mpsc::channel();
+    let (written, file) = (dir.path().join("written"), built.clone());
+    let writer = std::thread::spawn(move || {
+        misses.recv().unwrap();
+        std::fs::write(&written, "the binary").unwrap();
+        std::fs::rename(written, file).unwrap();
+    });
+    // The writer waits for one miss. A send after it has ended finds no receiver.
+    children::copied(&built, &copy, Duration::from_secs(30), || {
+        let _ = missed.send(());
+    });
+    writer.join().unwrap();
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "the binary");
+}
+
+/// A copy of a file that does not come fails at its bound and does not ask again.
+#[test]
+#[should_panic(expected = "the copy of")]
+fn a_copy_of_a_file_that_does_not_come_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (built, copy) = (dir.path().join("built"), dir.path().join("copy"));
+    children::copied(&built, &copy, Duration::ZERO, || panic!("asked again"));
+}
+
+/// A sweep removes the copy of a test binary that has ended, and of one that left this test
+/// binary's process ID, but not the copy of one that runs, nor what no process ID names.
+#[test]
+fn a_sweep_removes_only_the_copies_of_ended_test_binaries() {
+    let copies = tempfile::tempdir().unwrap();
+    // Nothing to sweep, nothing to remove: as when this is the first test binary, or another
+    // test binary's sweep removed the directory first.
+    children::swept(&copies.path().join("none"));
+    children::removed(&copies.path().join("none"));
+    let mut child = children::spawn(Command::new("true")).unwrap();
+    child.wait().unwrap();
+    let parent = rustix::process::getppid().expect("a parent");
+    let [ended, own, running, other] = [
+        child.id().to_string(),
+        std::process::id().to_string(),
+        parent.as_raw_nonzero().to_string(),
+        "other".to_owned(),
+    ]
+    .map(|name| copies.path().join(name));
+    for dir in [&ended, &own, &running, &other] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
+    }
+    children::swept(copies.path());
+    let left = [&ended, &own, &running, &other].map(|dir| dir.exists());
+    assert_eq!(
+        left,
+        [false, false, true, true],
+        "ended, own, running, other"
+    );
 }
 
 /// D61: `--key-file`, then `IRONFLOWX_KEY`, then none.

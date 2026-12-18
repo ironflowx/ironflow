@@ -15,7 +15,7 @@ use ironflowx_proto::{Call, ListKeysRequest, Operations as _};
 use serde_json::{Value, json};
 
 fn recovery(dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut cmd = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"IRONFLOWX_") {
             cmd.env_remove(name);

@@ -77,7 +77,9 @@ pub fn build() -> TempDir {
     // As cargo names it: an executor finds it by that name in its PATH.
     let copy = dir.path().join("ironflowx");
     let to = copy.clone();
-    // On the starter thread, so that no process starts while the copy is open for writing.
+    // On the starter thread, so that no process starts while the copy is open for writing: on Linux
+    // such a child holds it so until its own exec, and a start from the copy in that time fails
+    // (ETXTBSY).
     start::blocking(move || copied(&binary, &to, || {}));
     BINARY.set(copy).expect("built once");
     dir
@@ -85,6 +87,8 @@ pub fn build() -> TempDir {
 
 /// Copies the file at `built` to `copy`. Another run's build may have deleted that file and not yet
 /// copied it again: a copy that finds no file calls `missed` and asks again, for `LATE` at most.
+/// Cargo makes the file whole in one call, by `fclonefileat` on macOS and a hard link elsewhere, so
+/// a copy that opens it copies all of it.
 fn copied(built: &Path, copy: &Path, mut missed: impl FnMut()) {
     let done = poll(LATE, || match std::fs::copy(built, copy) {
         Ok(_) => Some(()),
