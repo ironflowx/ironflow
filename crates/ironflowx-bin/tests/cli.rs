@@ -1759,7 +1759,9 @@ fn a_sweep_removes_only_the_directories_no_process_holds() {
         [true, false, false, true],
         "held, ended, named by an ID, a file"
     );
-    drop(lock);
+    // Under `alone`: a child that another test's thread starts gets a copy of the open file, and
+    // so of its lock, which it holds until its exec. Under `alone` no child is between the two.
+    children::alone(|| drop(lock));
     children::swept(copies.path(), |_, _| {});
     assert!(
         !held.exists(),

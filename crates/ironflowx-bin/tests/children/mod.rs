@@ -128,10 +128,11 @@ pub enum Step {
 }
 
 /// Makes a new directory in `copies` and locks it. It gives the directory, and the open file that
-/// holds the lock until it is closed, or until this process ends. The lock is `flock`'s, on the
-/// directory itself. A sweep removes only a directory it can lock ([`swept`]), but can find this
-/// one before the lock: then this makes another, at most 100 times. `between` runs after each
-/// [`Step`], for the tests.
+/// holds the lock until it is closed, or until this process ends. A child that starts while it is
+/// open has a copy, which holds the lock until the child's exec: a test that closes it and needs
+/// the lock ended closes it under [`alone`]. The lock is `flock`'s, on the directory itself. A
+/// sweep removes only a directory it can lock ([`swept`]), but can find this one before the lock:
+/// then this makes another, at most 100 times. `between` runs after each [`Step`], for the tests.
 pub fn made(copies: &Path, mut between: impl FnMut(Step, &Path)) -> (PathBuf, File) {
     for _ in 0..100 {
         let dir = tempfile::tempdir_in(copies).unwrap().keep();
