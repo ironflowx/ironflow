@@ -73,7 +73,7 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
         Some("reftable") => {
             for dir in [&own, &common] {
                 let tables = format!("{dir}/reftable/tables.list");
-                paths.push(file(&tables)?.ok_or(EachBuild)?);
+                paths.push(file(&tables).ok_or(EachBuild)?);
             }
         }
         Some("files") | None => {
@@ -84,12 +84,12 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
             // A checkout writes HEAD, and a commit the file of the branch, if it has one. A
             // branch with no file is packed or has no commit yet. Its first update makes the
             // file, in a directory that this then changes; a pack or a deletion changes
-            // `packed-refs`. While the branch has no file, an update of another branch in that
-            // directory also runs the script again, and so does each build in a repository with
-            // no `packed-refs`.
-            paths.push(file(&format!("{own}/HEAD"))?.ok_or(EachBuild)?);
+            // `packed-refs`. The directory also stands in for a file that Cargo cannot watch.
+            // While it does, an update of another branch in it also runs the script again, and
+            // so does each build in a repository with no `packed-refs`.
+            paths.push(file(&format!("{own}/HEAD")).ok_or(EachBuild)?);
             for name in &names[1..] {
-                match file(&format!("{common}/{name}"))? {
+                match file(&format!("{common}/{name}")) {
                     Some(path) => paths.push(path),
                     None => {
                         paths.push(directory(&common, name)?);
@@ -109,26 +109,21 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
     Ok(unique)
 }
 
-/// `path`, if it is a file that Cargo can name; `None` if nothing is there, or if Cargo cannot
-/// name it. A symbolic link, as `core.preferSymlinkRefs` makes, has no list: Cargo dates only its
-/// target, which a move can change for an older one.
-fn file(path: &str) -> Result<Option<String>, EachBuild> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(cargo_names(path).then(|| path.to_owned())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => Err(EachBuild),
-    }
+/// `path`, if it is a file that Cargo can name. Not a symbolic link, as `core.preferSymlinkRefs`
+/// makes: Cargo dates a link that it watches by its target alone, and a move can point the link at
+/// an older target. In a directory that it watches, Cargo dates a link by both.
+fn file(path: &str) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && cargo_names(path)).then(|| path.to_owned())
 }
 
 /// The deepest directory on the path of branch `name`'s file that is there and that Cargo can
-/// name, up to `refs/heads`.
+/// name: `refs/heads` at the most.
 fn directory(common: &str, name: &str) -> Result<String, EachBuild> {
-    let heads = Path::new(common).join("refs/heads");
-    let mut dir = Path::new(common).join(name);
-    while dir.pop() && dir.starts_with(&heads) {
-        let path = dir.to_str().ok_or(EachBuild)?;
-        if dir.is_dir() && cargo_names(path) {
-            return Ok(path.to_owned());
+    for (end, _) in name.rmatch_indices('/') {
+        let dir = format!("{common}/{}", &name[..end]);
+        if Path::new(&dir).is_dir() && cargo_names(&dir) {
+            return Ok(dir);
         }
     }
     Err(EachBuild)
