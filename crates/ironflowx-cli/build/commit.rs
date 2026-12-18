@@ -8,8 +8,6 @@
 //! For anything else it gives no list, and the script watches a path that is never there, so that
 //! it runs at each build: a build too many, never an old commit.
 
-use std::path::Path;
-
 /// Runs git with these arguments in the checkout. Its standard output, if it exits 0.
 pub type Git<'a> = &'a dyn Fn(&[&str]) -> Option<Vec<u8>>;
 
@@ -54,7 +52,7 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
         }
     }
     let agree = match line(git, &["symbolic-ref", "-q", "HEAD"])? {
-        Some(end) => names.len() > 1 && names[names.len() - 1] == end,
+        Some(end) => names.last() == Some(&end),
         None => names.len() == 1,
     };
     if !agree
@@ -72,33 +70,35 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
         // them, and so runs the script again.
         Some("reftable") => {
             for dir in [&own, &common] {
-                let tables = format!("{dir}/reftable/tables.list");
-                paths.push(file(&tables).ok_or(EachBuild)?);
+                paths.push(format!("{dir}/reftable/tables.list"));
             }
         }
         Some("files") | None => {
-            let heads = std::fs::symlink_metadata(format!("{common}/refs/heads"));
-            if !heads.is_ok_and(|meta| meta.is_dir()) {
+            let heads = format!("{common}/refs/heads");
+            if !std::fs::symlink_metadata(&heads).is_ok_and(|meta| meta.is_dir()) {
                 return Err(EachBuild);
             }
             // A checkout writes HEAD, and a commit the file of the branch, if it has one. A
-            // branch with no file is packed or has no commit yet. Its first update makes the
-            // file, in a directory that this then changes; a pack or a deletion changes
-            // `packed-refs`. The directory also stands in for a file that Cargo cannot watch.
-            // While it does, an update of another branch in it also runs the script again, and
+            // branch with no file is packed or has no commit yet: its first update makes the
+            // file under `refs/heads`, which this then changes, and a pack or a deletion changes
+            // `packed-refs`. `refs/heads` also stands in for a file whose name Cargo cannot read
+            // back. While it does, an update of any other branch also runs the script again, and
             // so does each build in a repository with no `packed-refs`.
             paths.push(file(&format!("{own}/HEAD")).ok_or(EachBuild)?);
             for name in &names[1..] {
-                match file(&format!("{common}/{name}")) {
+                match file(&format!("{common}/{name}")).filter(|path| cargo_names(path)) {
                     Some(path) => paths.push(path),
                     None => {
-                        paths.push(directory(&common, name)?);
+                        paths.push(heads.clone());
                         paths.push(format!("{common}/packed-refs"));
                     }
                 }
             }
         }
         Some(_) => return Err(EachBuild),
+    }
+    if !paths.iter().all(|path| cargo_names(path)) {
+        return Err(EachBuild);
     }
     let mut unique = Vec::new();
     for path in paths {
@@ -109,30 +109,18 @@ fn list(git: Git) -> Result<Vec<String>, EachBuild> {
     Ok(unique)
 }
 
-/// `path`, if it is a file that Cargo can name. Not a symbolic link, as `core.preferSymlinkRefs`
-/// makes: Cargo dates a link that it watches by its target alone, and a move can point the link at
-/// an older target. In a directory that it watches, Cargo dates a link by both.
+/// `path`, if it is a file. Not a symbolic link, as `core.preferSymlinkRefs` makes: Cargo dates a
+/// link that it watches by its target alone, and a move can point the link at an older target. In
+/// a directory that it watches, Cargo dates a link by both.
 fn file(path: &str) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    (meta.is_file() && cargo_names(path)).then(|| path.to_owned())
-}
-
-/// The deepest directory on the path of branch `name`'s file that is there and that Cargo can
-/// name: `refs/heads` at the most.
-fn directory(common: &str, name: &str) -> Result<String, EachBuild> {
-    for (end, _) in name.rmatch_indices('/') {
-        let dir = format!("{common}/{}", &name[..end]);
-        if Path::new(&dir).is_dir() && cargo_names(&dir) {
-            return Ok(dir);
-        }
-    }
-    Err(EachBuild)
+    meta.is_file().then(|| path.to_owned())
 }
 
 /// Whether Cargo reads `path` back as it is from a `rerun-if-changed` line. Cargo splits the
-/// script's output at each line end, and takes the white space off both ends of each line.
+/// script's output at each line feed, and takes the white space off both ends of each line.
 fn cargo_names(path: &str) -> bool {
-    path.trim() == path && !path.contains(['\n', '\r'])
+    path.trim() == path && !path.contains('\n')
 }
 
 /// What git prints for `args`, less its line end; `None` if git fails. Output that is not UTF-8
