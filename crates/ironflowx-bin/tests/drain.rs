@@ -687,3 +687,44 @@ fn subject_keeps_its_exit_1_at_a_sigterm_as_a_refusal_ends_its_main() {
     let what = "a refusal, then SIGTERM --returning";
     assert_eq!(status.code(), Some(1), "subject.py after {what}: {status}");
 }
+
+/// `tests/kit/term_in_cleanup.py`, which sends `executor.py` SIGTERM as the cleanup of a step with
+/// a deadline reaches a line, and checks what the run is given back with.
+const TERM_IN_CLEANUP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/term_in_cleanup.py");
+
+/// A SIGTERM whose handler raises before `line` of a step's cleanup, or with `--first` before its
+/// first line, cuts the cleanup short. The run is still given back with the step timer stopped and
+/// the code's SIGALRM handler back.
+fn a_sigterm_in_a_steps_cleanup(line: &str) {
+    let door = Granting::serve(begins_with_a_deadline);
+    let command = ["python3", TERM_IN_CLEANUP, line, EXECUTOR_PY[0]];
+    let mut running = Running::start(&command, &door.url);
+    running.waits_for("BeginStep", || door.sent("BeginStep") >= 1);
+    running.exits_0(&format!("the step's BeginStep, then SIGTERM before {line}"));
+    assert_eq!(
+        door.sent("ReleaseRun"),
+        1,
+        "the release, after SIGTERM before {line}"
+    );
+}
+
+/// As the cleanup begins, before either of its calls, where Python 3.9 and older, or a trace
+/// function, can run a handler.
+#[test]
+fn executor_py_gives_the_step_back_after_a_sigterm_as_its_cleanup_begins() {
+    a_sigterm_in_a_steps_cleanup("--first");
+}
+
+/// Before the timer stops, where Python 3.9 and older, or a trace function, can run a handler.
+#[test]
+fn executor_py_stops_the_step_timer_after_a_sigterm_in_its_cleanup() {
+    a_sigterm_in_a_steps_cleanup("signal.setitimer(signal.ITIMER_REAL, 0)");
+}
+
+/// After it, before SIGALRM's handler is given back, where any Python can.
+#[test]
+fn executor_py_gives_sigalrm_back_after_a_sigterm_in_a_steps_cleanup() {
+    a_sigterm_in_a_steps_cleanup(
+        "signal.signal(signal.SIGALRM, signal.SIG_DFL if held[0] is None else held[0])",
+    );
+}
