@@ -32,7 +32,7 @@ use serde_json::Value;
 const ID: &str = "0190b5f0-0000-7000-8000-000000000001";
 
 fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut command = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"IRONFLOWX_") {
             command.env_remove(name);
@@ -575,7 +575,8 @@ fn wait_for(path: &Path) {
 fn under_umask(umask: &str, data_dir: &Path) -> Child {
     let shell = "umask $2; exec \"$0\" serve --listen 127.0.0.1:0 --data-dir \"$1\"";
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", shell, env!("CARGO_BIN_EXE_ironflowx")])
+    cmd.args(["-c", shell])
+        .arg(children::binary())
         .arg(data_dir)
         .arg(umask)
         .stderr(Stdio::null());
@@ -1247,7 +1248,9 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     const ROOT: &str = "IRONFLOWX_TEST_SHORT_PROBE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
-        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail.
+        // Only this child has the limit. At 84 bytes the 85-byte probe write must fail. The
+        // parent's copy first: with none named, it makes one, which the limit would cut short.
+        children::binary();
         let max = getrlimit(Resource::Fsize).maximum;
         setrlimit(
             Resource::Fsize,
@@ -1265,14 +1268,8 @@ fn a_short_probe_write_refuses_before_open_and_removes_the_source() {
 
     let dir = private();
     // Ignore SIGXFSZ so the write reports EFBIG and the host can clean up.
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_short_probe_write_refuses_before_open_and_removes_the_source",
-        ])
-        .env(ROOT, dir.path());
+    let mut cmd = children::again("a_short_probe_write_refuses_before_open_and_removes_the_source");
+    cmd.env(ROOT, dir.path());
     let out = children::output(cmd).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");

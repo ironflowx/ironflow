@@ -339,7 +339,7 @@ async fn the_cli_prints_event_data_as_it_was_sent() {
     let addr = serve(engine.clone()).await;
     let files = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+        let mut command = Command::new(children::binary());
         command
             .args(args)
             .current_dir(files.path())
@@ -505,7 +505,7 @@ async fn a_key_made_with_execute_holds_it_alone() {
     let admin = minted.unwrap().expose().to_owned();
     let addr = serve(Arc::new(engine)).await;
     let run = |key: &str, args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+        let mut command = Command::new(children::binary());
         command
             .args(args)
             .env("IRONFLOWX_URL", format!("http://{addr}"))

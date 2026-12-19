@@ -8,14 +8,15 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{CREATED, KEY, Recording, event, event_page, serving, whoami};
 use ironflowx_core::{Address, ContentType, ErrorKind, Scope, Timestamp};
@@ -32,7 +33,7 @@ use serde_json::{Value, json};
 
 /// The CLI, with no variable of ours set.
 fn command(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut command = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("IRONFLOWX_") {
             command.env_remove(name);
@@ -1628,6 +1629,255 @@ fn help_is_text() {
     }
 }
 
+/// Each test starts the binary from this test binary's own copy, which no build deletes.
+#[test]
+fn the_binary_is_a_copy_of_this_test_binarys_own() {
+    let copy = children::binary();
+    let dir = copy.parent().unwrap();
+    let copies = Path::new(env!("CARGO_TARGET_TMPDIR")).join("binaries");
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        dir.parent(),
+        Some(&*copies),
+        "not cargo's file: {}",
+        copy.display()
+    );
+    assert!(held(dir), "{name}: not held");
+    assert_eq!(copy.file_name(), Some(OsStr::new("ironflowx")));
+    assert!(copy.is_file(), "no copy at {}", copy.display());
+}
+
+/// A test binary that a test runs again as its child starts the binary from its parent's copy,
+/// and makes none: the parent holds its copy while the child runs, and a copy of the child's own
+/// would be given up when the child starts the binary in its place. The child writes the path it
+/// would start to the file its parent names.
+#[test]
+fn a_child_test_binary_starts_its_parents_copy() {
+    const CHILD: &str = "IRONFLOWX_TEST_PARENTS_COPY_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        std::fs::write(path, children::binary().as_os_str().as_bytes()).unwrap();
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut child = children::again("a_child_test_binary_starts_its_parents_copy");
+    let out = children::output(child.env(CHILD, file.path())).unwrap();
+    assert!(out.status.success(), "the child: {out:?}");
+    let started = std::fs::read(file.path()).unwrap();
+    assert_eq!(
+        Path::new(OsStr::from_bytes(&started)),
+        children::binary(),
+        "the copy the child starts"
+    );
+}
+
+/// Only `children::binary` names cargo's file: a test that started the binary from there could
+/// find no file while a build made it again. It reads each file under `tests/` for the name as
+/// written, which is in two parts here, so that this file does not hold it; a name made some
+/// other way, or a second use in `children/mod.rs`, it does not see.
+#[test]
+fn only_the_copy_names_cargos_file() {
+    let name = concat!("CARGO_BIN_EXE_", "ironflowx");
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (mut naming, mut dirs) = (Vec::new(), vec![tests.clone()]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(name)) {
+                naming.push(path.strip_prefix(&tests).unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        naming,
+        [Path::new("children/mod.rs")],
+        "files that name {name}"
+    );
+}
+
+/// A copy that finds no file asks again, until the file is there: as when a build has deleted it
+/// and not yet made it again. The file comes only after a miss, whole, by a rename.
+#[test]
+fn a_copy_after_a_miss_is_of_the_file_that_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let (built, copy) = (dir.path().join("built"), dir.path().join("copy"));
+    let (missed, misses) = std::sync::mpsc::channel();
+    let (written, file) = (dir.path().join("written"), built.clone());
+    let writer = std::thread::spawn(move || {
+        misses.recv().expect("a miss before the copy ended");
+        std::fs::write(&written, "the binary").unwrap();
+        std::fs::rename(written, file).unwrap();
+    });
+    // The writer waits for one miss. A send after it has ended finds no receiver.
+    children::copied(&built, &copy, Duration::from_secs(30), || {
+        let _ = missed.send(());
+    });
+    // A copy that ended with no miss leaves the writer no miss to wait for.
+    drop(missed);
+    writer.join().unwrap();
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "the binary");
+}
+
+/// A copy of a file that does not come fails at its bound and does not ask again.
+#[test]
+#[should_panic(expected = "the copy of")]
+fn a_copy_of_a_file_that_does_not_come_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (built, copy) = (dir.path().join("built"), dir.path().join("copy"));
+    children::copied(&built, &copy, Duration::ZERO, || panic!("asked again"));
+}
+
+/// Whether a process holds the lock on `dir`: this open of it cannot take the lock.
+fn held(dir: &Path) -> bool {
+    File::open(dir).is_ok_and(|open| matches!(open.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// A sweep removes each directory that no process holds: the copy of a test binary that has
+/// ended. It keeps a directory a test binary holds, until its lock ends, and a file that is not a
+/// directory.
+#[test]
+fn a_sweep_removes_only_the_directories_no_process_holds() {
+    let copies = tempfile::tempdir().unwrap();
+    // Nothing to sweep, nothing to remove: as when this is the first test binary, or another
+    // test binary's sweep removed the directory first.
+    children::swept(&copies.path().join("none"), |_, _| unreachable!());
+    children::removed(&copies.path().join("none"));
+    let (held, lock) = children::made(copies.path(), |_, _| {});
+    // As an ended test binary left it, and as one of the copies named by a process ID before.
+    let ended = [copies.path().join("ended"), copies.path().join("4242-a")];
+    for dir in ended.iter().chain([&held]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("ironflowx"), "a copy").unwrap();
+    }
+    let file = copies.path().join(".DS_Store");
+    std::fs::write(&file, "Finder's").unwrap();
+    children::swept(copies.path(), |_, _| {});
+    let left = [&held, &ended[0], &ended[1], &file].map(|path| path.exists());
+    assert_eq!(
+        left,
+        [true, false, false, true],
+        "held, ended, named by an ID, a file"
+    );
+    // Under `alone`: a child that another test's thread starts gets a copy of the open file, and
+    // so of its lock, which it holds until its exec. Under `alone` no child is between the two.
+    children::alone(|| drop(lock));
+    children::swept(copies.path(), |_, _| {});
+    assert!(
+        !held.exists(),
+        "a sweep after its lock ended kept {}",
+        held.display()
+    );
+}
+
+/// A sweep holds a directory's lock until it has removed the directory: a test binary that opened
+/// the directory before cannot lock it in that time.
+#[test]
+fn a_sweep_holds_the_lock_until_the_removal() {
+    let copies = tempfile::tempdir().unwrap();
+    let dir = copies.path().join("ended");
+    std::fs::create_dir(&dir).unwrap();
+    let before = File::open(&dir).unwrap();
+    let mut removed = Vec::new();
+    children::swept(copies.path(), |step, at| {
+        if step == children::Sweep::Removed {
+            removed.push((at.exists(), before.try_lock()));
+        }
+    });
+    assert!(
+        matches!(removed[..], [(false, Err(TryLockError::WouldBlock))]),
+        "the directory there, the lock taken: {removed:?}"
+    );
+}
+
+/// A sweep that opened a directory keeps the directory made under its name after another sweep
+/// removed it: the lock it then takes is of the directory that is gone.
+#[test]
+fn a_sweep_keeps_a_directory_made_again_under_the_name_it_opened() {
+    let copies = tempfile::tempdir().unwrap();
+    let dir = copies.path().join("reused");
+    std::fs::create_dir(&dir).unwrap();
+    let mut again = None;
+    children::swept(copies.path(), |step, at| {
+        if step == children::Sweep::Opened && again.is_none() {
+            // Another sweep removes it, and a test binary makes a directory under the same name
+            // and holds it.
+            children::removed(at);
+            std::fs::create_dir(at).unwrap();
+            std::fs::write(at.join("ironflowx"), "a copy").unwrap();
+            let lock = File::open(at).unwrap();
+            lock.try_lock().unwrap();
+            again = Some(lock);
+        }
+    });
+    assert!(again.is_some(), "no open of {}", dir.display());
+    assert!(dir.join("ironflowx").exists(), "the sweep removed the copy");
+}
+
+/// `children::made` with `at` run once, at its first `step`: the directories it made, and the
+/// lock of the last, which it gives.
+fn made_with(
+    copies: &Path,
+    step: children::Step,
+    mut at: impl FnMut(&Path),
+) -> (Vec<PathBuf>, File) {
+    let (mut dirs, mut done) = (Vec::new(), false);
+    let (last, lock) = children::made(copies, |now, dir| {
+        if now == children::Step::Made {
+            dirs.push(dir.to_owned());
+        }
+        if now == step && !done {
+            done = true;
+            at(dir);
+        }
+    });
+    assert_eq!(dirs.last(), Some(&last), "the directory given");
+    (dirs, lock)
+}
+
+/// A directory that a sweep removes before it is open is made again.
+#[test]
+fn a_directory_a_sweep_removes_before_its_open_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Made, |_| {
+        children::swept(copies.path(), |_, _| {});
+    });
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
+}
+
+/// A directory that a sweep locks, removes and lets go between its open and its lock is made
+/// again: the lock comes, on a directory that is gone.
+#[test]
+fn a_directory_a_sweep_removes_before_its_lock_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Opened, |_| {
+        children::swept(copies.path(), |_, _| {});
+    });
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
+}
+
+/// A directory that a sweep holds at its lock is made again: the sweep removes it.
+#[test]
+fn a_directory_a_sweep_holds_at_its_lock_is_made_again() {
+    let copies = tempfile::tempdir().unwrap();
+    let mut sweep = None;
+    let (dirs, _lock) = made_with(copies.path(), children::Step::Opened, |dir| {
+        let held = File::open(dir).unwrap();
+        held.try_lock().unwrap();
+        sweep = Some(held);
+    });
+    // The sweep's removal, which ends its lock after.
+    children::removed(&dirs[0]);
+    drop(sweep);
+    let last = &dirs[dirs.len() - 1];
+    assert_eq!(dirs.len(), 2, "the directories made");
+    assert!(held(last), "{} not held", last.display());
+}
+
 /// D61: `--key-file`, then `IRONFLOWX_KEY`, then none.
 #[test]
 fn the_key_is_the_one_given_and_no_other() {
@@ -1809,6 +2059,8 @@ fn a_short_write_leaves_only_the_response_prefix() {
     if let Some(path) = std::env::var_os(CHILD) {
         let mut stdout = File::options().write(true).open(path).unwrap();
         stdout.seek(SeekFrom::Start(START)).unwrap();
+        // The parent's copy. With none named, it makes one, which the limit would cut short.
+        children::binary();
         setrlimit(
             Resource::Fsize,
             Rlimit {
@@ -1850,11 +2102,8 @@ fn a_short_write_leaves_only_the_response_prefix() {
         ("recover", SEED_PREFIX),
     ] {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let mut child = Command::new("/bin/sh");
+        let mut child = children::again("a_short_write_leaves_only_the_response_prefix");
         child
-            .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-write"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "a_short_write_leaves_only_the_response_prefix"])
             .env(CHILD, file.path())
             .env_remove(URL)
             .env_remove(RECOVER);

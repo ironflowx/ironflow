@@ -14,7 +14,6 @@ mod common;
 
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,7 +57,7 @@ impl Running {
     /// The same, with `env` beside what a kit subject is given.
     fn start_with(subject: &[&str], url: &str, env: &[(&str, &str)]) -> Self {
         // `executor.sh` calls the CLI by name.
-        let binary = Path::new(env!("CARGO_BIN_EXE_ironflowx"));
+        let binary = children::binary();
         let mut paths = vec![binary.parent().expect("a directory").to_owned()];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
