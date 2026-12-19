@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::panic::resume_unwind;
-use std::process::{Child, Command, ExitStatus};
+use std::process::ExitStatus;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
@@ -18,7 +18,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, kill_process, kill_process_group, waitid};
 
 use super::executors::SEEN;
-use super::start;
+use super::start::{self, Command, Process};
 use super::wait::poll;
 
 /// A process a scenario started, to kill if its run is failed.
@@ -285,7 +285,7 @@ const REAP: Duration = Duration::from_secs(10);
 /// that fails, or a `sleep` that does not end, is written to stderr, with no panic: a panic in a
 /// drop while a panic unwinds would abort the runner.
 pub struct Sleep {
-    child: Child,
+    child: Process,
     group: Pid,
     ended: Box<dyn Fn(Started) + Send>,
     /// Its exit status once reaped, or how the reap failed: either way its ID may then be
@@ -298,9 +298,9 @@ impl Sleep {
     /// It must run on the starter thread.
     pub fn start(ended: impl Fn(Started) + Send + 'static) -> Self {
         let mut sleep = Command::new("sleep");
-        sleep.arg("600").process_group(0);
+        sleep.arg("600").own_group();
         let child = start::spawn(&mut sleep).unwrap();
-        let group = Pid::from_child(&child);
+        let group = child.pid();
         Self::new(child, group, ended)
     }
 
@@ -308,15 +308,12 @@ impl Sleep {
     /// `ended` takes the group off the list of. It must run on the starter thread.
     pub fn join(leader: Pid, stderr: File, ended: impl Fn(Started) + Send + 'static) -> Self {
         let mut sleep = Command::new("sleep");
-        sleep
-            .arg("600")
-            .process_group(leader.as_raw_nonzero().get())
-            .stderr(stderr);
+        sleep.arg("600").join_group(leader).stderr(stderr);
         let child = start::spawn(&mut sleep).unwrap();
         Self::new(child, leader, ended)
     }
 
-    fn new(child: Child, group: Pid, ended: impl Fn(Started) + Send + 'static) -> Self {
+    fn new(child: Process, group: Pid, ended: impl Fn(Started) + Send + 'static) -> Self {
         Self {
             child,
             group,
@@ -333,7 +330,7 @@ impl Sleep {
     /// Whether the `sleep` is seen to have ended, and is not reaped: `None` if `waitid` fails. On
     /// macOS `waitid` gives a stopped child too, which is no end.
     fn seen_ended(&self) -> Option<bool> {
-        let pid = Pid::from_child(&self.child);
+        let pid = self.child.pid();
         let seen = waitid(WaitId::Pid(pid), SEEN).ok()?;
         Some(seen.is_some_and(|status| status.exited() || status.killed() || status.dumped()))
     }

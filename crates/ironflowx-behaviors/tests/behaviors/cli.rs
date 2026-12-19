@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use cucumber::gherkin::Step;
 use cucumber::writer::Stats as _;
@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 use super::binary::{Served, command, output, serve_command};
 use super::output::{Audit, Delivery};
-use super::start;
+use super::start::{self, Command};
 
 /// How many scenarios run, an outline once per example, so no example goes unnoticed.
 pub const RUNS: usize = 22;
