@@ -5,15 +5,16 @@
 #[allow(dead_code)]
 mod children;
 
-use std::io::Read as _;
+use std::fs::{File, TryLockError};
+use std::io::{self, Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
 /// Each scenario, in the kit's order, with the `docs/protocol.md` anchor it checks and how what
@@ -266,10 +267,69 @@ fn a_subject_that_does_not_exit_0_on_sigterm_is_noted_on_stderr() {
     );
 }
 
+/// How long a loaded machine may take to do what takes a moment on an idle one: the kit to start
+/// its subject, or to end. The kit took up to 8.9 s to start its subject beside eight other runs
+/// of this test binary, where it takes 0.1 s alone.
+const LOADED: Duration = Duration::from_secs(60);
+
+/// A process the test started, which ends with the test, a panic included (foundation's
+/// `CODING_STANDARDS.md`, "A test's processes end with it"). Dropped, it sends the process
+/// `signal`, then SIGKILL if it has not exited within 10 s, and reaps it. It does not panic there,
+/// and each of its waits has an end: it writes to stderr a kill that fails or a process that does
+/// not end.
+struct Guard {
+    child: Child,
+    /// What ends it: SIGKILL, or SIGTERM for the kit, which ends its subjects first.
+    signal: Signal,
+}
+
+impl Guard {
+    fn new(child: Child, signal: Signal) -> Self {
+        Self { child, signal }
+    }
+
+    /// Its exit status, if it exits within `bound`.
+    fn exits_within(&mut self, bound: Duration) -> Option<ExitStatus> {
+        let late = Instant::now() + bound;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < late => std::thread::sleep(Duration::from_millis(10)),
+                _ => return None,
+            }
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // A failure here leaves the process to the SIGKILL, which reports its own.
+        let _ = kill_process(Pid::from_child(&self.child), self.signal);
+        if self.exits_within(Duration::from_secs(10)).is_some() {
+            return;
+        }
+        let killed = self.child.kill();
+        let ended = self.exits_within(Duration::from_secs(10)).is_some();
+        if killed.is_err() || !ended {
+            let id = self.child.id();
+            let _ = writeln!(io::stderr(), "process {id} did not end: {killed:?}");
+        }
+    }
+}
+
 /// The status of `python3 <arguments>`, a Python executor and what runs it, after a SIGTERM once
-/// it has sent its claim. The engine here never answers. It must exit within 5 s of the signal.
-fn stopped_in_a_claim(arguments: &[&str]) -> ExitStatus {
+/// it has sent its claim and, if `waiting` names a file, once that file exists. The engine here
+/// never answers. It must exit within 5 s of the signal.
+fn stopped_in_a_claim(arguments: &[&str], waiting: Option<&Path>) -> ExitStatus {
+    // Each executor gives up a call after 60 s of silence, which also ends its wait. A SIGTERM up
+    // to 55 s after the start leaves the 5 s that follow it to the SIGTERM alone: every wait
+    // before it ends by then.
+    let late = Instant::now() + Duration::from_secs(55);
     let engine = TcpListener::bind("127.0.0.1:0").unwrap();
+    engine.set_nonblocking(true).unwrap();
     let mut command = Command::new("python3");
     command
         .args(arguments)
@@ -280,33 +340,67 @@ fn stopped_in_a_claim(arguments: &[&str]) -> ExitStatus {
         .env("IRONFLOWX_KEY", "key")
         .env("IRONFLOWX_FUNCTIONS", "kit@v1")
         .stdin(Stdio::null());
-    let mut child = children::spawn(command).unwrap();
-    let (mut claim, _) = engine.accept().unwrap();
+    let mut child = Guard::new(children::spawn(command).unwrap(), Signal::KILL);
+    let mut runs_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        while !done() {
+            if let Some(status) = child.child.try_wait().unwrap() {
+                panic!("{arguments:?} exited with {status} before {what}");
+            }
+            assert!(Instant::now() < late, "{arguments:?}: no {what} in 55 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut claim = None;
+    runs_until("claim", &mut || {
+        claim = match engine.accept() {
+            Ok(accepted) => Some(accepted),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            Err(e) => panic!("the engine's accept: {e}"),
+        };
+        claim.is_some()
+    });
+    let (mut claim, _) = claim.unwrap();
+    // macOS, as BSD does, gives an accepted socket the listener's O_NONBLOCK.
+    claim.set_nonblocking(false).unwrap();
+    // At least a moment: 0 is no timeout to set_read_timeout.
+    let left = late.saturating_duration_since(Instant::now());
+    let left = left.max(Duration::from_millis(1));
+    claim.set_read_timeout(Some(left)).unwrap();
     assert_ne!(claim.read(&mut [0; 1024]).unwrap(), 0);
-    // It has sent its claim, so its SIGTERM handler is set. 300 ms usually lets it begin to wait
-    // for the answer, which the lost-wake tests need, but no event shows that it has begun.
-    std::thread::sleep(Duration::from_millis(300));
-    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-    let late = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if Instant::now() > late {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{arguments:?} did not exit within 5 s of SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // It has sent its claim, so its SIGTERM handler is set.
+    if let Some(waiting) = waiting {
+        runs_until("wait for the claim's answer", &mut || waiting.exists());
     }
+    // Taken before the signal, so a pause of the test between the two counts against the 5 s.
+    let sent = Instant::now();
+    // A pause of the test can come between the last check and here.
+    assert!(
+        sent < late,
+        "{arguments:?}: SIGTERM more than 55 s after the start"
+    );
+    kill_process(Pid::from_child(&child.child), Signal::TERM).unwrap();
+    let status = child.exits_within(Duration::from_secs(5).saturating_sub(sent.elapsed()));
+    let status =
+        status.unwrap_or_else(|| panic!("{arguments:?} did not exit within 5 s of SIGTERM"));
+    // A pause can also come between the exit and the look at it: seen later, it could be one by
+    // the executor's own timeout.
+    let seen = sent.elapsed();
+    assert!(
+        seen < Duration::from_secs(5),
+        "{arguments:?}: its exit was seen {seen:?} after SIGTERM"
+    );
+    status
 }
 
 /// SIGTERM can land just before the claim's wait begins, and interrupt nothing. A Python executor
 /// that only raises from its handler then exits when the claim is answered, up to 20 seconds late.
-/// `lost_wake.py` makes that certain.
+/// `lost_wake.py` makes that certain, and says when the wait has begun.
 fn a_sigterm_that_interrupts_nothing_still_ends_the_claim(executor: &str) {
     let lost_wake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/lost_wake.py");
-    let status = stopped_in_a_claim(&[lost_wake, executor]);
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = dir.path().join("waiting");
+    let arguments = [lost_wake, waiting.to_str().unwrap(), executor];
+    let status = stopped_in_a_claim(&arguments, Some(&waiting));
     assert_eq!(status.code(), Some(0), "{executor}: {status}");
 }
 
@@ -321,9 +415,9 @@ fn a_sigterm_that_interrupts_nothing_still_ends_the_subjects_claim() {
 #[test]
 fn the_subjects_timer_does_not_end_it_as_python_exits() {
     let slow_exit = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/kit/slow_exit.py");
-    let status = stopped_in_a_claim(&[slow_exit, SUBJECT]);
+    let status = stopped_in_a_claim(&[slow_exit, SUBJECT], None);
     assert_eq!(status.code(), Some(0), "{status}");
-    let status = stopped_in_a_claim(&[slow_exit, SUBJECT, "--broken"]);
+    let status = stopped_in_a_claim(&[slow_exit, SUBJECT, "--broken"], None);
     assert_eq!(status.code(), Some(1), "--broken: {status}");
 }
 
@@ -422,40 +516,156 @@ fn a_subject_that_cannot_start_and_a_bad_command_line_are_usage_errors() {
     }
 }
 
+/// The subject of `a_signal_to_the_kit_ends_its_subject_too`, which never claims. It is one process
+/// and no child of the test, which sees whether it runs without its PID: that is not the test's to
+/// use once the kit has reaped it. The kit's stderr, its subject's stdout and stderr too, is a file
+/// the test locks before the kit starts. A lock belongs to an open file, which a child shares from
+/// its start (flock(2)): it is held while the kit or its subject runs. The subject runs while the
+/// test holds `alive` locked, so it ends with the test, however the kit and the test end. Dropped,
+/// this unlocks `alive`, waits up to `LOADED` for the subject to end, and writes to stderr a
+/// subject that does not, with the PID it gave, or a look at the lock that fails. It does not kill
+/// the subject: that PID is not the test's to use, and once the subject has ended, another process
+/// can have it.
+struct Subject {
+    alive: File,
+    err: PathBuf,
+    started: PathBuf,
+}
+
+impl Subject {
+    /// The subject, for `python3 -c`, with the directory as its argument. It makes `started`, with
+    /// its PID, once it has seen that its stderr is the file the test locked, which the kit, given
+    /// no path, cannot open again, and that the test holds `alive` locked.
+    const SCRIPT: &str = r#"
+import fcntl, os, sys, time
+err = os.stat(os.path.join(sys.argv[1], "err"))
+if os.fstat(2)[1:3] != err[1:3]:
+    sys.exit("the subject's stderr is not the kit's")
+alive = open(os.path.join(sys.argv[1], "alive"))
+started = os.path.join(sys.argv[1], "started")
+while True:
+    try:
+        fcntl.flock(alive, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if not os.path.exists(started):
+            with open(started + ".new", "w") as pid:
+                pid.write(str(os.getpid()))
+            os.rename(started + ".new", started)
+        time.sleep(0.1)
+"#;
+
+    /// It, and the kit's stderr, locked. Only the kit's command may hold that file: a copy of it
+    /// kept here would hold the lock once the kit and its subject end.
+    fn new(dir: &Path) -> (Self, File) {
+        let alive = File::create(dir.join("alive")).unwrap();
+        alive.lock().unwrap();
+        let err = dir.join("err");
+        let stderr = File::create(&err).unwrap();
+        stderr.lock().unwrap();
+        let started = dir.join("started");
+        (
+            Self {
+                alive,
+                err,
+                started,
+            },
+            stderr,
+        )
+    }
+
+    /// Whether the kit or its subject runs. A shared lock needs only a file open to read, on every
+    /// filesystem.
+    fn runs(&self) -> io::Result<bool> {
+        match File::open(&self.err)?.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl Drop for Subject {
+    fn drop(&mut self) {
+        let _ = self.alive.unlock();
+        let late = Instant::now() + LOADED;
+        loop {
+            let message = match self.runs() {
+                Ok(false) => return,
+                Ok(true) if Instant::now() < late => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Ok(true) => {
+                    let pid = std::fs::read_to_string(&self.started).unwrap_or_default();
+                    format!(
+                        "the kit's subject, which gave the PID {pid:?}, did not end in {LOADED:?}"
+                    )
+                }
+                Err(e) => format!("the test cannot see whether the kit's subject ends: {e}"),
+            };
+            let _ = writeln!(io::stderr(), "{message}");
+            return;
+        }
+    }
+}
+
 /// A subject is the leader of its own process group, so a signal to the kit's does not reach
 /// it: the kit ends it.
 #[test]
 fn a_signal_to_the_kit_ends_its_subject_too() {
     let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
-    // A subject that says which process it is, then never claims.
-    let subject = r#"echo $$ >"$0.tmp" && mv "$0.tmp" "$0" && exec sleep 600"#;
+    let (subject, stderr) = Subject::new(dir.path());
     // Its output goes to files: a subject that outlived the kit would hold a pipe open.
-    let (out, err) = (dir.path().join("out"), dir.path().join("err"));
+    let out = dir.path().join("out");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
     command
-        .args(["kit", "--", "sh", "-c", subject])
-        .arg(&pid_file)
+        .args(["kit", "--", "python3", "-c", Subject::SCRIPT])
+        .arg(dir.path())
         .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&out).unwrap())
-        .stderr(std::fs::File::create(&err).unwrap());
-    let mut kit = children::spawn(command).unwrap();
-    let late = Instant::now() + Duration::from_secs(10);
-    let subject = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-            break Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        .stdout(File::create(&out).unwrap())
+        .stderr(stderr);
+    let mut kit = Guard::new(children::spawn(command).unwrap(), Signal::TERM);
+    // The kit holds its stderr until it exits. The lock is free a moment before the exit can be
+    // seen; where it reads free while the kit runs on, a child does not share it, as on Linux's
+    // NFS, and the test cannot see the subject.
+    if !subject.runs().unwrap() {
+        let status = kit.exits_within(LOADED);
+        let stderr = std::fs::read_to_string(&subject.err).unwrap();
+        match status {
+            Some(status) => {
+                panic!("the kit exited with {status} before its subject started: {stderr}")
+            }
+            None => panic!(
+                "file locks in {} do not pass to a child",
+                dir.path().display()
+            ),
         }
-        assert!(Instant::now() < late, "the subject did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    kill_process(Pid::from_child(&kit), Signal::TERM).unwrap();
-    let status = kit.wait().unwrap();
-    let outlived = test_kill_process(subject).is_ok();
-    if outlived {
-        kill_process(subject, Signal::KILL).unwrap();
     }
-    assert!(!outlived, "the subject outlived the kit");
-    let stderr = std::fs::read_to_string(&err).unwrap();
+    let late = Instant::now() + LOADED;
+    while !subject.started.exists() {
+        if let Some(status) = kit.child.try_wait().unwrap() {
+            let stderr = std::fs::read_to_string(&subject.err).unwrap();
+            panic!("the kit exited with {status} before its subject started: {stderr}");
+        }
+        // A subject that fails before it starts writes why to the kit's stderr, and the kit can
+        // run on.
+        if Instant::now() >= late {
+            let stderr = std::fs::read_to_string(&subject.err).unwrap();
+            panic!("the subject did not start in {LOADED:?}: {stderr}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill_process(Pid::from_child(&kit.child), Signal::TERM).unwrap();
+    let status = kit.exits_within(LOADED);
+    let status = status.unwrap_or_else(|| panic!("the kit ran on {LOADED:?} after SIGTERM"));
+    assert!(!subject.runs().unwrap(), "the subject outlived the kit");
+    let stderr = std::fs::read_to_string(&subject.err).unwrap();
+    // The subject writes nothing: a traceback is an error of its own, which ended it, not the kit.
+    assert!(
+        !stderr.contains("Traceback"),
+        "the subject failed on its own: {stderr}"
+    );
     assert_eq!(status.code(), Some(8), "{stderr}");
     let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
     let message = "a signal stopped the kit before every scenario ran";
