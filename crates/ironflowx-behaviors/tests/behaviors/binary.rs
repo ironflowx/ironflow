@@ -14,13 +14,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ironflowx_proto::Client;
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
 use super::output::Audit;
 use super::start;
 use super::wait::poll;
-use super::watchdog::{Begun, Started, Watchdog};
+use super::watchdog::{Begun, Sleep, Started, Watchdog};
 
 const LATE: Duration = Duration::from_secs(30);
 
@@ -269,6 +269,11 @@ impl Served {
         self.lines(|lines| lines.join("\n"))
     }
 
+    /// The file the engine writes its stderr to, for another process to hold.
+    pub fn stderr(&self) -> File {
+        self.log.lock().unwrap().file.try_clone().unwrap()
+    }
+
     /// The engine's process, for a signal or a watchdog. It is this `Served`'s to reap.
     pub fn pid(&self) -> Pid {
         Pid::from_child(&self.child)
@@ -323,14 +328,19 @@ fn listening(line: &str) -> Option<String> {
 /// What `command` writes and how it exits, as `Command::output` gives them, but through files and
 /// within `ANSWER`: no pipe for another process to hold (`Log`), and no wait without an end. One
 /// that outlasts it is killed, and fails the wait as `what`, which names no argument of it: one
-/// may be a secret. `stdin` is what it reads, from a pipe; with none, it reads nothing. It starts
-/// on the starter thread, and this thread waits for it.
+/// may be a secret. `stdin` is what it reads, from a file too; with none, it reads nothing. It
+/// starts on the starter thread, and this thread waits for it.
 pub fn output(mut command: Command, stdin: Option<&[u8]>, what: &str) -> std::io::Result<Output> {
-    let piped = stdin.is_some();
-    let mut started = start::blocking(move || answering(&mut command, piped))?;
-    if let Some(stdin) = stdin {
-        started.give(stdin);
-    }
+    let stdin = match stdin {
+        Some(bytes) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(bytes)?;
+            file.rewind()?;
+            Stdio::from(file)
+        }
+        None => Stdio::null(),
+    };
+    let started = start::blocking(move || answering(&mut command, stdin))?;
     started.output(what)
 }
 
@@ -350,14 +360,13 @@ impl Drop for Answering {
     }
 }
 
-/// What `output` does before its wait: starts `command`, with a pipe for its stdin if `piped`, and
-/// else none. It runs on the starter thread (`start`), which makes that pipe: std makes one in a
-/// start. For a caller that waits elsewhere.
-pub fn answering(command: &mut Command, piped: bool) -> std::io::Result<Answering> {
+/// What `output` does before its wait: starts `command` with `stdin`, a file or none. It runs on
+/// the starter thread (`start`). For a caller that waits elsewhere.
+pub fn answering(command: &mut Command, stdin: Stdio) -> std::io::Result<Answering> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
     command
-        .stdin(if piped { Stdio::piped() } else { Stdio::null() })
+        .stdin(stdin)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
     let child = start::spawn(command)?;
@@ -369,13 +378,6 @@ pub fn answering(command: &mut Command, piped: bool) -> std::io::Result<Answerin
 }
 
 impl Answering {
-    /// Writes `stdin` to the pipe `answering` made, and closes it. Each end of it is close-on-exec
-    /// by now, so this can be on any thread.
-    pub fn give(&mut self, stdin: &[u8]) {
-        // One that reads none of it can end first.
-        let _ = self.child.stdin.take().expect("a pipe").write_all(stdin);
-    }
-
     /// The rest of `output`: the wait, within `ANSWER`, and what the command wrote.
     pub fn output(mut self, what: &str) -> std::io::Result<Output> {
         let Some(status) = poll(ANSWER, || self.child.try_wait().transpose()) else {
@@ -403,9 +405,11 @@ pub fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
     poll(LATE, f).unwrap_or_else(|| panic!("not {what} in time"))
 }
 
-/// A started engine on cases made for it, under a watchdog: a stop that waited for another
-/// process is failed by it, and not left to hang the run.
+/// A command that reads a file, and a started engine on cases made for it, under a watchdog: a stop
+/// that waited for another process is failed by it, and not left to hang the run. The command has a
+/// bound of its own, `ANSWER`, so it runs before the watchdog starts.
 pub fn fixtures() {
+    stdin_file();
     let what = "the fixtures of a started engine";
     let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
     let scenarios = watchdog.scenarios();
@@ -414,44 +418,62 @@ pub fn fixtures() {
     gone_engine(&scenarios.begin("the report of an engine that is gone".into()));
 }
 
-/// Stops an engine whose stderr another process still holds once it has exited: a `sleep` its
-/// shell started first, in its process group. A child another thread starts while std makes a
-/// pipe is such a process on macOS (`Log`). The stop must not wait for it.
+/// What a command is given to read, it reads from a file: the runner makes no pipe for it, which a
+/// child that another thread starts meanwhile could hold (`Log`). Perl's `-f STDIN` asks `fstat`
+/// of fd 0. A shell's `[ -f /dev/stdin ]` looks the path up instead: on macOS at a load average of
+/// 130 to 230, it failed for a file in 4 of 40000 starts of a probe, and `fstat` in none of 40000.
+fn stdin_file() {
+    let mut perl = unset("perl");
+    perl.args(["-e", "exit 1 unless -f STDIN; print <STDIN>"]);
+    let out = output(perl, Some(b"given"), "the read of a file").unwrap();
+    assert!(out.status.success(), "stdin is a file: {out:?}");
+    assert_eq!(out.stdout, b"given", "what it read");
+}
+
+/// An engine that serves `data_dir`, in a process group of its own, and a `sleep` in that group
+/// that holds the engine's stderr. The group is on `fixture`'s list from its start. The `sleep` is
+/// this process's child and a `Sleep`, so the group's ID stays the fixture's until the `Sleep` has
+/// killed the group and taken it off the list: a stop or a drop may reap the engine meanwhile.
+fn anchored(fixture: &Begun, data_dir: &Path) -> (Served, Sleep) {
+    let mut cmd = serve_command(data_dir, "127.0.0.1:0");
+    cmd.process_group(0);
+    let (lister, ended) = (fixture.lister(), fixture.reaper());
+    start::blocking(move || {
+        let start = || {
+            let served = Served::start_command(&mut cmd);
+            let held = Sleep::join(served.pid(), served.stderr(), ended);
+            (served, held)
+        };
+        lister.start(start, |(_, held)| Started::Group(held.group()))
+    })
+}
+
+/// Stops an engine whose stderr another process still holds once it has exited: a `sleep` in its
+/// process group (`anchored`). A child another thread starts while std makes a pipe is such a
+/// process on macOS (`Log`). The stop must not wait for it.
 fn held_stderr(fixture: &Begun) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
-    let mut cmd = unset("sh");
-    cmd.args(["-c", r#"sleep 600 & exec "$@""#, "sh"])
-        .arg(binary())
-        .args(serve_args(&data_dir, "127.0.0.1:0"))
-        .process_group(0);
-    let served = start::blocking(move || Served::start_command(&mut cmd));
-    let group = served.pid();
-    fixture.started(Started::Group(group));
+    let (served, held) = anchored(fixture, &data_dir);
     served.ready();
     let mut audit = Audit::default();
     audit.file_key(&admin_key(&data_dir));
     served.stop(&data_dir, &audit);
-    // The sleep, which the stop left running: the group is still its own.
-    fixture.ended(Started::Group(group));
-    kill_process_group(group, Signal::KILL).expect("the sleep outlives the engine");
+    assert!(held.runs(), "the sleep outlives the engine");
 }
 
 /// An engine that is gone before its stop says how it went, and what it logged last.
 fn gone_engine(fixture: &Begun) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
-    let started = data_dir.clone();
-    let mut served = start::blocking(move || Served::start(&started, "127.0.0.1:0"));
-    fixture.started(Started::Process(served.pid()));
+    let (mut served, _held) = anchored(fixture, &data_dir);
     served.ready();
     // The log's end is in the report, so it is searched for the key the engine published.
     let mut audit = Audit::default();
     audit.file_key(&admin_key(&data_dir));
     assert_eq!(served.gone(&audit), None, "a live engine");
     kill_process(served.pid(), Signal::KILL).unwrap();
-    // `gone` reaps it.
-    fixture.ended(Started::Process(served.pid()));
+    // `gone` reaps it. Its group stays on the list, and the group's ID the fixture's (`anchored`).
     let gone = until("gone", || served.gone(&audit));
     let (how, log) = gone.split_once('\n').expect("a log");
     assert_eq!(
