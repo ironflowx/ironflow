@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, block_in_place};
 
+use super::claim::claim_after_fold;
 use super::runs::{Data, Executors, FUNCTION, POINTS, WAIT, get_run, journal, replays};
 use super::{Process, call, expect_answer};
 
@@ -98,7 +99,8 @@ impl Door {
         expect_answer(started, "start").run_id
     }
 
-    /// Claims a run of `function` that is due, under the lease `seconds`.
+    /// Claims a run of `function` that is due, under the lease `seconds`, after a read that waits
+    /// for every acknowledged fold, as `runs`' `claim` does (#100).
     async fn claim(self, (function, seconds): (String, u32)) -> Lease {
         let request = ClaimRunRequest {
             functions: vec![format!("{function}@v1")],
@@ -106,7 +108,8 @@ impl Door {
             wait_seconds: Some(0),
             ..Default::default()
         };
-        let claim = self.client().claim_run(self.auth(), request).await;
+        let (client, auth) = (self.client(), self.auth());
+        let claim = claim_after_fold(client, auth, None, auth, request).await;
         expect_answer(claim, "claim").expect("a run is due").lease
     }
 

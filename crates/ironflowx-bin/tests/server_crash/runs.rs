@@ -24,6 +24,7 @@ use ironflowx_proto::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::claim::claim_after_fold;
 use super::process::Output;
 use super::{Process, call, children, expect_answer, process};
 
@@ -355,6 +356,9 @@ async fn journals(
     journals
 }
 
+/// Waits until the read store holds every write acknowledged so far, then claims a due run of the
+/// pair `code`, if there is one, with no wait of its own. A claim reads the store as it is, and a
+/// start can answer before its run is folded (#100).
 async fn claim(client: &Client, auth: &Call, code: &str) -> Option<Lease> {
     let request = ClaimRunRequest {
         functions: vec![format!("{FUNCTION}@{code}")],
@@ -362,8 +366,8 @@ async fn claim(client: &Client, auth: &Call, code: &str) -> Option<Lease> {
         wait_seconds: Some(0),
         ..Default::default()
     };
-    let claim = expect_answer(client.claim_run(auth, request).await, "claim");
-    claim.map(|claim| claim.lease)
+    let claim = claim_after_fold(client, auth, None, auth, request).await;
+    expect_answer(claim, "claim").map(|claim| claim.lease)
 }
 
 async fn begin(
