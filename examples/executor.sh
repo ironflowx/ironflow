@@ -291,9 +291,10 @@ stop_turn() {
 # with every process under it, and `step_overdue` ends the turn. From before the work starts until
 # the step's fate is known, `$tmp/deadline.LEASE` holds the deadline and the line that says that
 # the step timed out, for `said_refusal`. A variable that is local here or in `step` hides FILE's
-# own of that name from the work, hence the prefixes.
+# own of that name from the work, hence the prefixes. With no deadline, `step_left` is empty, not
+# unset: under `set -u`, bash 5 stops at a local that has no value, and macOS's bash 3.2 does not.
 step_work() {
-  local step_deadline step_left step_pid step_timer step_code
+  local step_deadline step_left='' step_pid step_timer step_code
   # The deadline in seconds since 1970.
   step_deadline=$(jq -r '.run.timeout_at // empty | capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$")
     | (.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber)' <<<"$answer")
