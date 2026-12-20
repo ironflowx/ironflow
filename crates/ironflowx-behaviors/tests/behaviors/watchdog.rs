@@ -276,14 +276,18 @@ impl Lister {
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// How long a `Sleep` waits for it to end after SIGKILL.
-const REAP: Duration = Duration::from_secs(10);
+pub const REAP: Duration = Duration::from_secs(10);
 
-/// A fixture's `sleep 600`, this process's child, in a process group on its scenario's list. It is
-/// a guard, and only it reaps the `sleep`: it kills the group, takes it off the list, and only then
-/// reaps, within `REAP`, however the fixture ends. Until the `sleep` is reaped, no other group
-/// takes the group's ID, even once the group's leader is another process that was reaped. A kill
-/// that fails, or a `sleep` that does not end, is written to stderr, with no panic: a panic in a
-/// drop while a panic unwinds would abort the runner.
+/// How long a `Sleep`'s `sleep` runs: longer than the fixtures that hold one, which their bounds
+/// check (`FIXTURES` in `binary.rs`).
+pub const SLEEP: Duration = Duration::from_secs(600);
+
+/// A fixture's `sleep` of `SLEEP`, this process's child, in a process group on its scenario's
+/// list. It is a guard, and only it reaps the `sleep`: it kills the group, takes it off the list,
+/// and only then reaps, within `REAP`, however the fixture ends. Until the `sleep` is reaped, no
+/// other group takes the group's ID, even once the group's leader is another process that was
+/// reaped. A kill that fails, or a `sleep` that does not end, is written to stderr, with no panic:
+/// a panic in a drop while a panic unwinds would abort the runner.
 pub struct Sleep {
     child: Process,
     group: Pid,
@@ -298,7 +302,7 @@ impl Sleep {
     /// It must run on the starter thread.
     pub fn start(ended: impl Fn(Started) + Send + 'static) -> Self {
         let mut sleep = Command::new("sleep");
-        sleep.arg("600").own_group();
+        sleep.arg(SLEEP.as_secs().to_string()).own_group();
         let child = start::spawn(&mut sleep).unwrap();
         let group = child.pid();
         Self::new(child, group, ended)
@@ -308,7 +312,10 @@ impl Sleep {
     /// `ended` takes the group off the list of. It must run on the starter thread.
     pub fn join(leader: Pid, stderr: File, ended: impl Fn(Started) + Send + 'static) -> Self {
         let mut sleep = Command::new("sleep");
-        sleep.arg("600").join_group(leader).stderr(stderr);
+        sleep
+            .arg(SLEEP.as_secs().to_string())
+            .join_group(leader)
+            .stderr(stderr);
         let child = start::spawn(&mut sleep).unwrap();
         Self::new(child, leader, ended)
     }
