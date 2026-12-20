@@ -288,16 +288,22 @@ stop_turn() {
 
 # Performs a step's work, "$@": its output in `$tmp/step`, its stderr in `$tmp/stderr`, its exit
 # status returned. At the step's deadline, if the answer to its begin names one, the work is ended,
-# with every process under it, and `step_overdue` ends the turn. A variable that is local here or in
-# `step` hides FILE's own of that name from the work, hence the prefixes.
+# with every process under it, and `step_overdue` ends the turn. From before the work starts until
+# the step's fate is known, `$tmp/deadline.LEASE` holds the deadline and the line that says that
+# the step timed out, for `said_refusal`. A variable that is local here or in `step` hides FILE's
+# own of that name from the work, hence the prefixes.
 step_work() {
-  local step_left step_pid step_timer step_code
-  # Seconds to the deadline, by this machine's clock: the engine decides when the step has timed
-  # out, so a fast clock only ends the work early.
-  step_left=$(jq -r '.run.timeout_at // empty | capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$")
-    | (.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber) - now
-    | if . < 0 then 0 else . end' <<<"$answer")
+  local step_deadline step_left step_pid step_timer step_code
+  # The deadline in seconds since 1970.
+  step_deadline=$(jq -r '.run.timeout_at // empty | capture("^(?<s>[^.Z]+)(?<f>[.][0-9]+)?Z$")
+    | (.s + "Z" | fromdateiso8601) + ("0" + (.f // "") | tonumber)' <<<"$answer")
   rm -f "$tmp/overdue"
+  if [ -n "$step_deadline" ]; then
+    printf '%s\n' "$step_deadline" "timeout: step $position, $step_name" >"$tmp/deadline.$lease"
+    # Seconds to the deadline, by this machine's clock: the engine decides when the step has timed
+    # out, so a fast clock only ends the work early.
+    step_left=$(jq -nr --argjson d "$step_deadline" '$d - now | if . < 0 then 0 else . end')
+  fi
   # A subshell, so that a step that calls `exit` still has its outcome recorded.
   # `<&0` is the step's own stdin: bash gives a command in the background an empty one otherwise.
   ("$@") <&0 >"$tmp/step" 2>"$tmp/stderr" &
@@ -319,6 +325,8 @@ step_work() {
       wait "$step_timer"
       step_overdue
     fi
+    # The work ended before the step timed out.
+    : >"$tmp/deadline.$lease"
     stop_tree "$step_timer"
     wait "$step_timer" 2>/dev/null
   fi
@@ -331,6 +339,8 @@ step_work() {
 # renewed until the engine says that the execution is over.
 step_overdue() {
   log "timeout: step $position, $step_name"
+  # Said: `said_refusal` does not say it again.
+  : >"$tmp/deadline.$lease"
   while :; do
     must executions heartbeat --leases "$lease"
     if jq -e '.results[0].error' >/dev/null <<<"$answer"; then
@@ -440,20 +450,41 @@ perform() {
   wait "$pid"
 }
 
-# Renews the lease until a renewal is refused, which stops the turn ($3) and its step.
+# Renews lease $1 until a renewal is refused, which stops the turn ($3) and its step. Each answer
+# goes to `$tmp/beat.LEASE` before anything else, by builtins: the main loop reads it once the turn
+# has ended, also when this was stopped before it went on. An error in it stops the turn, after
+# `$tmp/refused.LEASE` holds the time this read it.
 heartbeat() {
+  local at
   while sleep "$2"; do
     call executions heartbeat --leases "$1" || {
       log "refused: $message"
       kill "$3" 2>/dev/null
       return
     }
-    if jq -e '.results[0].error' >/dev/null <<<"$answer"; then
-      log "$(jq -r '.results[0].error | "\(.kind): \(.message)"' <<<"$answer")"
+    printf '%s\n' "$answer" >"$tmp/beat.$1"
+    at=$(jq -r 'if .results[0].error then now else empty end' <<<"$answer")
+    if [ -n "$at" ]; then
+      printf '%s\n' "$at" >"$tmp/refused.$1"
       kill "$3" 2>/dev/null
       return
     fi
   done
+}
+
+# Logs the error in the heartbeat's last answer, once the turn and its heartbeat have ended, so
+# that no line of the turn comes after it. Before it, the line in `$tmp/deadline.LEASE`, if the
+# heartbeat read the error at or after that deadline: the step timed out, and the turn was stopped
+# before `step_overdue` said so.
+said_refusal() {
+  local at deadline line
+  if [ -s "$tmp/refused.$lease" ] && read -r at <"$tmp/refused.$lease" &&
+    [ -s "$tmp/deadline.$lease" ] &&
+    { read -r deadline && read -r line; } <"$tmp/deadline.$lease" &&
+    jq -en --argjson at "$at" --argjson d "$deadline" '$at >= $d' >/dev/null; then
+    log "$line"
+  fi
+  log "$(jq -r '.results[0].error | "\(.kind): \(.message)"' "$tmp/beat.$lease")"
 }
 
 stopping=
@@ -474,6 +505,7 @@ while [ -z "$stopping" ]; do
   [ -n "$lease" ] || continue
   log "claimed $lease"
   status=143
+  lease_over=
   if [ -z "$stopping" ]; then
     perform "$claim" &
     run_pid=$!
@@ -491,8 +523,17 @@ while [ -z "$stopping" ]; do
     # Its sleep first, which would otherwise outlive it.
     stop_tree "$beat_pid"
     wait "$beat_pid"
+    # An error in the heartbeat's last answer: the execution is over, and nothing more goes out on
+    # its lease, not even a release. Read by builtins, which no signal can cut short; the CLI's
+    # answer is one line, with the error first.
+    last_beat=
+    [ ! -s "$tmp/beat.$lease" ] || read -r last_beat <"$tmp/beat.$lease"
+    case $last_beat in '{"results":[{"error":'*) lease_over=1 ;; esac
+    [ ! -e "$tmp/refused.$lease" ] || lease_over=1
+    [ -z "$lease_over" ] || said_refusal
+    rm -f "$tmp/deadline.$lease" "$tmp/beat.$lease" "$tmp/refused.$lease"
   fi
-  if [ -n "$stopping" ] && [ "$status" -ne 0 ]; then
+  if [ -n "$stopping" ] && [ "$status" -ne 0 ] && [ -z "$lease_over" ]; then
     # SIGTERM gives the run back, due now, counting nothing against it.
     if call executions release --lease "$lease"; then
       log "released $lease"
