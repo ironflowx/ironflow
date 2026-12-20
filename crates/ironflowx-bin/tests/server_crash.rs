@@ -7,7 +7,10 @@ mod children;
 mod claim;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
 #[allow(dead_code)]
-#[expect(clippy::disallowed_methods, reason = "`files` is not called here")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "`files` is not called here; an allow, not an expect, until the pin of the foundation release whose `copy_within` does not call `Command::spawn`: 0.7.3's does"
+)]
 mod leak;
 #[path = "server_crash/process.rs"]
 mod process;

@@ -1276,6 +1276,7 @@ dependencies = [
  "ironflowx-operations",
  "ironflowx-proto",
  "ironflowx-store",
+ "libc",
  "rusqlite",
  "rustix",
  "serde_json",

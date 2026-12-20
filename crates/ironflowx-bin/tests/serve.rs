@@ -3,9 +3,9 @@
 #[allow(dead_code)]
 mod children;
 #[path = "../../../vendor/foundation/crates/ironflowx-operations/tests/leak/mod.rs"]
-#[expect(
+#[allow(
     clippy::disallowed_methods,
-    reason = "`files` is called under the lock"
+    reason = "`files` is called under the lock; an allow, not an expect, until the pin of the foundation release whose `copy_within` does not call `Command::spawn`: 0.7.3's does"
 )]
 mod leak;
 
