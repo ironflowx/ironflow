@@ -21,7 +21,7 @@ use super::output::Audit;
 use super::output::leak::COPY_BOUND;
 use super::start::{self, Command, Io, Process};
 use super::wait::poll;
-use super::watchdog::{Begun, REAP, SLEEP, Sleep, Started, Watchdog};
+use super::watchdog::{Begun, DROPPED, SLEEP, Sleep, Started, Watchdog};
 
 /// How long a wait for the binary has, and how long one `exchange` with it has.
 const LATE: Duration = Duration::from_secs(30);
@@ -43,14 +43,14 @@ pub const MARGIN: Duration = Duration::from_secs(60);
 /// How long the fixtures of a started engine have, longer than their waits together. Each of the
 /// two waits for its engine to listen (`LATE`) and to be ready (`READY`). Then `held_stderr` stops
 /// its engine (`STOP`), and `gone_engine` waits for its engine to be gone (`LATE`). Each drops its
-/// `Sleep`, which reaps within `REAP`. So 3 × `LATE`, 2 × `READY`, `STOP`, 2 × `REAP` and
-/// `MARGIN`. A copy that hangs in the stop then fails by its own message, and kills its `cp`,
-/// before the watchdog ends the run.
+/// `Sleep`, within `DROPPED`. So 3 × `LATE`, 2 × `READY`, `STOP`, 2 × `DROPPED` and `MARGIN`. A
+/// copy that hangs in the stop then fails by its own message, and kills its `cp`, before the
+/// watchdog ends the run.
 const FIXTURES: Duration = LATE
     .saturating_mul(3)
     .saturating_add(READY.saturating_mul(2))
     .saturating_add(STOP)
-    .saturating_add(REAP.saturating_mul(2))
+    .saturating_add(DROPPED.saturating_mul(2))
     .saturating_add(MARGIN);
 
 // A `Sleep` holds the engine's stderr through the stop, until the watchdog would end the run.
@@ -497,17 +497,29 @@ fn stdin_file() {
 /// this process's child and a `Sleep`, so the group's ID stays the fixture's until the `Sleep` has
 /// killed the group and taken it off the list: a stop or a drop may reap the engine meanwhile.
 fn anchored(fixture: &Begun, data_dir: &Path) -> (Served, Sleep) {
-    let mut cmd = serve_command(data_dir, "127.0.0.1:0");
-    cmd.own_group();
+    let data_dir = data_dir.to_owned();
     let (lister, ended) = (fixture.lister(), fixture.reaper());
     start::blocking(move || {
-        let start = || {
-            let served = Served::start_command(&mut cmd);
-            let held = Sleep::join(served.pid(), served.stderr(), ended);
-            (served, held)
-        };
+        let start = || anchor(&data_dir, "127.0.0.1:0", ended);
         lister.start(start, |(_, held)| Started::Group(held.group()))
     })
+}
+
+/// An engine that serves `data_dir` at `listen`, in a process group of its own, and a `Sleep` in
+/// that group that holds the engine's stderr, for the scenario that `ended` takes the group off
+/// the list of. It runs on the starter thread, in the scenario's `Lister::start`, which lists the
+/// group. Until the `Sleep` is reaped, the group's ID is the scenario's, so the engine may be
+/// reaped while the group is on the list.
+pub fn anchor(
+    data_dir: &Path,
+    listen: &str,
+    ended: impl Fn(Started) + Send + 'static,
+) -> (Served, Sleep) {
+    let mut cmd = serve_command(data_dir, listen);
+    cmd.own_group();
+    let served = Served::start_command(&mut cmd);
+    let held = Sleep::join(served.pid(), served.stderr(), ended);
+    (served, held)
 }
 
 /// A copy that finds no file asks again, until the file is there: as when another run's build has

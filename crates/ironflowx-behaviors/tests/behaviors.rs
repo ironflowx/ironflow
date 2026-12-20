@@ -1134,6 +1134,7 @@ async fn main() {
     // Its drop, at the run's end, removes the binary's copy.
     let _binary = binary::build();
     binary::fixtures();
+    executors::engine_fixtures();
     // Foundation runs its files on the engine and through its door; this repository, against the
     // binary. The steps keep foundation's engine branch, so the runner stays a copy of
     // foundation's; those of the run files are foundation's own, vendored.
