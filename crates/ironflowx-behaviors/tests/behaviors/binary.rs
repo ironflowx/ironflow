@@ -21,7 +21,7 @@ use super::output::Audit;
 use super::output::leak::COPY_BOUND;
 use super::start::{self, Command, Io, Process};
 use super::wait::poll;
-use super::watchdog::{Begun, REAP, SLEEP, Sleep, Started, Watchdog};
+use super::watchdog::{Begun, DROPPED, SLEEP, Sleep, Started, Watchdog};
 
 /// How long a wait for the binary has, and how long one `exchange` with it has.
 const LATE: Duration = Duration::from_secs(30);
@@ -43,14 +43,14 @@ pub const MARGIN: Duration = Duration::from_secs(60);
 /// How long the fixtures of a started engine have, longer than their waits together. Each of the
 /// two waits for its engine to listen (`LATE`) and to be ready (`READY`). Then `held_stderr` stops
 /// its engine (`STOP`), and `gone_engine` waits for its engine to be gone (`LATE`). Each drops its
-/// `Sleep`, which reaps within `REAP`. So 3 × `LATE`, 2 × `READY`, `STOP`, 2 × `REAP` and
-/// `MARGIN`. A copy that hangs in the stop then fails by its own message, and kills its `cp`,
-/// before the watchdog ends the run.
+/// `Sleep`, within `DROPPED`. So 3 × `LATE`, 2 × `READY`, `STOP`, 2 × `DROPPED` and `MARGIN`. A
+/// copy that hangs in the stop then fails by its own message, and kills its `cp`, before the
+/// watchdog ends the run.
 const FIXTURES: Duration = LATE
     .saturating_mul(3)
     .saturating_add(READY.saturating_mul(2))
     .saturating_add(STOP)
-    .saturating_add(REAP.saturating_mul(2))
+    .saturating_add(DROPPED.saturating_mul(2))
     .saturating_add(MARGIN);
 
 // A `Sleep` holds the engine's stderr through the stop, until the watchdog would end the run.

@@ -38,7 +38,7 @@ const LATE: Duration = Duration::from_secs(150);
 const FEATURE: Duration = Duration::from_secs(600);
 
 /// How long a scenario's teardown may take, with more for each reap it waits for: `REAP` for each
-/// of its executors, `start::REAP` for each engine that `serve` killed, and `watchdog::REAP` for
+/// of its executors, `start::REAP` for each engine that `serve` killed, and `watchdog::DROPPED` for
 /// the `Sleep` of each engine. It is longer than the waits of its engine's stop together (`STOP`,
 /// with the copies of its two directory audits), with `MARGIN`.
 const TEARDOWN: Duration = STOP.saturating_add(MARGIN);
@@ -446,7 +446,7 @@ impl Executors {
         let bound = TEARDOWN
             .saturating_add(reaps(executors.len(), REAP))
             .saturating_add(reaps(killed.len(), start::REAP))
-            .saturating_add(reaps(engines, watchdog::REAP));
+            .saturating_add(reaps(engines, watchdog::DROPPED));
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
@@ -635,16 +635,17 @@ pub fn engine_fixtures() {
     taken_engine();
 }
 
-/// How long `taken_engine` has: the wait for its engine's end after the kill (`start::REAP`), and
-/// the reaps of the engine and of its `Sleep`, with `MARGIN` for the start.
+/// How long `taken_engine` has: the wait for its engine's end after the kill (`start::REAP`), the
+/// reap of the engine (`start::REAP`) and the drop of its `Sleep` (`watchdog::DROPPED`), with
+/// `MARGIN` for the start.
 const TAKEN: Duration = start::REAP
     .saturating_mul(2)
-    .saturating_add(watchdog::REAP)
+    .saturating_add(watchdog::DROPPED)
     .saturating_add(MARGIN);
 
 /// An engine taken for its stop, as the teardown takes it, stays on its scenario's list until its
 /// `Sleep` is dropped: a kill of what the scenario listed, as a watchdog that fires makes, kills
-/// it.
+/// it. The group is on the list at the kill, so only that kill can be what ended the engine.
 fn taken_engine() {
     let watchdog = Watchdog::start("a taken engine".into(), TAKEN);
     let begun = watchdog.scenarios().begin("taken (a.feature:1)".into());
@@ -656,12 +657,22 @@ fn taken_engine() {
         lister.start(start, |engine| Started::Group(engine.group()))
     });
     let (engine, held) = listed.taken();
-    let pid = engine.pid();
+    let (pid, group) = (engine.pid(), held.group());
+    assert_eq!(
+        begun.started(),
+        [Started::Group(group)],
+        "a taken engine's group is on the list until its `Sleep` is dropped"
+    );
     begun.kill();
     let seen = poll(start::REAP, || end(pid));
-    // Before the check: the drops reap the engine, and then the `Sleep`.
+    // Before the checks: the drops reap the engine, and then the `Sleep`.
     drop(engine);
     drop(held);
+    let left = begun.started();
+    assert!(
+        left.is_empty(),
+        "the drop of the `Sleep` takes the group off the list: {left:?}"
+    );
     assert_eq!(
         seen.and_then(|status| status.terminating_signal()),
         Some(Signal::KILL.as_raw()),

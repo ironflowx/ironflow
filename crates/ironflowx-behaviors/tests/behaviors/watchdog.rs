@@ -40,14 +40,15 @@ fn kill(started: &[Started]) {
 /// The scenarios begun and not finished, each with what it started.
 type Open = Arc<Mutex<BTreeMap<String, Vec<Started>>>>;
 
-/// Held by a start from before its process starts until the process is listed (`Lister::start`),
-/// and by a watchdog that fires, from before it kills. So the watchdog kills each process that a
-/// start has started, and no start lists a process after it has killed.
+/// Held by a start from before its first process starts until what it started is listed
+/// (`Lister::start`): an executor, or an engine and its `sleep` (`anchor` in `binary.rs`). And held
+/// by a watchdog that fires, from before it kills. So the watchdog kills each group that a start
+/// has started, and no start lists a group after it has killed.
 type Gate = Arc<Mutex<()>>;
 
 /// How long a watchdog that fires waits for a start that holds the gate. A start is one
-/// `posix_spawn` and the files for its output: under load, a start of the engine took 1.1 seconds
-/// at most (#111).
+/// `posix_spawn`, or two for an engine and its `sleep`, and the files for their output: under load,
+/// a start of the engine alone took 1.1 seconds at most (#111).
 const GATE: Duration = Duration::from_secs(10);
 
 /// Puts `process` on what `scenario` started. A scenario that has finished lists nothing: what it
@@ -204,8 +205,9 @@ impl Begun {
         &self.scenario
     }
 
-    /// What lists each process the scenario starts, for the starter thread (`start`). A process is
-    /// taken off the list (`reaper`) before it is reaped: a reaped process's ID may be another's.
+    /// What lists each group the scenario starts, for the starter thread (`start`). A group is
+    /// taken off the list (`reaper`) before the process that keeps its ID is reaped, the executor
+    /// or the `sleep`: then the ID may be another's.
     pub fn lister(&self) -> Lister {
         Lister {
             open: self.open.clone(),
@@ -215,7 +217,7 @@ impl Begun {
     }
 
     /// What the scenario has started and not taken off its list: for a fixture.
-    fn started(&self) -> Vec<Started> {
+    pub fn started(&self) -> Vec<Started> {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.get(&self.scenario).cloned().unwrap_or_default()
     }
@@ -228,8 +230,9 @@ impl Begun {
     }
 
     /// Kills what the scenario started and has not taken off its list, as the watchdog would: for a
-    /// teardown that ran out of time. No process is reaped meanwhile: the `reaper` waits for this
-    /// to return.
+    /// teardown that ran out of time. No group loses its ID meanwhile: the `reaper` waits for this
+    /// to return, and the process that keeps the ID is reaped only after the `reaper`. A stop may
+    /// reap an engine meanwhile, but its `sleep` keeps the ID.
     pub fn kill(&self) {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(started) = open.get(&self.scenario) {
@@ -239,9 +242,10 @@ impl Begun {
 }
 
 impl Drop for Begun {
-    /// Closes the scenario, and kills what it left on its list, as the watchdog would. A process is
+    /// Closes the scenario, and kills what it left on its list, as the watchdog would. A group is
     /// left there only if its guard has not ended it yet, as when a step is dropped while the
-    /// starter runs its start: no process on the list is reaped, so each ID is still its own.
+    /// starter runs its start. The process that keeps the ID of a group on the list is not reaped,
+    /// so each ID is still the group's.
     fn drop(&mut self) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(started) = open.remove(&self.scenario) {
@@ -258,9 +262,9 @@ pub struct Lister {
 }
 
 impl Lister {
-    /// What `start` returns, which has started one process, with that process listed as `started`
+    /// What `start` returns, which has started one group, with that group listed as `started`
     /// names it. The gate is held from before the start to the listing: a watchdog that fires
-    /// meanwhile waits for the listing, and then kills that process too. A watchdog that has fired
+    /// meanwhile waits for the listing, and then kills that group too. A watchdog that has fired
     /// holds the gate, so no start begins after it.
     pub fn start<T>(&self, start: impl FnOnce() -> T, started: impl FnOnce(&T) -> Started) -> T {
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,6 +279,11 @@ const MINUTE: Duration = Duration::from_secs(60);
 
 /// How long a `Sleep` waits for it to end after SIGKILL.
 pub const REAP: Duration = Duration::from_secs(10);
+
+/// How long the drop of a `Sleep` may take: `REAP` for its `sleep` to end after SIGKILL, and, for
+/// one that has not ended by then, `start::REAP` more in the drop of its process, which sends
+/// SIGKILL again.
+pub const DROPPED: Duration = REAP.saturating_add(start::REAP);
 
 /// How long a `Sleep`'s `sleep` runs: longer than the fixtures that hold one, which their bounds
 /// check (`FIXTURES` in `binary.rs`).
