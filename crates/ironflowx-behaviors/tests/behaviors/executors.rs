@@ -25,11 +25,11 @@ use rustix::process::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::binary::{MARGIN, STOP, Served, admin_key, client, command, ready_at};
+use super::binary::{MARGIN, STOP, Served, admin_key, anchor, client, command, ready_at};
 use super::output::Audit;
 use super::start::{self, Command, Io, Process};
 use super::wait::{poll, timed, within};
-use super::watchdog::{Begun, Started, Watchdog};
+use super::watchdog::{self, Begun, Sleep, Started, Watchdog};
 
 /// Longer than a lapsed 60-second lease and a claim's 20-second wait.
 const LATE: Duration = Duration::from_secs(150);
@@ -37,10 +37,10 @@ const LATE: Duration = Duration::from_secs(150);
 /// How long a run of the feature with one executor may take; it takes about a minute.
 const FEATURE: Duration = Duration::from_secs(600);
 
-/// How long a scenario's teardown may take, with `REAP` more for each of its executors and
-/// `start::REAP` for each engine that `serve` killed, whose reaps it waits for: longer than the
-/// waits of its engine's stop together (`STOP`, with the copies of its two directory audits), with
-/// `MARGIN`.
+/// How long a scenario's teardown may take, with more for each reap it waits for: `REAP` for each
+/// of its executors, `start::REAP` for each engine that `serve` killed, and `watchdog::REAP` for
+/// the `Sleep` of each engine. It is longer than the waits of its engine's stop together (`STOP`,
+/// with the copies of its two directory audits), with `MARGIN`.
 const TEARDOWN: Duration = STOP.saturating_add(MARGIN);
 
 /// An executor or an engine that has exited or was killed: seen, and not reaped. Until the
@@ -437,13 +437,16 @@ impl Executors {
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let (killed, served) = (std::mem::take(&mut self.killed), self.served.take());
-        // Each executor's `end`, and the drop of each killed engine, waits for its reap.
+        // Each executor's `end`, the drop of each killed engine and the drop of each engine's
+        // `Sleep` waits for its reap.
         let reaps = |count: usize, reap: Duration| {
             reap.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
         };
+        let engines = killed.len() + usize::from(served.is_some());
         let bound = TEARDOWN
             .saturating_add(reaps(executors.len(), REAP))
-            .saturating_add(reaps(killed.len(), start::REAP));
+            .saturating_add(reaps(killed.len(), start::REAP))
+            .saturating_add(reaps(engines, watchdog::REAP));
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
@@ -476,7 +479,11 @@ impl Executors {
             if let Some(served) = served {
                 // The stop reaps it. Each of its waits has an end, the copy of the data directory's
                 // too (README), and a stop that fails kills the engine.
-                served.taken().stop(&data_dir, &audit);
+                // Its group stays on the list until `held` is dropped, after the stop has reaped
+                // the engine: a watchdog that fires meanwhile kills the engine.
+                let (engine, held) = served.taken();
+                engine.stop(&data_dir, &audit);
+                drop(held);
             }
         };
         if within(bound, teardown).await.is_none() {
@@ -487,14 +494,16 @@ impl Executors {
     }
 }
 
-/// An engine that `serve` started, on the watchdog's list from its start until it is dropped or
-/// `taken`. The drop kills the engine, takes it off the list, and only then drops it, which reaps
-/// it. So no engine is reaped while it is on the list: not in a panic, not when the teardown's
-/// thread does not start and its closure is dropped, and not when the step whose start it was is
-/// dropped before the start ends.
+/// An engine that `serve` started, in a process group of its own with a `Sleep` (`anchor`). The
+/// group is on the watchdog's list from the start until the `Sleep` is dropped, which is after the
+/// engine is reaped: by the drop, which kills the engine and reaps it, or by the stop of a `taken`
+/// engine. So a watchdog that fires during that stop kills the engine. Until the `Sleep` is reaped,
+/// the group's ID is the scenario's, so the engine may be reaped while the group is listed: in a
+/// panic too, when the teardown's thread does not start and its closure is dropped, and when the
+/// step whose start it was is dropped before the start ends.
 struct Listed {
     engine: Option<Served>,
-    ended: Box<dyn Fn(Started) + Send>,
+    held: Option<Sleep>,
 }
 
 impl std::ops::Deref for Listed {
@@ -506,11 +515,16 @@ impl std::ops::Deref for Listed {
 }
 
 impl Listed {
-    fn new(engine: Served, ended: impl Fn(Started) + Send + 'static) -> Self {
+    fn new((engine, held): (Served, Sleep)) -> Self {
         Self {
             engine: Some(engine),
-            ended: Box::new(ended),
+            held: Some(held),
         }
+    }
+
+    /// The engine's process group, as the scenario lists it.
+    fn group(&self) -> Pid {
+        self.held.as_ref().expect("a sleep").group()
     }
 
     /// Searches the engine's entire output for keys (TEN-3), as a stop searches it: for an engine
@@ -521,24 +535,23 @@ impl Listed {
         engine.searched(audit, "killed engine");
     }
 
-    /// The engine, off the watchdog's list, for a stop that reaps it.
-    fn taken(mut self) -> Served {
+    /// The engine, for a stop that reaps it, and its `Sleep`, to drop after that stop. The group
+    /// stays on the watchdog's list until then.
+    fn taken(mut self) -> (Served, Sleep) {
         let engine = self.engine.take().expect("an engine");
-        (self.ended)(Started::Process(engine.pid()));
-        engine
+        (engine, self.held.take().expect("a sleep"))
     }
 }
 
 impl Drop for Listed {
     fn drop(&mut self) {
         if let Some(mut engine) = self.engine.take() {
-            // It is not reaped yet, so the ID is still its own. The kill comes first, so a watchdog
-            // that fires meanwhile finds it on the list.
             engine.kill();
-            (self.ended)(Started::Process(engine.pid()));
-            // Dropping it reaps it.
+            // Dropping it reaps it, within `start::REAP`. Its group is still on the list.
             drop(engine);
         }
+        // Then the `Sleep`'s drop kills the group, takes it off the list and reaps the `sleep`.
+        drop(self.held.take());
     }
 }
 
@@ -615,6 +628,45 @@ impl Drop for Group {
 pub async fn fixtures() {
     states();
     dropped_start().await;
+}
+
+/// The fixtures that need the binary, once it is built: an engine taken for its stop.
+pub fn engine_fixtures() {
+    taken_engine();
+}
+
+/// How long `taken_engine` has: the wait for its engine's end after the kill (`start::REAP`), and
+/// the reaps of the engine and of its `Sleep`, with `MARGIN` for the start.
+const TAKEN: Duration = start::REAP
+    .saturating_mul(2)
+    .saturating_add(watchdog::REAP)
+    .saturating_add(MARGIN);
+
+/// An engine taken for its stop, as the teardown takes it, stays on its scenario's list until its
+/// `Sleep` is dropped: a kill of what the scenario listed, as a watchdog that fires makes, kills
+/// it.
+fn taken_engine() {
+    let watchdog = Watchdog::start("a taken engine".into(), TAKEN);
+    let begun = watchdog.scenarios().begin("taken (a.feature:1)".into());
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let (lister, ended) = (begun.lister(), begun.reaper());
+    let listed = start::blocking(move || {
+        let start = || Listed::new(anchor(&data_dir, "127.0.0.1:0", ended));
+        lister.start(start, |engine| Started::Group(engine.group()))
+    });
+    let (engine, held) = listed.taken();
+    let pid = engine.pid();
+    begun.kill();
+    let seen = poll(start::REAP, || end(pid));
+    // Before the check: the drops reap the engine, and then the `Sleep`.
+    drop(engine);
+    drop(held);
+    assert_eq!(
+        seen.and_then(|status| status.terminating_signal()),
+        Some(Signal::KILL.as_raw()),
+        "a taken engine is the watchdog's to kill: {seen:?}"
+    );
 }
 
 /// A start of an executor whose future is dropped while the starter runs it: what it started is
@@ -735,8 +787,8 @@ async fn serve(w: &mut Executors, listen: String) {
     }
     let (data_dir, lister, ended) = (w.data_dir(), w.begun().lister(), w.begun().reaper());
     let served = start::started(move || {
-        let start = || Listed::new(Served::start(&data_dir, &listen), ended);
-        lister.start(start, |engine| Started::Process(engine.pid()))
+        let start = || Listed::new(anchor(&data_dir, &listen, ended));
+        lister.start(start, |engine| Started::Group(engine.group()))
     })
     .await;
     let pid = served.pid();

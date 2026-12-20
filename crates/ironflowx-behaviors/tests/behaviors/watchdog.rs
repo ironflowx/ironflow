@@ -15,16 +15,16 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitId, kill_process, kill_process_group, waitid};
+use rustix::process::{Pid, Signal, WaitId, kill_process_group, waitid};
 
 use super::executors::SEEN;
 use super::start::{self, Command, Process};
 use super::wait::poll;
 
-/// A process a scenario started, to kill if its run is failed.
+/// What a scenario started, to kill if its run is failed. Each executor and engine leads a process
+/// group of its own, and each fixture's `sleep` is in one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Started {
-    Process(Pid),
     /// The leader of a process group, and every process in it.
     Group(Pid),
 }
@@ -32,10 +32,8 @@ pub enum Started {
 /// Kills each of `started` with SIGKILL. One that has ended is not an error here.
 fn kill(started: &[Started]) {
     for one in started {
-        let _ = match *one {
-            Started::Process(pid) => kill_process(pid, Signal::KILL),
-            Started::Group(pid) => kill_process_group(pid, Signal::KILL),
-        };
+        let Started::Group(pid) = *one;
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 

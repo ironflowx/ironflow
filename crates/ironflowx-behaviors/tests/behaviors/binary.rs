@@ -497,17 +497,29 @@ fn stdin_file() {
 /// this process's child and a `Sleep`, so the group's ID stays the fixture's until the `Sleep` has
 /// killed the group and taken it off the list: a stop or a drop may reap the engine meanwhile.
 fn anchored(fixture: &Begun, data_dir: &Path) -> (Served, Sleep) {
-    let mut cmd = serve_command(data_dir, "127.0.0.1:0");
-    cmd.own_group();
+    let data_dir = data_dir.to_owned();
     let (lister, ended) = (fixture.lister(), fixture.reaper());
     start::blocking(move || {
-        let start = || {
-            let served = Served::start_command(&mut cmd);
-            let held = Sleep::join(served.pid(), served.stderr(), ended);
-            (served, held)
-        };
+        let start = || anchor(&data_dir, "127.0.0.1:0", ended);
         lister.start(start, |(_, held)| Started::Group(held.group()))
     })
+}
+
+/// An engine that serves `data_dir` at `listen`, in a process group of its own, and a `Sleep` in
+/// that group that holds the engine's stderr, for the scenario that `ended` takes the group off
+/// the list of. It runs on the starter thread, in the scenario's `Lister::start`, which lists the
+/// group. Until the `Sleep` is reaped, the group's ID is the scenario's, so the engine may be
+/// reaped while the group is on the list.
+pub fn anchor(
+    data_dir: &Path,
+    listen: &str,
+    ended: impl Fn(Started) + Send + 'static,
+) -> (Served, Sleep) {
+    let mut cmd = serve_command(data_dir, listen);
+    cmd.own_group();
+    let served = Served::start_command(&mut cmd);
+    let held = Sleep::join(served.pid(), served.stderr(), ended);
+    (served, held)
 }
 
 /// A copy that finds no file asks again, until the file is there: as when another run's build has
