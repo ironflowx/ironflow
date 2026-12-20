@@ -10,18 +10,53 @@ use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironflowx_proto::Client;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
 use super::output::Audit;
+use super::output::leak::COPY_BOUND;
 use super::start::{self, Command, Io, Process};
 use super::wait::poll;
-use super::watchdog::{Begun, Sleep, Started, Watchdog};
+use super::watchdog::{Begun, REAP, SLEEP, Sleep, Started, Watchdog};
 
+/// How long a wait for the binary has, and how long one `exchange` with it has.
 const LATE: Duration = Duration::from_secs(30);
+
+/// The longest a wait for `/ready` takes: `LATE` of probes, and `LATE` for the exchange of the
+/// last probe.
+const READY: Duration = LATE.saturating_mul(2);
+
+/// The longest the waits of `Served::stop` take together: `READY`, `COPY_BOUND` for the copy of
+/// each of its two directory audits, and `LATE` for the engine's exit.
+pub const STOP: Duration = READY
+    .saturating_add(COPY_BOUND.saturating_mul(2))
+    .saturating_add(LATE);
+
+/// What a loaded machine needs on top of the bounded waits that a bound adds up: the starts, which
+/// have no bound of their own, the reads of the copies, and the kills.
+pub const MARGIN: Duration = Duration::from_secs(60);
+
+/// How long the fixtures of a started engine have, longer than their waits together. Each of the
+/// two waits for its engine to listen (`LATE`) and to be ready (`READY`). Then `held_stderr` stops
+/// its engine (`STOP`), and `gone_engine` waits for its engine to be gone (`LATE`). Each drops its
+/// `Sleep`, which reaps within `REAP`. So 3 × `LATE`, 2 × `READY`, `STOP`, 2 × `REAP` and
+/// `MARGIN`. A copy that hangs in the stop then fails by its own message, and kills its `cp`,
+/// before the watchdog ends the run.
+const FIXTURES: Duration = LATE
+    .saturating_mul(3)
+    .saturating_add(READY.saturating_mul(2))
+    .saturating_add(STOP)
+    .saturating_add(REAP.saturating_mul(2))
+    .saturating_add(MARGIN);
+
+// A `Sleep` holds the engine's stderr through the stop, until the watchdog would end the run.
+const _: () = assert!(
+    FIXTURES.as_secs() < SLEEP.as_secs(),
+    "a Sleep outlasts the fixtures"
+);
 
 /// How long a command that answers and exits has to do both.
 const ANSWER: Duration = Duration::from_secs(60);
@@ -398,7 +433,7 @@ pub fn until<T>(what: &str, f: impl FnMut() -> Option<T>) -> T {
 pub fn fixtures() {
     stdin_file();
     let what = "the fixtures of a started engine";
-    let watchdog = Watchdog::start(what.into(), Duration::from_secs(60));
+    let watchdog = Watchdog::start(what.into(), FIXTURES);
     let scenarios = watchdog.scenarios();
     let stop = "the stop of an engine whose stderr another process holds";
     held_stderr(&scenarios.begin(stop.into()));
@@ -470,18 +505,49 @@ fn gone_engine(fixture: &Begun) {
     assert!(log.lines().any(|line| listening(line).is_some()), "{log}");
 }
 
-/// What the binary at `url` answers to `request`, an HTTP/1.0 one. Connecting, the write and each
-/// read have `LATE` to end, so a binary that does not answer fails the wait instead of holding it.
+/// What the binary at `url` answers to `request`, an HTTP/1.0 one. The exchange has `LATE` from its
+/// start, its connect included: each write and each read has the time that is left. So a binary
+/// that does not answer, or answers a part at a time, fails the wait instead of holding it.
 fn exchange(url: &str, request: &str) -> io::Result<String> {
+    let deadline = Instant::now() + LATE;
     let addr = url.strip_prefix("http://").expect("an http URL");
     let addr = addr.to_socket_addrs()?.next().expect("an address");
-    let mut stream = TcpStream::connect_timeout(&addr, LATE)?;
-    stream.set_read_timeout(Some(LATE))?;
-    stream.set_write_timeout(Some(LATE))?;
-    stream.write_all(request.as_bytes())?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer)?;
-    Ok(answer)
+    let mut stream = TcpStream::connect_timeout(&addr, left(deadline)?)?;
+    let mut request = request.as_bytes();
+    while !request.is_empty() {
+        stream.set_write_timeout(Some(left(deadline)?))?;
+        match stream.write(request) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => request = &request[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut answer = Vec::new();
+    let mut part = [0; 4096];
+    loop {
+        stream.set_read_timeout(Some(left(deadline)?))?;
+        match stream.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&part[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(answer).map_err(io::Error::other)
+}
+
+/// The time before `deadline`, or a `TimedOut` error when none is left: a socket takes no timeout
+/// of zero.
+fn left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the exchange's time ran out",
+        ));
+    }
+    Ok(left)
 }
 
 /// The answer, or the failure of the wait for it, which names what was `asked` and no header of

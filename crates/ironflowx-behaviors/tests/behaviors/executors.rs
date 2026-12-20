@@ -25,7 +25,7 @@ use rustix::process::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::binary::{Served, admin_key, client, command, ready_at};
+use super::binary::{MARGIN, STOP, Served, admin_key, client, command, ready_at};
 use super::output::Audit;
 use super::start::{self, Command, Io, Process};
 use super::wait::{poll, timed, within};
@@ -37,9 +37,11 @@ const LATE: Duration = Duration::from_secs(150);
 /// How long a run of the feature with one executor may take; it takes about a minute.
 const FEATURE: Duration = Duration::from_secs(600);
 
-/// How long a scenario's teardown may take: the engine has 30 seconds to be ready, and as long
-/// again to stop.
-const TEARDOWN: Duration = Duration::from_secs(90);
+/// How long a scenario's teardown may take, with `REAP` more for each of its executors and
+/// `start::REAP` for each engine that `serve` killed, whose reaps it waits for: longer than the
+/// waits of its engine's stop together (`STOP`, with the copies of its two directory audits), with
+/// `MARGIN`.
+const TEARDOWN: Duration = STOP.saturating_add(MARGIN);
 
 /// An executor or an engine that has exited or was killed: seen, and not reaped. Until the
 /// teardown reaps it, its ID is its own, and an executor's is its group's too, so no scenario step
@@ -429,12 +431,19 @@ impl Executors {
     /// Kills the executors. Then, on a thread of its own, reaps the executors, searches the output
     /// of the engines that `serve` killed for keys and reaps them, and stops the engine. The waits
     /// are off the thread every scenario runs on: a stop that takes its time must not hold another
-    /// scenario's next poll. A teardown that
-    /// outlasts `TEARDOWN` fails the scenario, which names it and what it waited for, and what it
-    /// had not come to reap is killed.
+    /// scenario's next poll. A teardown that outlasts its bound (`TEARDOWN`, and the reaps) fails
+    /// the scenario, which names it and what it waited for, and what it had not come to reap is
+    /// killed.
     async fn finish(&mut self) {
         let executors = std::mem::take(&mut self.executors);
         let (killed, served) = (std::mem::take(&mut self.killed), self.served.take());
+        // Each executor's `end`, and the drop of each killed engine, waits for its reap.
+        let reaps = |count: usize, reap: Duration| {
+            reap.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+        };
+        let bound = TEARDOWN
+            .saturating_add(reaps(executors.len(), REAP))
+            .saturating_add(reaps(killed.len(), start::REAP));
         let audit = std::mem::take(&mut self.audit);
         let (dir, data_dir) = (self.dir.path().to_owned(), self.data_dir());
         let what = format!(
@@ -470,10 +479,10 @@ impl Executors {
                 served.taken().stop(&data_dir, &audit);
             }
         };
-        if within(TEARDOWN, teardown).await.is_none() {
+        if within(bound, teardown).await.is_none() {
             self.begun().kill();
             let scenario = self.begun().name();
-            panic!("{scenario}: {what} did not end in {TEARDOWN:?}");
+            panic!("{scenario}: {what} did not end in {bound:?}");
         }
     }
 }

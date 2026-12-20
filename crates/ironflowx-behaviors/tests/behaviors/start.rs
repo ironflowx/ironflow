@@ -440,7 +440,7 @@ impl Drop for Attributes {
 }
 
 /// How long the drop of a `Process` waits for it to end after SIGKILL.
-const REAP: Duration = Duration::from_secs(10);
+pub const REAP: Duration = Duration::from_secs(10);
 
 /// A process `spawn` started, which is the runner's to reap, as std's `Child` is. Unlike a
 /// `Child`, it is a guard: the drop of one not reaped sends it SIGKILL and reaps it within `REAP`,
