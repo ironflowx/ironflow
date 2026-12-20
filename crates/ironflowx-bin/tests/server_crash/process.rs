@@ -132,7 +132,7 @@ impl Drop for Process {
 
 impl Process {
     pub fn command() -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+        let mut command = Command::new(children::binary());
         // No caller-provided settings, authentication, logging, or proxies reach the child.
         command.env_clear();
         command

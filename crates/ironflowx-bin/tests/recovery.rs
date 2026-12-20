@@ -15,7 +15,7 @@ use ironflowx_proto::{Call, ListKeysRequest, Operations as _};
 use serde_json::{Value, json};
 
 fn recovery(dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironflowx"));
+    let mut cmd = Command::new(children::binary());
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"IRONFLOWX_") {
             cmd.env_remove(name);
@@ -178,6 +178,8 @@ fn a_short_probe_write_keeps_its_diagnostic_path_safe() {
 
     const ROOT: &str = "IRONFLOWX_TEST_RECOVERY_SHORT_PROBE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
+        // The parent's copy. With none named, it makes one, which the limit would cut short.
+        children::binary();
         setrlimit(
             Resource::Fsize,
             Rlimit {
@@ -197,15 +199,8 @@ fn a_short_probe_write_keeps_its_diagnostic_path_safe() {
         let dir = temp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         // Ignore SIGXFSZ so the 85-byte write reports EFBIG after creating the temporary.
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "trap '' XFSZ && exec \"$@\"", "short-probe"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_short_probe_write_keeps_its_diagnostic_path_safe",
-            ])
-            .env(ROOT, &dir);
+        let mut command = children::again("a_short_probe_write_keeps_its_diagnostic_path_safe");
+        command.env(ROOT, &dir);
         let out = children::output(command).unwrap();
         assert_eq!(out.status.code(), Some(1));
         let error: Value = serde_json::from_slice(&out.stderr).expect("one stderr envelope");
